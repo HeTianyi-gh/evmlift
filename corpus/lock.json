@@ -1,0 +1,374 @@
+{
+  "0x-settler": {
+    "repo": "0xProject/0x-settler",
+    "ref": null,
+    "commit": "990aeb40e1efbf9c9696807cfa6816519cfee216",
+    "commit_date": "2026-12-18"
+  },
+  "1inch-limit-order-protocol": {
+    "repo": "1inch/limit-order-protocol",
+    "ref": null,
+    "commit": "50bd1300315606a3d32e9021898374c9d0dc2335",
+    "commit_date": "2026-09-24"
+  },
+  "aave-gho": {
+    "repo": "aave/gho-core",
+    "ref": null,
+    "commit": "c6335a0bb9cba099960c5378b1ff0db190b8da8f",
+    "commit_date": "2025-09-23"
+  },
+  "aave-v3-origin": {
+    "repo": "aave-dao/aave-v3-origin",
+    "ref": null,
+    "commit": "86f4239f036fc63919038e353bdbc8d8121f8b4f",
+    "commit_date": "2026-12-17"
+  },
+  "across": {
+    "repo": "across-protocol/contracts",
+    "ref": null,
+    "commit": "1cf673d8df1b8c5d46a15953e598010987028b54",
+    "commit_date": "2026-12-19"
+  },
+  "aerodrome": {
+    "repo": "aerodrome-finance/contracts",
+    "ref": null,
+    "commit": "1ba30815bba620f7e9faa34769ffd00c214c9b82",
+    "commit_date": "2025-12-18"
+  },
+  "ajna": {
+    "repo": "ajna-finance/ajna-core",
+    "ref": null,
+    "commit": "0f59e78031af76d62ad575c18405eb325b28849f",
+    "commit_date": "2024-02-16"
+  },
+  "algebra-integral": {
+    "repo": "cryptoalgebra/Algebra",
+    "ref": null,
+    "commit": "1ff43e11407872f7c09b001cdeee1a59d2c334ec",
+    "commit_date": "2026-09-30"
+  },
+  "ambient-crocswap": {
+    "repo": "CrocSwap/CrocSwap-Protocol",
+    "ref": null,
+    "commit": "d65b20f282e6ef7f52fe999601cd56098cde623e",
+    "commit_date": "2026-11-02"
+  },
+  "angle-transmuter": {
+    "repo": "AngleProtocol/angle-transmuter",
+    "ref": null,
+    "commit": "2fa74b73a3f5aa921e619e55744d73228cd2fe71",
+    "commit_date": "2024-11-20"
+  },
+  "arbitrum-nitro-contracts": {
+    "repo": "OffchainLabs/nitro-contracts",
+    "ref": null,
+    "commit": "8ecf6c4213dc7e21cfd88d7e23504fea5b8b6846",
+    "commit_date": "2026-12-18"
+  },
+  "balancer-v3": {
+    "repo": "balancer/balancer-v3-monorepo",
+    "ref": null,
+    "commit": "2b9ce4b1b8ad49eafcad8d136f0872ea7c7d5d53",
+    "commit_date": "2026-09-13"
+  },
+  "chainlink-evm": {
+    "repo": "smartcontractkit/chainlink-evm",
+    "ref": null,
+    "commit": "8bbfd4c929aee25e0017629878f5216485dbba56",
+    "commit_date": "2026-12-18"
+  },
+  "compound-comet": {
+    "repo": "compound-finance/comet",
+    "ref": null,
+    "commit": "f766f51583c23acc33b2a7824654ef2029a96804",
+    "commit_date": "2026-06-23"
+  },
+  "eigenlayer": {
+    "repo": "Layr-Labs/eigenlayer-contracts",
+    "ref": null,
+    "commit": "29b57bf1010366d840b55213634efe72f66b6358",
+    "commit_date": "2026-10-19"
+  },
+  "ens-contracts": {
+    "repo": "ensdomains/ens-contracts",
+    "ref": null,
+    "commit": "ea3dc37a8610fd5b2806bc07cc4b2284c7fad8c3",
+    "commit_date": "2026-12-18"
+  },
+  "erc4337-account-abstraction": {
+    "repo": "eth-infinitism/account-abstraction",
+    "ref": null,
+    "commit": "1c6b669d0eea734e09a87e095ba15e076151718a",
+    "commit_date": "2025-12-17"
+  },
+  "etherfi": {
+    "repo": "etherfi-protocol/smart-contracts",
+    "ref": null,
+    "commit": "15ff96d4d5e8e6a19a472cd40a7bcb858c9e7a88",
+    "commit_date": "2026-09-30"
+  },
+  "euler-evc": {
+    "repo": "euler-xyz/ethereum-vault-connector",
+    "ref": null,
+    "commit": "20e22a97b91a003d0dfa455823e588586b97e96c",
+    "commit_date": "2026-11-13"
+  },
+  "euler-price-oracle": {
+    "repo": "euler-xyz/euler-price-oracle",
+    "ref": null,
+    "commit": "63f20a44d2b2c15d186101850ed62d5a6215e4a9",
+    "commit_date": "2026-10-24"
+  },
+  "euler-vault-kit": {
+    "repo": "euler-xyz/euler-vault-kit",
+    "ref": null,
+    "commit": "4296c6568604a3b98637d506a4aac4952fdd6ba6",
+    "commit_date": "2026-12-11"
+  },
+  "fluid": {
+    "repo": "Instadapp/fluid-contracts-public",
+    "ref": null,
+    "commit": "404d73f91e6806f881f8dabeb30494f93f9e99b7",
+    "commit_date": "2026-11-05"
+  },
+  "fraxlend": {
+    "repo": "FraxFinance/fraxlend",
+    "ref": null,
+    "commit": "2bed49d4dcc6702d92dede825c3424893517d841",
+    "commit_date": "2025-11-12"
+  },
+  "gearbox-v3": {
+    "repo": "Gearbox-protocol/core-v3",
+    "ref": null,
+    "commit": "3791d8ceefa9c75f7d28cc1439a8ebd5244eb228",
+    "commit_date": "2026-11-23"
+  },
+  "gmx-synthetics": {
+    "repo": "gmx-io/gmx-synthetics",
+    "ref": null,
+    "commit": "a85ea3491c19c93bb4b5a002d9b358fb769b7849",
+    "commit_date": "2026-07-31"
+  },
+  "hyperlane": {
+    "repo": "hyperlane-xyz/hyperlane-monorepo",
+    "ref": null,
+    "commit": "d45ac60ef9be3ba82739095aa9c271ceb24c601c",
+    "commit_date": "2026-12-18"
+  },
+  "kyberswap-elastic": {
+    "repo": "KyberNetwork/ks-elastic-sc",
+    "ref": null,
+    "commit": "4ab08c0a60f74809f731bdd333076e32d05f1d17",
+    "commit_date": "2023-07-29"
+  },
+  "layerzero-v2": {
+    "repo": "LayerZero-Labs/LayerZero-v2",
+    "ref": null,
+    "commit": "9c741e7f9790639537b1710a203bcdfd73b0b9ac",
+    "commit_date": "2026-02-27"
+  },
+  "lfj-liquidity-book": {
+    "repo": "lfj-gg/joe-v2",
+    "ref": null,
+    "commit": "067c6ccf5b8ff1526d03fa3e4c65ec45d01c1f73",
+    "commit_date": "2024-07-08"
+  },
+  "lido-core": {
+    "repo": "lidofinance/core",
+    "ref": null,
+    "commit": "7f496389d66dd66cdb1c3bff7a13b092aa724729",
+    "commit_date": "2026-12-09"
+  },
+  "lido-dual-governance": {
+    "repo": "lidofinance/dual-governance",
+    "ref": null,
+    "commit": "ba9dfc9213ec888993937a699e2a587a0082720f",
+    "commit_date": "2026-03-04"
+  },
+  "liquity-v2": {
+    "repo": "liquity/bold",
+    "ref": null,
+    "commit": "d262669ef3c4d37bf0544df3bb2624c07b8a5ee0",
+    "commit_date": "2026-09-26"
+  },
+  "looksrare-v2": {
+    "repo": "LooksRare/contracts-exchange-v2",
+    "ref": null,
+    "commit": "7fca5650da653a2a0680e18e60164e639c18f830",
+    "commit_date": "2023-08-04"
+  },
+  "metamorpho": {
+    "repo": "morpho-org/metamorpho",
+    "ref": null,
+    "commit": "c9ca80aa79bcfb653420fc1423231891644290c0",
+    "commit_date": "2026-12-16"
+  },
+  "morpho-blue": {
+    "repo": "morpho-org/morpho-blue",
+    "ref": null,
+    "commit": "019087435a57416792e0d6f074f65ca01c394a90",
+    "commit_date": "2026-12-17"
+  },
+  "morpho-blue-irm": {
+    "repo": "morpho-org/morpho-blue-irm",
+    "ref": null,
+    "commit": "58ce91fd04840372443a7080a5b32067b17b3d60",
+    "commit_date": "2026-11-09"
+  },
+  "morpho-vault-v2": {
+    "repo": "morpho-org/vault-v2",
+    "ref": null,
+    "commit": "dabb6ed26ba0f9d51e72f7fd8ddf683e3aae3a1e",
+    "commit_date": "2026-12-17"
+  },
+  "openzeppelin-contracts": {
+    "repo": "OpenZeppelin/openzeppelin-contracts",
+    "ref": null,
+    "commit": "ff3c63c8fbb2468c4c3e279ae1b77f18afc9d4bb",
+    "commit_date": "2026-12-18"
+  },
+  "optimism-bedrock": {
+    "repo": "ethereum-optimism/optimism",
+    "ref": null,
+    "commit": "107f14f685e73365880828d383bc8918b7d004ce",
+    "commit_date": "2026-12-17"
+  },
+  "pancakeswap-infinity-core": {
+    "repo": "pancakeswap/infinity-core",
+    "ref": null,
+    "commit": "3c5ef1be1f71442d8bc60cc6fd11f9c677b714df",
+    "commit_date": "2026-10-01"
+  },
+  "pendle-v2": {
+    "repo": "pendle-finance/pendle-core-v2-public",
+    "ref": null,
+    "commit": "82e69f0b2279c85f250a87cb0fe16a2b432ebb72",
+    "commit_date": "2026-11-16"
+  },
+  "polymarket-ctf-exchange": {
+    "repo": "Polymarket/ctf-exchange",
+    "ref": null,
+    "commit": "ed5c7708b7be3aa98bf5f0c6602b57cc498e2ef4",
+    "commit_date": "2026-05-11"
+  },
+  "puffer": {
+    "repo": "PufferFinance/puffer-contracts",
+    "ref": null,
+    "commit": "0f9775ea3e51a9c371d2c34ce775d36a266f5553",
+    "commit_date": "2026-10-13"
+  },
+  "sablier-lockup": {
+    "repo": "sablier-labs/lockup",
+    "ref": null,
+    "commit": "18fce3d1cad30f1e641fe9eff3a913ee5cdd54ae",
+    "commit_date": "2026-10-09"
+  },
+  "safe-smart-account": {
+    "repo": "safe-global/safe-smart-account",
+    "ref": null,
+    "commit": "a42f5591bf0114ec5158d7436402ec38c36bfd94",
+    "commit_date": "2026-12-16"
+  },
+  "seaport": {
+    "repo": "ProjectOpenSea/seaport",
+    "ref": null,
+    "commit": "cb29ff3fe46784761669a02daa7c990e3eb969a1",
+    "commit_date": "2026-11-23"
+  },
+  "silo-v2": {
+    "repo": "silo-finance/silo-contracts-v2",
+    "ref": null,
+    "commit": "caf056b01f855d04850ef74365b7b5855b256f66",
+    "commit_date": "2026-12-18"
+  },
+  "sky-usds": {
+    "repo": "sky-ecosystem/usds",
+    "ref": null,
+    "commit": "d65551dbc11cfe1afcc4718ab790663b99d766af",
+    "commit_date": "2024-10-07"
+  },
+  "solady": {
+    "repo": "Vectorized/solady",
+    "ref": null,
+    "commit": "017c8fcfb811e944408787e1b983f545039630da",
+    "commit_date": "2026-12-16"
+  },
+  "solmate": {
+    "repo": "transmissions11/solmate",
+    "ref": null,
+    "commit": "89365b880c4f3c786bdd453d4b8e8fe410344a69",
+    "commit_date": "2025-07-21"
+  },
+  "stargate-v2": {
+    "repo": "stargate-protocol/stargate-v2",
+    "ref": null,
+    "commit": "23f8f0afd2b7617c03b4fbfebb274d0ec887a4de",
+    "commit_date": "2026-12-18"
+  },
+  "symbiotic-core": {
+    "repo": "symbioticfi/core",
+    "ref": null,
+    "commit": "c2735041d43b6139516314ff1c55b1c61632d41d",
+    "commit_date": "2026-11-25"
+  },
+  "synthetix-v3": {
+    "repo": "Synthetixio/synthetix-v3",
+    "ref": null,
+    "commit": "23585f73c76d625b2a43aaf94dc440a8a1e7a8fa",
+    "commit_date": "2025-06-12"
+  },
+  "uniswap-permit2": {
+    "repo": "Uniswap/permit2",
+    "ref": null,
+    "commit": "a9f1e5cd88aa4899b027861837498353857a1f50",
+    "commit_date": "2026-12-07"
+  },
+  "uniswap-universal-router": {
+    "repo": "Uniswap/universal-router",
+    "ref": null,
+    "commit": "9df87d08054fe3e73e4096efaeb42a848020c694",
+    "commit_date": "2026-12-17"
+  },
+  "uniswap-v3-core-0.8": {
+    "repo": "Uniswap/v3-core",
+    "ref": "0.8",
+    "commit": "6562c52e8f75f0c10f9deaf44861847585fc8129",
+    "commit_date": "2022-05-19"
+  },
+  "uniswap-v3-periphery-0.8": {
+    "repo": "Uniswap/v3-periphery",
+    "ref": "0.8",
+    "commit": "b325bb0905d922ae61fcc7df85ee802e8df5e96c",
+    "commit_date": "2022-07-05"
+  },
+  "uniswap-v4-core": {
+    "repo": "Uniswap/v4-core",
+    "ref": null,
+    "commit": "bea7f6d1c11cd5dc4f0d5151ffa37a1c239feee6",
+    "commit_date": "2026-10-23"
+  },
+  "uniswap-v4-periphery": {
+    "repo": "Uniswap/v4-periphery",
+    "ref": null,
+    "commit": "1e1d8e9a8cc18ff82c88754e02f7740e83f11b73",
+    "commit_date": "2026-12-14"
+  },
+  "uniswapx": {
+    "repo": "Uniswap/UniswapX",
+    "ref": null,
+    "commit": "4003bedfe781d125d9eadfb92ef98b06aae14321",
+    "commit_date": "2026-12-08"
+  },
+  "yearn-tokenized-strategy": {
+    "repo": "yearn/tokenized-strategy",
+    "ref": null,
+    "commit": "9b7a1811d8e63e28fc59f54aa0c1f98e6b2e307a",
+    "commit_date": "2026-11-11"
+  },
+  "zerodev-kernel": {
+    "repo": "zerodevapp/kernel",
+    "ref": null,
+    "commit": "c960b42d2ed4adb0d5328f6e762962debdf8e57a",
+    "commit_date": "2026-10-03"
+  }
+}

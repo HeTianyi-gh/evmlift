@@ -1,0 +1,6 @@
+/target
+/corpus/src/
+/corpus/out/
+/corpus/logs/
+__pycache__/
+/corpus/tools/

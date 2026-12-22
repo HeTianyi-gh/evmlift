@@ -1,0 +1,13 @@
+[package]
+name = "evmlift-cli"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Demo: JIT a Solidity contract via evmlift and run it against a mocked host"
+
+[[bin]]
+name = "evmlift"
+path = "src/main.rs"
+
+[dependencies]

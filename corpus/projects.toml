@@ -1,0 +1,386 @@
+# evmlift benchmark / test corpus.
+#
+# Eligibility: Solidity >= 0.8 (via-IR pipeline and functionDebugData are required).
+# Fields:
+#   repo     GitHub owner/name
+#   ref      branch or tag (default: repository default branch); the resolved commit goes to corpus/lock.json
+#   root     sub-directory holding foundry.toml / hardhat project (monorepos)
+#   layout   "foundry" (default) or "hardhat" (forge --hardhat)
+#   js       install JS dependencies with --ignore-scripts (default: auto when layout = hardhat);
+#            installed in `root` if it has its own lockfile, else at the repository top
+#   soldeer  run `forge soldeer install` in `root`
+#   forge_args extra `forge build` arguments ({src} = absolute path of the checkout)
+#   env      extra environment for forge (e.g. FOUNDRY_PROFILE)
+#   category free text
+
+# ---------------- DEX / AMM ----------------
+[[project]]
+name = "uniswap-v4-core"
+repo = "Uniswap/v4-core"
+category = "dex"
+
+[[project]]
+name = "uniswap-v4-periphery"
+repo = "Uniswap/v4-periphery"
+category = "dex"
+
+[[project]]
+name = "uniswap-v3-core-0.8"
+repo = "Uniswap/v3-core"
+ref = "0.8"
+layout = "hardhat"
+category = "dex"
+
+[[project]]
+name = "uniswap-v3-periphery-0.8"
+repo = "Uniswap/v3-periphery"
+ref = "0.8"
+layout = "hardhat"
+category = "dex"
+
+[[project]]
+name = "uniswap-universal-router"
+repo = "Uniswap/universal-router"
+js = true
+category = "dex-router"
+
+[[project]]
+name = "uniswap-permit2"
+repo = "Uniswap/permit2"
+category = "dex-infra"
+
+[[project]]
+name = "uniswapx"
+repo = "Uniswap/UniswapX"
+category = "dex-intents"
+
+[[project]]
+name = "balancer-v3"
+repo = "balancer/balancer-v3-monorepo"
+root = "pkg/vault"
+js = true
+category = "dex"
+
+[[project]]
+name = "aerodrome"
+repo = "aerodrome-finance/contracts"
+category = "dex"
+
+[[project]]
+name = "pancakeswap-infinity-core"
+repo = "pancakeswap/infinity-core"
+category = "dex"
+
+[[project]]
+name = "algebra-integral"
+repo = "cryptoalgebra/Algebra"
+root = "src/core"
+forge_args = ["--remappings", "@openzeppelin/={src}/node_modules/@openzeppelin/"]
+layout = "hardhat"
+category = "dex"
+
+[[project]]
+name = "lfj-liquidity-book"
+repo = "lfj-gg/joe-v2"
+category = "dex"
+
+[[project]]
+name = "ambient-crocswap"
+repo = "CrocSwap/CrocSwap-Protocol"
+layout = "hardhat"
+category = "dex"
+
+[[project]]
+name = "kyberswap-elastic"
+repo = "KyberNetwork/ks-elastic-sc"
+layout = "hardhat"
+category = "dex"
+
+# ---------------- Lending / credit ----------------
+[[project]]
+name = "aave-v3-origin"
+repo = "aave-dao/aave-v3-origin"
+category = "lending"
+
+[[project]]
+name = "aave-gho"
+repo = "aave/gho-core"
+category = "stablecoin"
+
+[[project]]
+name = "morpho-blue"
+repo = "morpho-org/morpho-blue"
+category = "lending"
+
+[[project]]
+name = "metamorpho"
+repo = "morpho-org/metamorpho"
+category = "lending-vault"
+
+[[project]]
+name = "morpho-vault-v2"
+repo = "morpho-org/vault-v2"
+category = "lending-vault"
+
+[[project]]
+name = "compound-comet"
+repo = "compound-finance/comet"
+layout = "hardhat"
+category = "lending"
+
+[[project]]
+name = "euler-vault-kit"
+repo = "euler-xyz/euler-vault-kit"
+category = "lending"
+
+[[project]]
+name = "euler-evc"
+repo = "euler-xyz/ethereum-vault-connector"
+category = "lending-infra"
+
+[[project]]
+name = "fraxlend"
+repo = "FraxFinance/fraxlend"
+js = true
+category = "lending"
+
+[[project]]
+name = "silo-v2"
+repo = "silo-finance/silo-contracts-v2"
+js = true
+env = { FOUNDRY_PROFILE = "core" }
+category = "lending"
+
+[[project]]
+name = "fluid"
+repo = "Instadapp/fluid-contracts-public"
+js = true
+category = "lending-dex"
+
+[[project]]
+name = "ajna"
+repo = "ajna-finance/ajna-core"
+category = "lending"
+
+[[project]]
+name = "gearbox-v3"
+repo = "Gearbox-protocol/core-v3"
+category = "lending"
+
+[[project]]
+name = "liquity-v2"
+repo = "liquity/bold"
+root = "contracts"
+category = "stablecoin"
+
+# ---------------- Stablecoins / yield ----------------
+[[project]]
+name = "sky-usds"
+repo = "sky-ecosystem/usds"
+category = "stablecoin"
+
+[[project]]
+name = "pendle-v2"
+repo = "pendle-finance/pendle-core-v2-public"
+js = true
+category = "yield"
+
+[[project]]
+name = "yearn-tokenized-strategy"
+repo = "yearn/tokenized-strategy"
+category = "yield"
+
+[[project]]
+name = "angle-transmuter"
+repo = "AngleProtocol/angle-transmuter"
+category = "stablecoin"
+
+# ---------------- Staking / restaking ----------------
+[[project]]
+name = "lido-core"
+repo = "lidofinance/core"
+layout = "hardhat"
+category = "staking"
+
+[[project]]
+name = "eigenlayer"
+repo = "Layr-Labs/eigenlayer-contracts"
+category = "restaking"
+
+[[project]]
+name = "etherfi"
+repo = "etherfi-protocol/smart-contracts"
+category = "restaking"
+
+[[project]]
+name = "symbiotic-core"
+repo = "symbioticfi/core"
+category = "restaking"
+
+# ---------------- Derivatives / prediction markets ----------------
+[[project]]
+name = "gmx-synthetics"
+repo = "gmx-io/gmx-synthetics"
+layout = "hardhat"
+category = "perps"
+
+[[project]]
+name = "synthetix-v3"
+repo = "Synthetixio/synthetix-v3"
+root = "protocol/synthetix"
+layout = "hardhat"
+category = "perps"
+
+[[project]]
+name = "polymarket-ctf-exchange"
+repo = "Polymarket/ctf-exchange"
+category = "prediction-market"
+
+# ---------------- Aggregators / intents ----------------
+[[project]]
+name = "1inch-limit-order-protocol"
+repo = "1inch/limit-order-protocol"
+layout = "hardhat"
+category = "aggregator"
+
+[[project]]
+name = "0x-settler"
+repo = "0xProject/0x-settler"
+category = "aggregator"
+
+[[project]]
+name = "across"
+repo = "across-protocol/contracts"
+js = true
+category = "bridge-intents"
+
+# ---------------- Bridges / interop ----------------
+[[project]]
+name = "layerzero-v2"
+repo = "LayerZero-Labs/LayerZero-v2"
+root = "packages/layerzero-v2/evm/protocol"
+js = true
+category = "bridge"
+
+[[project]]
+name = "stargate-v2"
+repo = "stargate-protocol/stargate-v2"
+root = "packages/stg-evm-v2"
+js = true
+category = "bridge"
+
+[[project]]
+name = "hyperlane"
+repo = "hyperlane-xyz/hyperlane-monorepo"
+soldeer = true
+root = "solidity"
+js = true
+category = "bridge"
+
+[[project]]
+name = "optimism-bedrock"
+repo = "ethereum-optimism/optimism"
+root = "packages/contracts-bedrock"
+category = "l2"
+
+# ---------------- Libraries / infra / NFT ----------------
+[[project]]
+name = "openzeppelin-contracts"
+repo = "OpenZeppelin/openzeppelin-contracts"
+category = "library"
+
+[[project]]
+name = "solady"
+repo = "Vectorized/solady"
+category = "library"
+
+[[project]]
+name = "solmate"
+repo = "transmissions11/solmate"
+category = "library"
+
+[[project]]
+name = "safe-smart-account"
+repo = "safe-global/safe-smart-account"
+forge_args = ["--contracts", "contracts", "--lib-paths", "{src}/node_modules"]
+js = true
+category = "wallet"
+
+[[project]]
+name = "erc4337-account-abstraction"
+repo = "eth-infinitism/account-abstraction"
+forge_args = ["--contracts", "contracts", "--lib-paths", "{src}/node_modules"]
+js = true
+category = "wallet"
+
+[[project]]
+name = "seaport"
+repo = "ProjectOpenSea/seaport"
+category = "nft-market"
+
+[[project]]
+name = "looksrare-v2"
+repo = "LooksRare/contracts-exchange-v2"
+js = true
+category = "nft-market"
+
+[[project]]
+name = "ens-contracts"
+repo = "ensdomains/ens-contracts"
+layout = "hardhat"
+category = "naming"
+
+[[project]]
+name = "chainlink-evm"
+repo = "smartcontractkit/chainlink-evm"
+root = "contracts"
+js = true
+category = "oracle"
+
+# ---------------- Notable but ineligible (not built) ----------------
+# Uniswap v2 (=0.5.16), Uniswap v3 mainline (=0.7.6; the 0.8 branches above are used instead),
+# Balancer v2 (0.7.1), Curve / crvUSD / Yearn v2-v3 vaults (Vyper), Compound v2 (0.5.16),
+# MakerDAO dss (0.6.12), USDC FiatToken (0.6.12), USDT (0.4.x), WETH9 (<0.6), Synthetix v2 (0.5.x),
+# CoW Protocol GPv2Settlement (0.7.6), Liquity v1 (0.6.11), PancakeSwap v3 (0.7.6),
+# Aerodrome Slipstream (0.7.6), Lido stETH (0.4.24; Lido's 0.8.9 contracts are covered by lido-core).
+
+# ---------------- Spares (added to reach 50 buildable projects) ----------------
+[[project]]
+name = "euler-price-oracle"
+repo = "euler-xyz/euler-price-oracle"
+category = "oracle"
+
+[[project]]
+name = "sablier-lockup"
+repo = "sablier-labs/lockup"
+root = "lockup"
+js = true
+category = "payments"
+
+[[project]]
+name = "zerodev-kernel"
+repo = "zerodevapp/kernel"
+category = "wallet"
+
+[[project]]
+name = "arbitrum-nitro-contracts"
+repo = "OffchainLabs/nitro-contracts"
+js = true
+category = "l2"
+
+[[project]]
+name = "lido-dual-governance"
+repo = "lidofinance/dual-governance"
+category = "governance"
+
+[[project]]
+name = "puffer"
+repo = "PufferFinance/puffer-contracts"
+root = "mainnet-contracts"
+js = true
+category = "restaking"
+
+[[project]]
+name = "morpho-blue-irm"
+repo = "morpho-org/morpho-blue-irm"
+category = "lending"

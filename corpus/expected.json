@@ -1,0 +1,568 @@
+{
+ "0x-settler": {
+  "ir": {
+   "contracts": 155,
+   "sha256": "be75377613044ac698d3f2ec8d1c3b944db97e243988e51f46ad45cb2b3eeb5a"
+  },
+  "project": {
+   "contracts": 155,
+   "sha256": "be75377613044ac698d3f2ec8d1c3b944db97e243988e51f46ad45cb2b3eeb5a"
+  }
+ },
+ "1inch-limit-order-protocol": {
+  "ir": {
+   "contracts": 32,
+   "sha256": "391b582b8de1ea76b70d70d98194ba5cafe0d2424ccf205f8e9b725fbbc05531"
+  },
+  "project": null
+ },
+ "aave-gho": {
+  "ir": {
+   "contracts": 26,
+   "sha256": "02c678b3271f4b760b37dc46465113d2a37b8b4bbb91601bf665e09e87919c9d"
+  },
+  "project": {
+   "contracts": 26,
+   "sha256": "52d24f83f6658d078f7f71c696392fd6122a44b5ff1fe5b1266d67169a1d53e5"
+  }
+ },
+ "aave-v3-origin": {
+  "ir": {
+   "contracts": 92,
+   "sha256": "95b3492eccc412baa1a0979ae66bca56fee4fd7220f4b392c163ad9d43806403"
+  },
+  "project": {
+   "contracts": 92,
+   "sha256": "648e78bc0aa6b7e934d1c084a12abb222ab2f333c173e805933d48f406fed13b"
+  }
+ },
+ "across": {
+  "ir": {
+   "contracts": 116,
+   "sha256": "ce675385aefad2f5ed3f71bba02449c5b332f8ff7c4cc3482557add285106f1f"
+  },
+  "project": {
+   "contracts": 116,
+   "sha256": "ce675385aefad2f5ed3f71bba02449c5b332f8ff7c4cc3482557add285106f1f"
+  }
+ },
+ "aerodrome": {
+  "ir": {
+   "contracts": 30,
+   "sha256": "29dc014df90f534815ec3005c9279b715f9c5d36ca471a49c064bb9248cd0994"
+  },
+  "project": {
+   "contracts": 30,
+   "sha256": "5912db92143d7fb4e7fdfd9cbd2d7529d8886b99d9ac4d7ad9f187c59c7d53ee"
+  }
+ },
+ "ajna": {
+  "ir": {
+   "contracts": 19,
+   "sha256": "1ddab69f2c430bc24765fcc135ec17d05851fa06d0cb886915453e2684226931"
+  },
+  "project": {
+   "contracts": 19,
+   "sha256": "af85a19b8017e6d2b3360618d2c5fb29850fc9246c825f5d08b4238e01499d3a"
+  }
+ },
+ "algebra-integral": {
+  "ir": null,
+  "project": {
+   "contracts": 17,
+   "sha256": "670686a87e4900542bb41872f6222fae413e7ba7fe51d5f7809853acced061b4"
+  }
+ },
+ "ambient-crocswap": {
+  "ir": {
+   "contracts": 61,
+   "sha256": "c6618436ff2be595d13ecb4909866213b37601c6b4cc78dbb953d38095efb703"
+  },
+  "project": {
+   "contracts": 61,
+   "sha256": "87a141aeb74751d15a6b7a7ef08dd1737041db1e3742ca6e54548b1603c17a3d"
+  }
+ },
+ "angle-transmuter": {
+  "ir": {
+   "contracts": 25,
+   "sha256": "9c712894f6b60f291cb066928aecdf26ed3f817e28caa3cb383bd2636e96456a"
+  },
+  "project": null
+ },
+ "arbitrum-nitro-contracts": {
+  "ir": {
+   "contracts": 86,
+   "sha256": "41295a2e0f644697b99b52c0509cedc45abccc95229e69daa006a1869ba68abf"
+  },
+  "project": {
+   "contracts": 86,
+   "sha256": "e583de4e57878c75bbc264e65a6ea42949dc6e39b613916e7f2f75235b718bda"
+  }
+ },
+ "balancer-v3": {
+  "ir": {
+   "contracts": 27,
+   "sha256": "eb7ee56daf2b3f8914f682463bf95258696420e0b49bdcf8a2f1d0ac1d7c08af"
+  },
+  "project": {
+   "contracts": 27,
+   "sha256": "85c1d5b640e4359374d80c8e1ab6b4e09ad5738670480e23202a92be1c02c474"
+  }
+ },
+ "chainlink-evm": {
+  "ir": null,
+  "project": null
+ },
+ "compound-comet": {
+  "ir": {
+   "contracts": 78,
+   "sha256": "75504c4777f31080d95df95753ba0adc4643b1763d60b1e505ba7e6242beda00"
+  },
+  "project": {
+   "contracts": 68,
+   "sha256": "ff69937233e2b484260fd5de104bd91aaebaf85d8708e41e178895f3358263f9"
+  }
+ },
+ "eigenlayer": {
+  "ir": {
+   "contracts": 34,
+   "sha256": "9ba1d52997eba77e03a9ac1d4ad6cb559ab4c318a86e1043ede2a4fbcfe304fc"
+  },
+  "project": {
+   "contracts": 34,
+   "sha256": "933a48f29aaed2f3c9f564260400e6c33abf335f4fa82000ac8e4d2930ae6efa"
+  }
+ },
+ "ens-contracts": {
+  "ir": {
+   "contracts": 86,
+   "sha256": "983a2063790a9bb22382ebfc6acfaef0d61f41ba2b40b54407de930ecf197d02"
+  },
+  "project": {
+   "contracts": 86,
+   "sha256": "f0fdd56a35a49ad5752e05ecc9d87fdd6ea376d1e3f29a77fb7d221c995011cd"
+  }
+ },
+ "erc4337-account-abstraction": {
+  "ir": {
+   "contracts": 9,
+   "sha256": "3bd8d956f2970d8bae717d2afa38db3297ad5af1055d1d688c6ae9c4bf0fdfa9"
+  },
+  "project": {
+   "contracts": 9,
+   "sha256": "799d713f3e67f9ed87c4c78b2a89d912a2b8d261e013cb29ea02d220ad840c74"
+  }
+ },
+ "etherfi": {
+  "ir": {
+   "contracts": 48,
+   "sha256": "f4c9b332d13366f34d077fb4326dd01d620fbaef48697428d58fa1d4102d1ce8"
+  },
+  "project": {
+   "contracts": 48,
+   "sha256": "965f8b0dcc1d44b377d327a517c647c2c1bbb0e534feee2f0f87b22ab385fc61"
+  }
+ },
+ "euler-evc": {
+  "ir": {
+   "contracts": 5,
+   "sha256": "a6fdcd2da09d0aa5b79470ae95995572030967e9248a1a4a3672e27ca04a79ae"
+  },
+  "project": {
+   "contracts": 5,
+   "sha256": "e580ded39ce7415640de1c92cabcb109c757ce7e8560de0088bf9d3c5df10367"
+  }
+ },
+ "euler-price-oracle": {
+  "ir": {
+   "contracts": 19,
+   "sha256": "a17f95cdc4d7146d56146dc422b216cbce20edc9af34f97bb5795562a8552f8d"
+  },
+  "project": {
+   "contracts": 19,
+   "sha256": "2dee0168dac289ec5d39b71e454fb76f6be6340588ecd12bac5bdad2b7e953ba"
+  }
+ },
+ "euler-vault-kit": {
+  "ir": {
+   "contracts": 39,
+   "sha256": "0cfe4d8bbc13ae07388964fee9eb1c37db72714d55686466869cc4c98d281a23"
+  },
+  "project": {
+   "contracts": 39,
+   "sha256": "9aa621d142398f1cf0ab7a749120a5578486d76ba4f2da7d9c9fad44b9a96750"
+  }
+ },
+ "fluid": {
+  "ir": null,
+  "project": {
+   "contracts": 248,
+   "sha256": "9b9c444f5c465489ce8de562da3c4b094356fa2425c31409cef6a03ac9288454"
+  }
+ },
+ "fraxlend": {
+  "ir": {
+   "contracts": 10,
+   "sha256": "74a0fdefe315cc604d8bc311aa03d3ae336e18c4441ee58a6ed1c2c3796d3cb7"
+  },
+  "project": {
+   "contracts": 10,
+   "sha256": "3a6fe86367cab3396493ff017dbf61ad17245b2e638eb673fc135a79ac5e6b98"
+  }
+ },
+ "gearbox-v3": {
+  "ir": {
+   "contracts": 26,
+   "sha256": "e19b8aad4e09cf7edde362529e23d20f1364ed5adb371c42e5cdc10d7036dd95"
+  },
+  "project": {
+   "contracts": 26,
+   "sha256": "7f88c7ae3edcf6b7ec78d5cc1f4983150bc088735dd0986324492b5283b0fdbd"
+  }
+ },
+ "gmx-synthetics": {
+  "ir": null,
+  "project": {
+   "contracts": 189,
+   "sha256": "1019961bf44e017846fe43fe7301586035b972e1f6d112ff19facabd956b1e1b"
+  }
+ },
+ "hyperlane": {
+  "ir": {
+   "contracts": 149,
+   "sha256": "784dae6beaa4835faa1fce2cbf4d463f6bf7595ecfb2b88fb4b2ea8a7366c50e"
+  },
+  "project": {
+   "contracts": 149,
+   "sha256": "ddc548add96c8edd17187b816ef21c99d90c1b8e930509b3390925875da76a28"
+  }
+ },
+ "kyberswap-elastic": {
+  "ir": null,
+  "project": {
+   "contracts": 33,
+   "sha256": "ce3350c5bfdb1f63fb1e2877ef603789ab94a58234e36552a814283282f2e057"
+  }
+ },
+ "layerzero-v2": {
+  "ir": {
+   "contracts": 14,
+   "sha256": "de72f4b85dbda6d47dd885e4f206c2c65748336d3e8d8086f200b637fe801959"
+  },
+  "project": {
+   "contracts": 14,
+   "sha256": "a6e0c647e1321a046d5397dc737e2c7323eeab77f51705f23a8147d2b0856d8f"
+  }
+ },
+ "lfj-liquidity-book": {
+  "ir": {
+   "contracts": 23,
+   "sha256": "2c33ac6bc051d39ee45b9dfb052544b84f7b7b2c9fe133faf45715032603f8f8"
+  },
+  "project": {
+   "contracts": 23,
+   "sha256": "681ee34098d4c41b418a0e5dea909432f6b175676d5bb1084c9ffa9c44743a1e"
+  }
+ },
+ "lido-core": {
+  "ir": null,
+  "project": {
+   "contracts": 79,
+   "sha256": "0a227c602b1e75bb72eb5700262b08fce1a29357d5395bb79f0b46bbf84fe2a2"
+  }
+ },
+ "lido-dual-governance": {
+  "ir": {
+   "contracts": 31,
+   "sha256": "f137b82186e4d17d2e165b85ca2ae8f6c64faf9d1e29355df69c5d6a4a5f658e"
+  },
+  "project": {
+   "contracts": 31,
+   "sha256": "38efb31bc3032ee78723c7540761f35046fae4ebab6d37278825ae0ddd2e8d25"
+  }
+ },
+ "liquity-v2": {
+  "ir": {
+   "contracts": 44,
+   "sha256": "c06a76e26e5d1a72ed7783ab99ebb0f4d431d8df6cc1bff615cff20ed16d3158"
+  },
+  "project": {
+   "contracts": 44,
+   "sha256": "7f364a789762e40fbbc7a433f1bbab1bd106a59bbaa4b2078b1a2a6dbe8b1932"
+  }
+ },
+ "looksrare-v2": {
+  "ir": {
+   "contracts": 27,
+   "sha256": "615981bfb73515d639374e7b990f0dc02470505530b6a166260562e133cc45d3"
+  },
+  "project": {
+   "contracts": 27,
+   "sha256": "552ce35c555c207b896c55aaf81a17e1217a292ac424721d27ae7dd2dd568623"
+  }
+ },
+ "metamorpho": {
+  "ir": {
+   "contracts": 15,
+   "sha256": "30b4ac90b7522cb94fd6551b8e431367462180d4063257b138b5d705a10222ac"
+  },
+  "project": {
+   "contracts": 15,
+   "sha256": "8124fa5444a1e62445bb7d39dd618dcf827aae5e1cb684ea72eec9872b1711f8"
+  }
+ },
+ "morpho-blue": {
+  "ir": {
+   "contracts": 23,
+   "sha256": "121fb10a407714f1ecc32fa99958c9c038f1534b6951fad193fa8d3a63621cde"
+  },
+  "project": {
+   "contracts": 23,
+   "sha256": "da96a48bbd855a85d6b811addeaa84f0e5745235667ed51c5d8292815adbcb37"
+  }
+ },
+ "morpho-blue-irm": {
+  "ir": {
+   "contracts": 8,
+   "sha256": "49098841597806a247d968d81e46badb2f72d4196f2006515bed295d771f6a7d"
+  },
+  "project": {
+   "contracts": 8,
+   "sha256": "32054f1dad703b2b5a970f50f5aaaebb988e32937adcbe883dd11a7800605b49"
+  }
+ },
+ "morpho-vault-v2": {
+  "ir": {
+   "contracts": 26,
+   "sha256": "966ddc340d9d35e11c3adc01348a4de1bf25b0c6bd45b752ff1210e86f731787"
+  },
+  "project": {
+   "contracts": 26,
+   "sha256": "966ddc340d9d35e11c3adc01348a4de1bf25b0c6bd45b752ff1210e86f731787"
+  }
+ },
+ "openzeppelin-contracts": {
+  "ir": {
+   "contracts": 78,
+   "sha256": "bdd386e621c1f4e5efba8ba5f2eba24f393fd51b373071c059c430d986033ea1"
+  },
+  "project": {
+   "contracts": 78,
+   "sha256": "a7612f0f0e5cf2bca133c21fa246a3563f9391c8ffcde01f54dac4bb47b1dad8"
+  }
+ },
+ "optimism-bedrock": {
+  "ir": null,
+  "project": {
+   "contracts": 148,
+   "sha256": "4ed874b351d98cbe2dcfbcfd75574ffec7c98c2be03ce533843628501d09f41c"
+  }
+ },
+ "pancakeswap-infinity-core": {
+  "ir": {
+   "contracts": 56,
+   "sha256": "651601d5936a106e145a05576ba2e0667df82479bc8d6fe84fff98e9d2acc7b5"
+  },
+  "project": {
+   "contracts": 56,
+   "sha256": "651601d5936a106e145a05576ba2e0667df82479bc8d6fe84fff98e9d2acc7b5"
+  }
+ },
+ "pendle-v2": {
+  "ir": {
+   "contracts": 151,
+   "sha256": "98088f435e627fa85a340e7ce1ddea24fcce11a1a8ee4fa632206f2c98f99edd"
+  },
+  "project": {
+   "contracts": 151,
+   "sha256": "98088f435e627fa85a340e7ce1ddea24fcce11a1a8ee4fa632206f2c98f99edd"
+  }
+ },
+ "polymarket-ctf-exchange": {
+  "ir": null,
+  "project": {
+   "contracts": 14,
+   "sha256": "4a8445784a2139aefaf047cf3113389ddffd959e571187d28537b44e7883ef86"
+  }
+ },
+ "puffer": {
+  "ir": null,
+  "project": null
+ },
+ "sablier-lockup": {
+  "ir": null,
+  "project": null
+ },
+ "safe-smart-account": {
+  "ir": {
+   "contracts": 27,
+   "sha256": "aa75a2e34019131894c72062b62f63f3e1f2eac5013878be0e6036875bdc7436"
+  },
+  "project": {
+   "contracts": 27,
+   "sha256": "5e5e6ace524c65af1dea0dac2130a1d2ee7562dc36fb23acb717a75f765caf4b"
+  }
+ },
+ "seaport": {
+  "ir": {
+   "contracts": 39,
+   "sha256": "df9eaab49d0cd6118b2934adcacf60f1ee85b4e7d2dbc3632978c500e9b504e6"
+  },
+  "project": {
+   "contracts": 39,
+   "sha256": "ea6c94cee9ec03ce693af299d325f403c032757704d64ed887c49e85be8ddb50"
+  }
+ },
+ "silo-v2": {
+  "ir": {
+   "contracts": 89,
+   "sha256": "2eac14c776c530e325501fabb1e0a55479b60cc362423cd363326efb43c0c042"
+  },
+  "project": {
+   "contracts": 89,
+   "sha256": "0e209b26921712f6a9b542850228c8b8a1f1555ce2ee8d25280f76c7015fa756"
+  }
+ },
+ "sky-usds": {
+  "ir": {
+   "contracts": 3,
+   "sha256": "8b9e784c927842c2244146be6fc2a87c96f92e3de97f49da9e8dbdf05780662a"
+  },
+  "project": {
+   "contracts": 3,
+   "sha256": "c7ab2ba70105a50d124d508cbed0a2b14700030c5fa7d274d78b7565a0cad449"
+  }
+ },
+ "solady": {
+  "ir": {
+   "contracts": 69,
+   "sha256": "a9068d2198e81b7e3ee005d6921e5739e48f02a27b5366a1d3675f5b61dfcf5d"
+  },
+  "project": {
+   "contracts": 69,
+   "sha256": "9cb3f254de78f67d02cb233eab8a8d05c7bce25e6f57d49f8a44eb7c16b3007f"
+  }
+ },
+ "solmate": {
+  "ir": {
+   "contracts": 11,
+   "sha256": "c6d567aefd9d94b69b115f0b3b95e186d1568b45112fcd7bc493b95facae2c3b"
+  },
+  "project": {
+   "contracts": 11,
+   "sha256": "99ad8d4b45783d22184657e5d72ea06e29ebdf687b64815d03cc05ca33e1bfd0"
+  }
+ },
+ "stargate-v2": {
+  "ir": {
+   "contracts": 62,
+   "sha256": "5e2a12137da6796da39df1885698e917ed5dd4a98046e03994cb0913e4646423"
+  },
+  "project": {
+   "contracts": 62,
+   "sha256": "387e9a14ab77d88e512a5c5379e7aeabf63dd927718dc0d8d29dd08c338e9882"
+  }
+ },
+ "symbiotic-core": {
+  "ir": {
+   "contracts": 143,
+   "sha256": "e38be02c48d3743acc295a20c9a8f08a8a47f697270503b8e6c021170ac86a3c"
+  },
+  "project": {
+   "contracts": 143,
+   "sha256": "6d28d1cef9979a50f86e5c93a77ca8d1ddaec907e2539249d550e588159b9f78"
+  }
+ },
+ "synthetix-v3": {
+  "ir": null,
+  "project": null
+ },
+ "uniswap-permit2": {
+  "ir": {
+   "contracts": 8,
+   "sha256": "eeabad5716a6023f3c21882b9e4cc8d598fb5a4cba5488eb93da0b5ee3e6e24f"
+  },
+  "project": {
+   "contracts": 8,
+   "sha256": "eeabad5716a6023f3c21882b9e4cc8d598fb5a4cba5488eb93da0b5ee3e6e24f"
+  }
+ },
+ "uniswap-universal-router": {
+  "ir": {
+   "contracts": 16,
+   "sha256": "7b2017a826f1eabb6a0a79dc2b7666f76a1be59e663317d8561ffc2a9b56a2b9"
+  },
+  "project": {
+   "contracts": 16,
+   "sha256": "7b2017a826f1eabb6a0a79dc2b7666f76a1be59e663317d8561ffc2a9b56a2b9"
+  }
+ },
+ "uniswap-v3-core-0.8": {
+  "ir": {
+   "contracts": 17,
+   "sha256": "67722bab79616f19915f6c4ba06a22f665b052a267b1e4886cb2a21cd7522de1"
+  },
+  "project": {
+   "contracts": 17,
+   "sha256": "8b75c43b1cdd43086896163fd5869f4148e4dce9d18db91dee0a130eeb0a571e"
+  }
+ },
+ "uniswap-v3-periphery-0.8": {
+  "ir": {
+   "contracts": 27,
+   "sha256": "d1ccd60fde01a9f97936f75d09a3331646cb0a95332936b8b0d746af7997e197"
+  },
+  "project": null
+ },
+ "uniswap-v4-core": {
+  "ir": {
+   "contracts": 30,
+   "sha256": "1d6a02f8a8ea7cbbd5bc5b302812ad77507cd78cb33479f42f31f10a15085748"
+  },
+  "project": {
+   "contracts": 30,
+   "sha256": "1d6a02f8a8ea7cbbd5bc5b302812ad77507cd78cb33479f42f31f10a15085748"
+  }
+ },
+ "uniswap-v4-periphery": {
+  "ir": {
+   "contracts": 45,
+   "sha256": "bc22d3e43a0fb08337aeede53aeae748e22c11707096dc46b2226ae73470bd51"
+  },
+  "project": {
+   "contracts": 45,
+   "sha256": "b990931b89f0dbf776de9d884a0f7634b7a110ad3d60c6aa7d21429964b2d443"
+  }
+ },
+ "uniswapx": {
+  "ir": {
+   "contracts": 43,
+   "sha256": "d78241eec1e25fe5b08340b3b520caec6c598540eaf74bbc2846619386e4701d"
+  },
+  "project": {
+   "contracts": 43,
+   "sha256": "b3eec96ea2332e503adc821b430f239fda0ab439157466f1ade2316c4ca4add3"
+  }
+ },
+ "yearn-tokenized-strategy": {
+  "ir": {
+   "contracts": 2,
+   "sha256": "6f21cf8c34d8b80fcb1d3597bfc76eed70ceb29539818c7e6099d0907d8d371a"
+  },
+  "project": {
+   "contracts": 2,
+   "sha256": "336c0cd2d7d27e3a69fb6b1470c6bd01bb915cfe4ab7ebc59645c08706aecb7b"
+  }
+ },
+ "zerodev-kernel": {
+  "ir": {
+   "contracts": 6,
+   "sha256": "1ee96a3249579093a65e3b9277b70f0475463a30fb0eaf5c98cf0f716c72b67d"
+  },
+  "project": {
+   "contracts": 6,
+   "sha256": "1ee96a3249579093a65e3b9277b70f0475463a30fb0eaf5c98cf0f716c72b67d"
+  }
+ }
+}

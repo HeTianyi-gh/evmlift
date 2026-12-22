@@ -1,0 +1,16 @@
+[package]
+name = "evmlift"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Solidity (via-IR bytecode + solc metadata) -> verified SSA lift -> Cranelift JIT, with exact EVM gas"
+
+[dependencies]
+cranelift-codegen = "0.139"
+cranelift-frontend = "0.139"
+cranelift-jit = "0.139"
+cranelift-module = "0.139"
+cranelift-native = "0.139"
+ruint = "1.21"
+tiny-keccak = { version = "2", features = ["keccak"] }
