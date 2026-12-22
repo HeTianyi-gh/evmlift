@@ -10,8 +10,8 @@ The result behaves exactly like the EVM, including gas. The EVM's environment (s
 provided by the embedder through a `Host`.
 
 **Out of scope:** contract creation code (constructors run on the embedder's interpreter; lifted code may still
-execute `CREATE`, which the host handles), ahead-of-time compilation, and EIP-8037 state gas. Forks up to Osaka are
-supported.
+execute `CREATE`, which the host handles), solc's legacy pipeline (contracts must be compiled via-IR), ahead-of-time
+compilation, and EIP-8037 state gas. Forks up to Osaka are supported.
 
 ## Goals
 
@@ -23,7 +23,7 @@ supported.
 
 **Nice to have**
 - Contract-to-contract calls that do not save and reload everything.
-- solc's legacy pipeline and older solc versions.
+- Older solc versions.
 
 Among correct designs, prefer the fastest compiled program, then the fewest assumptions about solc's internals.
 
@@ -37,7 +37,7 @@ Among correct designs, prefer the fastest compiled program, then the fewest assu
 - **Every assumption is checked.** The verifier rejects a contract that does not fit. solc's internals affect which
   contracts we cover, never whether the result is correct.
 
-Corpus measurements behind these choices are in `corpus/FINDINGS.md`.
+Contract corpus measurements behind these choices are in `corpus/FINDINGS.md`.
 
 ## API
 
@@ -47,24 +47,25 @@ let program: Program<H> = artifact.bind(&deployed_bytecode)?;                   
 program.call(&mut host, &frame);
 ```
 
-`compile` runs solc, verifies, lifts and generates code. It fails with *not liftable* if the verifier rejects the
-contract; the embedder then uses its interpreter. `options` holds the fork and the resource limits.
+`compile` runs solc, verifies, lifts and generates code. It requires `viaIR` in the compiler settings, and fails with
+*not liftable* if the verifier rejects the contract; the embedder then uses its interpreter. `options` holds the fork
+and the resource limits.
 
-**Deploy-time values** are immutables, library addresses, and the self-address of legacy libraries. solc leaves
-placeholders for them in the bytecode, filled in at or before deployment. It reports their positions, except for the
-last, which has a fixed prefix. They are inputs to the native code, so one artifact serves every deployment of a
-contract.
+**Deploy-time values** are immutables and library addresses. solc leaves placeholders for them in the bytecode, filled
+in at or before deployment, and reports their positions. They are inputs to the native code, so one artifact serves
+every deployment of a contract.
 
 **`bind`** reads the deploy-time values from the deployed bytecode. It rejects the deployment unless:
 1. the length equals the compiled code's;
-2. every byte outside deploy-time values and metadata trailers is equal;
+2. every byte outside deploy-time values and metadata source hashes is equal;
 3. a value that appears in several places is the same in all of them.
 
-Metadata trailers are exempt because they hash the source text, so a comment changes them. They lie outside
-executable code, and code that reads itself sees the deployment's real bytes.
+The source hash in a metadata trailer is exempt because a comment changes it. The rest of the trailer, such as the
+compiler version, must match. Only hashes after all code that can run are exempt, and code that reads itself sees the
+deployment's real bytes.
 
-`artifact.template_hash()` hashes the code with deploy-time values and trailers zeroed. It identifies the program; a
-cache of native code must also key on fork, target and evmlift version.
+`artifact.template_hash()` hashes the code with deploy-time values and source hashes zeroed. It identifies the program;
+a cache of native code must also key on fork, target and evmlift version.
 
 Compiling a deployment's values in as constants (`artifact.specialize`) is future work. By default, deployments share
 code to spare the instruction cache.
@@ -75,8 +76,11 @@ The verifier interprets each function's stack abstractly, tracking depth and whi
 return address. It accepts a contract only if:
 - every jump goes to a known label or is a return;
 - every call and return matches solc's parameter and return counts;
-- the return address is only jumped to or dropped;
-- each block has a bounded number of stack shapes.
+- the return address is only jumped to or dropped, never passed on, returned or read as data;
+- every function starts at an instruction, and either can return or never does, as its callers assume;
+- every deploy-time value is the operand of a `PUSH`;
+- each block has a bounded number of stack shapes;
+- every recursive cycle deepens the EVM stack, because the stack limit is what bounds native recursion.
 
 A block entered with different shapes is copied per shape, so every slot has one meaning and every branch target is
 static. Deploy-time values are treated as unknown data, so acceptance holds for every deployment.
@@ -97,9 +101,11 @@ halt earlier within the segment, but a halted frame is rolled back and its gas c
 
 **Stack limit.** The EVM halts beyond 1024 stack slots, and so must we, although the stack no longer exists. Depth at
 every point is known relative to the function's entry.
-- Without recursion, the maximum is computed at compile time. Within the limit, no check is emitted.
-- Functions in or reachable from a recursive cycle receive their base depth as an argument, and each segment checks
-  that its maximum depth fits.
+- Without recursion, the maximum is computed at compile time. Within the limit, no check is emitted; beyond it, every
+  function is checked.
+- Functions in or reachable from a recursive cycle are checked. A checked function receives its base depth as an
+  argument, and each segment checks that its maximum depth fits. Functions that call a checked one receive their base
+  depth too, to pass it on.
 
 **Memory.** EVM memory is a reserved address range whose base never moves. Accesses check bounds, and a helper grows it
 and charges for expansion.
@@ -129,16 +135,61 @@ whole execution, and the embedder must discard its state changes.
 
 In a frame that halts exceptionally, the halt reason and the trace of host accesses may differ.
 
-**How it is checked**
+**How it is checked.** Two corpora back the checks:
+- the **contract corpus**: open source Solidity projects, their contracts, and the versions of each contract;
+- the **transaction corpus**: mainnet transactions that run those contracts, with their prestate and result.
+
+The checks:
 - **Per opcode:** SMT proofs that each inline lowering equals the 256-bit operation, for all inputs.
 - **Per contract:** a validator, independent of the lifter, compares bytecode with CLIF: values, control flow, effect
-  order, gas and stack guards. It runs in CI over the corpus, and on demand with `evmlift validate`. It is not part of
-  `compile`.
-- **End to end:** execution is compared with revm, results and gas exactly, and fuzzed with mutated bytecode and
-  hostile inputs. Every executed instruction must be one the verifier reached.
+  order, gas and stack guards. It runs in CI over the contract corpus, and on demand with `evmlift validate`. It is
+  not part of `compile`.
+- **End to end:** real transactions must reproduce the chain's result (see *Transaction benchmark*). Execution is also
+compared with revm, results and gas exactly, and fuzzed with mutated bytecode and hostile inputs. Every executed
+instruction must be one the verifier reached.
 
 Runtime helpers and the `Host` are tested, not proven. A contract that has not been validated relies on the lifter and
 codegen being correct.
+
+## Transaction benchmark
+
+The transaction corpus holds real Ethereum mainnet transactions, replayed from their prestate. They check the whole
+system end to end and measure what compiled code gains. Most run in **hybrid mode**: compiled contracts run natively,
+everything else on revm.
+
+The tool is a separate crate, `evmlift-bench`, so the library does not depend on revm. It has three commands.
+
+**`capture <tx hash>`** builds a case from an archive node with tracing. A case holds:
+- the signed transaction, block environment and any block hashes it reads;
+- the prestate at the transaction's position in its block: every account, storage slot and code it touches;
+- the expected result **from the chain**: status, gas used, logs and state changes.
+
+Capture then replays the case on revm and rejects it unless it reproduces the chain exactly. The chain, not a previous
+run of ours, is the reference.
+
+**`replay`** runs every case in hybrid mode and compares it with the chain's result: status, gas, logs, and every
+balance, nonce, code and storage change. No account is exempt and no validity check is turned off. Reading state that is
+not in the case is an error, never zero. On a mismatch, it reruns the case on revm and reports the first contract call
+that differs.
+
+**`bench`** measures N runs of the set, revm only against hybrid.
+- Contracts are compiled and bound beforehand. State is in memory, and every run starts from the same prestate.
+- The two modes alternate within one process, in random case order. Revm against itself gives the noise floor.
+- Only execution is timed. Status and gas are checked after every run, outside the timer.
+- Results are per case and overall, with the share of gas that ran natively. A case in which nothing ran natively is an
+  error: it would measure revm twice.
+
+**Contracts and versions.** The transactions run contracts of the contract corpus. A contract there can have several
+versions, because what is deployed rarely matches a project's latest source. A deployed version is pinned by the hash of
+its exact compiler input, taken from Sourcify, and lists the addresses that run it; `bind` confirms each one. A case
+records which version of which contract each address ran, and must run at least one.
+
+**Which transactions.** 2,000, spread across contracts. They come from randomly chosen blocks. Selection repeatedly
+takes the contract with the fewest transactions so far and picks one at random, with a fixed seed, preferring a
+combination of contracts not seen yet. All versions and deployments count as one contract. A small hand-picked group
+covers what sampling misses, such as out-of-gas and contracts that branch on `gasleft()`. Because contracts count
+equally, the overall result is not a mainnet average. The transaction corpus is committed in compressed form, so running
+it needs no node.
 
 ## Memory safety
 
