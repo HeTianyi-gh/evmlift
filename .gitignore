@@ -1,6 +1,44 @@
-/target
+# Rust
+target/
+**/*.rs.bk
+*.pdb
+**/mutants.out*/
+fuzz/artifacts/
+fuzz/corpus/
+*.profraw
+*.profdata
+
+# Profiling
+perf.data*
+flamegraph.svg
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Generated corpus
 /corpus/src/
 /corpus/out/
 /corpus/logs/
-__pycache__/
 /corpus/tools/
+
+# Editors and agents
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.claude/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
