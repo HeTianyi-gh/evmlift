@@ -5,7 +5,7 @@ usage: python3 tools/corpus/reproduce.py [name ...]
 """
 import platform, shutil, sys
 import analyze, build, fetch, recompile, toolchain, verify
-from common import PINS, VARIANTS
+from common import PINS
 
 
 def main(names):
@@ -15,8 +15,7 @@ def main(names):
     if missing: raise SystemExit(f"please install: {', '.join(missing)}")
     toolchain.main()
     fetch.main(names)
-    for v in VARIANTS:
-        for step in (build, recompile, analyze): step.main([v, *names])
+    for step in (build, recompile, analyze): step.main(names)
     verify.main(names)
 
 

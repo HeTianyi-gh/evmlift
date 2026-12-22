@@ -23,14 +23,15 @@ Read `DESIGN.md` before changing anything; it is the source of truth for scope a
   "changed in" notes in documents or code. Edit `DESIGN.md` in place so it describes the current design; Git has
   the history.
 - **Keep `DESIGN.md` true.** A change that alters a design decision updates it in the same commit.
-- **`DESIGN.md` is design only.** Short: decisions, guarantees and their reasons. Measurements go in
-  `corpus/FINDINGS.md`; working notes go nowhere.
+- **`DESIGN.md` is design only.** Short: decisions, guarantees and their reasons, no measurements or
+  working notes.
 - **Self-contained:** everything in the repo must make sense to, and work for, someone who has only the repo. Cite
   public sources, and use repo-relative paths.
 - **Smallest change that works.** No speculative features, options or abstractions. Leave unrelated code alone.
 - **Prove it with a check.** Lifter changes run against the whole contract corpus. Codegen changes run against revm,
   comparing results and gas exactly.
-- **Contract corpus:** see `corpus/README.md` to fetch and build it. `corpus/src` and `corpus/out` are never committed.
+- **Contract corpus:** see `corpus/README.md` to fetch and build it.
+  `corpus/contracts` and `corpus/out` are never committed.
 - **Linear history:** always squash a branch into a single commit on top of `main`. No merge commits.
 - **Commit messages:** `<type>(<optional scope>): <short summary>`, e.g. `fix(lift): reject calls with missing
   arguments`. Types: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `build`, `ci`, `chore`.

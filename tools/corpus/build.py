@@ -1,43 +1,40 @@
 #!/usr/bin/env python3
 """Build every fetched corpus project via-IR with forge, keeping build-info (full solc input + output).
 
-usage: build.py <variant> [name ...]
-  variant = ir       force the via-IR pipeline
-            project  the project's own pipeline choice (via_ir from its config)
-  both variants force the optimizer on (deployed code is optimized) and keep the project's runs.
-Per project: corpus/out/<variant>/<name>/{build-info,artifacts,cache,build.json}, log corpus/logs/build/<variant>/<name>.log.
+usage: build.py [name ...]
+Per project: corpus/out/ir/<name>/{build-info,artifacts,cache,build.json}, log corpus/logs/build/<name>.log.
 Forge resolves the project's solc version, remappings and dependencies; we force --via-ir --optimize
-(the project's optimizer_runs is kept) and skip test/script files. The build-info's recorded solc input is
+(deployed code is optimized; the project's optimizer_runs is kept) and skip test/script files. The build-info's recorded solc input is
 then replayed by recompile.py to obtain outputs forge does not pass through (functionDebugData).
 """
 import json, os, shutil, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
-from common import CORPUS, ENV, FORGE, projects
+from common import CORPUS, ENV, FORGE, OUT, projects, workers
 
 SKIP = ["test", "script", "*/test/*", "*/tests/*", "*/mock/*", "*/mocks/*", "*Mock*", "*/script/*", "*/scripts/*", "*/harness/*", "*Harness*"]
 TIMEOUT_S = 3600
 MEM_LIMIT = 32 * 1024**3          # address-space cap per process (forge and every solc it spawns)
-PARALLEL = 3
+JOB_GB = 3                      # planned memory per project
+LOGS = os.path.join(CORPUS, "logs", "build")
 
 
-def build(p, VARIANT):
+def build(p):
     name = p["name"]
-    proj = os.path.join(CORPUS, "src", name, p.get("root", ""))
-    out = os.path.join(CORPUS, "out", VARIANT, name)
+    proj = os.path.join(CORPUS, "contracts", name, p.get("root", ""))
+    out = os.path.join(OUT, name)
     shutil.rmtree(out, ignore_errors=True); os.makedirs(out)
     cmd = ["prlimit", f"--as={MEM_LIMIT}", "--stack=unlimited", "--",
-           FORGE, "build", "--offline", "--root", proj, "--optimize",
+           FORGE, "build", "--offline", "--root", proj, "--via-ir", "--optimize",
            "--skip", *SKIP,
            "--build-info", "--build-info-path", os.path.join(out, "build-info"),
            "--out", os.path.join(out, "artifacts"), "--cache-path", os.path.join(out, "cache"),
            "--json"]
-    if VARIANT == "ir": cmd.insert(cmd.index("--optimize"), "--via-ir")
     if p.get("layout") == "hardhat": cmd.insert(cmd.index("--optimize"), "--hardhat")
     if p.get("root"):   # monorepo: JS deps are usually hoisted to the repository's top-level node_modules
-        top = os.path.join(CORPUS, "src", name)
+        top = os.path.join(CORPUS, "contracts", name)
         libs = [d for d in (os.path.join(proj, "lib"), os.path.join(proj, "node_modules"), os.path.join(top, "node_modules"), os.path.join(top, "lib")) if os.path.isdir(d)]
         for d in libs: cmd[cmd.index("--optimize"):cmd.index("--optimize")] = ["--lib-paths", d]
-    top_src = os.path.join(CORPUS, "src", name)
+    top_src = os.path.join(CORPUS, "contracts", name)
     cmd += [a.replace("{src}", top_src) for a in p.get("forge_args", [])]
     env = {**ENV, **p.get("env", {})}
     res = {"cmd": " ".join(cmd[4:]), "env": p.get("env", {})}
@@ -45,7 +42,7 @@ def build(p, VARIANT):
         res["status"] = "missing-source"
     else:
         t = time.time()
-        logp = os.path.join(CORPUS, "logs", "build", VARIANT, name + ".log")
+        logp = os.path.join(LOGS, name + ".log")
         with open(logp, "w") as log:
             try:
                 rc = subprocess.run(cmd, cwd=proj, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=TIMEOUT_S).returncode
@@ -73,12 +70,11 @@ def build(p, VARIANT):
     return name, res
 
 
-def main(args):
-    variant, names = args[0], args[1:]
-    os.makedirs(os.path.join(CORPUS, "logs", "build", variant), exist_ok=True)
-    with ThreadPoolExecutor(PARALLEL) as ex:
-        for name, res in ex.map(lambda p: build(p, variant), projects(names)):
-            print(f"{variant:8s}{name:32s} {res['status']:14s} {res.get('seconds', '')}", flush=True)
+def main(names):
+    os.makedirs(LOGS, exist_ok=True)
+    with ThreadPoolExecutor(workers(JOB_GB)) as ex:
+        for name, res in ex.map(build, projects(names)):
+            print(f"{name:32s} {res['status']:14s} {res.get('seconds', '')}", flush=True)
 
 
 if __name__ == "__main__":

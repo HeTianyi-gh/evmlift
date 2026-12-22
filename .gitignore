@@ -19,7 +19,7 @@ __pycache__/
 venv/
 
 # Generated corpus
-/corpus/src/
+/corpus/contracts/
 /corpus/out/
 /corpus/logs/
 /corpus/tools/

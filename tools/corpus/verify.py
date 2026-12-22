@@ -6,10 +6,10 @@ Library placeholders and solc's metadata trailers are zeroed first: the metadata
 differs between machines although the program does not.
 """
 import glob, hashlib, json, os, re, sys
-from common import CORPUS, VARIANTS, projects
+from common import CORPUS, OUT, projects
 
 EXPECTED = os.path.join(CORPUS, "expected.json")
-# CBOR map whose first key is "ipfs" or "bzzr1", or "solc"/"experimental" alone, up to its two length bytes
+# CBOR map whose first key is "ipfs" or "bzzr1", with its two length bytes. Trailers without a hash are the same everywhere.
 TRAILER = re.compile(rb"[\xa1-\xa4](?:dipfsX\x22.{34}|ebzzr1X\x20.{32})(?:lexperimental\xf5)?(?:dsolcC.{3}|dsolcx.[\x20-\x7e]+?)?\x00.", re.S)
 
 
@@ -18,9 +18,9 @@ def normalize(obj):
     return TRAILER.sub(lambda m: bytes(len(m[0])), code)
 
 
-def fingerprint(variant, name):
+def fingerprint(name):
     seen = set()
-    for f in glob.glob(os.path.join(CORPUS, "out", variant, name, "solc", "*.json")):
+    for f in glob.glob(os.path.join(OUT, name, "solc", "*.json")):
         for path, cs in json.load(open(f)).get("contracts", {}).items():
             for cname, c in cs.items():
                 obj = c.get("evm", {}).get("deployedBytecode", {}).get("object")
@@ -35,9 +35,9 @@ def main(args):
     expected = json.load(open(EXPECTED)) if os.path.exists(EXPECTED) else {}
     bad = []
     for name in names:
-        got = {v: fingerprint(v, name) for v in VARIANTS}
+        got = fingerprint(name)
         if update: expected[name] = got
-        elif got != expected.get(name):
+        elif name not in expected or got != expected[name]:
             bad.append(name); print(f"{name}: MISMATCH\n  expected {expected.get(name)}\n  got      {got}")
     if update:
         with open(EXPECTED, "w") as f: f.write(json.dumps(dict(sorted(expected.items())), indent=1) + "\n")

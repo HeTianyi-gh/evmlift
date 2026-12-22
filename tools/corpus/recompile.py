@@ -2,30 +2,36 @@
 """Re-run solc on forge's recorded input (build-info) with only the output selection changed,
 for project-owned sources. Same solc binary, same settings, same sources => same bytecode as forge.
 
-usage: recompile.py <variant> [name ...]
-Output: corpus/out/<variant>/<name>/solc/<build-info-id>.json (solc standard-JSON output).
+usage: recompile.py [name ...]
+Output: corpus/out/ir/<name>/solc/<build-info-id>.json (solc standard-JSON output).
 """
 import glob, json, os, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from analyze import owned
-from common import CORPUS, projects, solc as solc_path
+from common import CORPUS, OUT, projects, solc as solc_path, workers
 
 SELECT = [f"evm.{k}.{f}" for k in ("bytecode", "deployedBytecode") for f in ("object", "sourceMap", "functionDebugData")] + \
          ["evm.deployedBytecode.immutableReferences", "evm.deployedBytecode.linkReferences", "evm.methodIdentifiers"]
 MEM_LIMIT = 32 * 1024**3
+JOB_GB = 3                      # planned memory per solc
+
+
+def solc_flags(inp):
+    """Forge's own input keys (basePath, includePaths, allowPaths) as solc CLI flags, as forge does."""
+    flags = []
+    if inp.get("basePath"): flags += ["--base-path", inp["basePath"]]
+    for ip in inp.get("includePaths", []) or []: flags += ["--include-path", ip]
+    if inp.get("allowPaths"): flags += ["--allow-paths", ",".join(inp["allowPaths"])]
+    return flags
 
 
 def one(bi_path):
     d = json.load(open(bi_path)); ver = d["solcVersion"]
     solc = solc_path(ver)
-    # keep only solc standard-JSON keys; forge's own keys (basePath, includePaths, allowPaths) become CLI flags, as forge does
     inp = {k: d["input"][k] for k in ("language", "sources", "settings")}
     base = d["input"].get("basePath")
     orig_sources = inp["sources"]
-    flags = []
-    if d["input"].get("basePath"): flags += ["--base-path", d["input"]["basePath"]]
-    for ip in d["input"].get("includePaths", []) or []: flags += ["--include-path", ip]
-    if d["input"].get("allowPaths"): flags += ["--allow-paths", ",".join(d["input"]["allowPaths"])]
+    flags = solc_flags(d["input"])
     files = [f for f in inp["sources"] if owned(f)]
     if not files: return bi_path, "no-owned-sources"
     inp["settings"]["outputSelection"] = {f: {"*": SELECT} for f in files}
@@ -52,10 +58,9 @@ def one(bi_path):
     return bi_path, ("errors: " + errs[0]) if errs else "ok"
 
 
-def main(args):
-    variant, names = args[0], args[1:]
-    jobs = [bi for p in projects(names) for bi in sorted(glob.glob(os.path.join(CORPUS, "out", variant, p["name"], "build-info", "*.json")))]
-    with ThreadPoolExecutor(4) as ex:
+def main(names):
+    jobs = [bi for p in projects(names) for bi in sorted(glob.glob(os.path.join(OUT, p["name"], "build-info", "*.json")))]
+    with ThreadPoolExecutor(workers(JOB_GB)) as ex:
         for bi, st in ex.map(one, jobs):
             print(f"{os.path.relpath(bi, CORPUS):90s} {st}", flush=True)
 

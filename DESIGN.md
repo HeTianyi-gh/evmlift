@@ -37,7 +37,7 @@ Among correct designs, prefer the fastest compiled program, then the fewest assu
 - **Every assumption is checked.** The verifier rejects a contract that does not fit. solc's internals affect which
   contracts we cover, never whether the result is correct.
 
-Contract corpus measurements behind these choices are in `corpus/FINDINGS.md`.
+`tools/corpus/findings.py` prints the contract corpus measurements behind these choices.
 
 ## API
 
@@ -159,37 +159,49 @@ everything else on revm.
 
 The tool is a separate crate, `evmlift-bench`, so the library does not depend on revm. It has three commands.
 
-**`capture <tx hash>`** builds a case from an archive node with tracing. A case holds:
+**`capture <tx hash>`** captures a transaction from an archive node with tracing. What is captured:
 - the signed transaction, block environment and any block hashes it reads;
 - the prestate at the transaction's position in its block: every account, storage slot and code it touches;
 - the expected result **from the chain**: status, gas used, logs and state changes.
 
-Capture then replays the case on revm and rejects it unless it reproduces the chain exactly. The chain, not a previous
-run of ours, is the reference.
+Capture then replays the transaction on revm and rejects it unless it reproduces the chain exactly. The chain, not a
+previous run of ours, is the reference.
 
-**`replay`** runs every case in hybrid mode and compares it with the chain's result: status, gas, logs, and every
-balance, nonce, code and storage change. No account is exempt and no validity check is turned off. Reading state that is
-not in the case is an error, never zero. On a mismatch, it reruns the case on revm and reports the first contract call
-that differs.
+**`replay`** runs every transaction in hybrid mode and compares it with the chain's result: status, gas, logs, and every
+balance, nonce, code and storage change. No account is exempt and no validity check is turned off. Reading state that
+was not captured is an error, never zero. On a mismatch, it reruns the transaction on revm and reports the first
+contract call that differs.
 
 **`bench`** measures N runs of the set, revm only against hybrid.
 - Contracts are compiled and bound beforehand. State is in memory, and every run starts from the same prestate.
-- The two modes alternate within one process, in random case order. Revm against itself gives the noise floor.
+- The two modes alternate within one process, in random transaction order. Revm against itself gives the noise floor.
 - Only execution is timed. Status and gas are checked after every run, outside the timer.
-- Results are per case and overall, with the share of gas that ran natively. A case in which nothing ran natively is an
-  error: it would measure revm twice.
+- Results are per transaction and overall, with the share of gas that ran natively. A transaction in which nothing ran
+  natively is an error: it would measure revm twice.
 
-**Contracts and versions.** The transactions run contracts of the contract corpus. A contract there can have several
-versions, because what is deployed rarely matches a project's latest source. A deployed version is pinned by the hash of
-its exact compiler input, taken from Sourcify, and lists the addresses that run it; `bind` confirms each one. A case
-records which version of which contract each address ran, and must run at least one.
+**Contracts, versions and recipes.** The transactions run contracts of the contract corpus. A contract there can have
+several versions, because what is deployed rarely matches a project's latest source. Each deployed version has a
+**recipe**, a file in `corpus/recipes/`: the bytecode, what solc reported about it (functions and positions of
+deploy-time values), and the hash of its exact compiler input. It also lists addresses that run it and is named after
+one of them, for human readers only. A tool makes the recipe from the on-chain bytecode and the source, taken from
+Sourcify, and can check it again for as long as the source is available. Recipes are committed, so running the benchmark
+needs neither the source nor solc.
 
-**Which transactions.** 2,000, spread across contracts. They come from randomly chosen blocks. Selection repeatedly
-takes the contract with the fewest transactions so far and picks one at random, with a fixed seed, preferring a
-combination of contracts not seen yet. All versions and deployments count as one contract. A small hand-picked group
-covers what sampling misses, such as out-of-gas and contracts that branch on `gasleft()`. Because contracts count
-equally, the overall result is not a mainnet average. The transaction corpus is committed in compressed form, so running
-it needs no node.
+Transactions and recipes do not refer to each other. Code in a prestate that `bind` accepts for a recipe runs natively;
+all other code runs on revm. New recipes can therefore change how much of an old batch runs natively, which the reported
+share shows.
+
+**Batches.** The transaction corpus grows in batches, one directory each: `corpus/transactions/<batch>/`. It holds
+single transactions and `.xz` archives of transactions, and is always read and run as a whole. File names carry no
+meaning: nothing overrides anything, and two files with the same name are two transactions. A batch never changes once
+committed; new transactions form a new batch. Performance is only compared within a batch, so `bench` runs one and
+records which. `replay` runs all of them.
+
+**Which transactions.** The first batch has 2,000, spread across contracts. They come from randomly chosen blocks.
+Selection repeatedly takes the contract with the fewest transactions so far and picks one at random, with a fixed seed,
+preferring a combination of contracts not seen yet. All versions and deployments count as one contract. A small
+hand-picked group covers what sampling misses, such as out-of-gas and contracts that branch on `gasleft()`. Because
+contracts count equally, the overall result is not a mainnet average.
 
 ## Memory safety
 

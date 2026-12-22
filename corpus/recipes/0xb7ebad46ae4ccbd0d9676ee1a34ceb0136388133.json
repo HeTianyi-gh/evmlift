@@ -1,0 +1,10 @@
+{
+ "project": "openzeppelin-contracts",
+ "contract": "lib/openzeppelin-contracts-upgradeable/lib/openzeppelin-contracts/contracts/proxy/ERC1967/ERC1967Proxy.sol:ERC1967Proxy",
+ "solc": "0.8.30",
+ "input": "d812130a3ff11074614294de0b4e5ff021530361ca5ebd7035ff0499108c5611",
+ "addresses": ["0xb7ebad46ae4ccbd0d9676ee1a34ceb0136388133"],
+ "functions": [],
+ "values": [],
+ "code": "0x60806040525f8073ffffffffffffffffffffffffffffffffffffffff7f360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc5416368280378136915af43d5f803e156053573d5ff35b3d5ffdfea164736f6c634300081e000a"
+}

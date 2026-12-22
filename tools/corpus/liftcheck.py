@@ -34,7 +34,8 @@ EFFECT = {
 }
 
 
-def decode(hexcode, n_ins):
+def decode(hexcode, n_ins, unknown=()):
+    """unknown: offsets of deploy-time values (immutables, library addresses); such an operand decodes to None."""
     # unlinked library placeholders (__$<34 hex>$__) occupy 20 bytes; zero them for decoding
     h = hexcode[2:] if hexcode.startswith("0x") else hexcode
     while "__" in h:
@@ -43,14 +44,14 @@ def decode(hexcode, n_ins):
     ins = []; i = 0
     while len(ins) < n_ins and i < len(code):
         op = code[i]; n = op - 0x5f if 0x60 <= op <= 0x7f else 0
-        ins.append((i, op, int.from_bytes(code[i+1:i+1+n], "big") if n else None)); i += 1 + n
+        ins.append((i, op, int.from_bytes(code[i+1:i+1+n], "big") if n and i + 1 not in unknown else None)); i += 1 + n
     return ins
 
 
-def check(evm, debug=False):
+def check(evm, debug=False, unknown=()):
     """evm: {'object','sourceMap','functionDebugData'} of one bytecode object. Returns a result dict."""
     sm = evm["sourceMap"].split(";") if evm.get("sourceMap") else []
-    ins = decode(evm["object"], len(sm))
+    ins = decode(evm["object"], len(sm), unknown)
     jt = []; prev = "-"
     for e in sm:
         p = e.split(":"); j = p[3] if len(p) > 3 and p[3] != "" else prev; jt.append(j); prev = j
@@ -67,7 +68,7 @@ def check(evm, debug=False):
     def join(a, b): return a if a == b else ("v",)
 
     returns = {f: True for f in funcs}
-    issues = collections.defaultdict(list); stats = collections.Counter(); ctx_count = {}
+    issues = collections.defaultdict(list); stats = collections.Counter(); ctx_count = {}; edges = {}; height = {}
 
     def analyze(fentry, rec):
         if fentry == 0: fname, R, entry = "<dispatch>", None, []
@@ -92,13 +93,14 @@ def check(evm, debug=False):
             b, sh = work.pop(); st = list(states[b][sh]); k = idx[b]
             while True:
                 pc, op, imm = ins[k]
+                if rec: height[fentry] = max(height.get(fentry, 0), len(st) + (0x30 <= op <= 0x8f))   # +1: most of these push
 
                 def need(n):
                     if len(st) < n:
                         if rec: issues["C_below_baseline"].append((fname, pc, hex(op), len(st), n))
                         while len(st) < n: st.insert(0, ("v",))
 
-                if 0x60 <= op <= 0x7f: st.append(("c", imm))
+                if 0x60 <= op <= 0x7f: st.append(("c", imm) if imm is not None else ("v",))
                 elif op == 0x5f: st.append(("c", 0))
                 elif 0x80 <= op <= 0x8f: n = op - 0x7f; need(n); st.append(st[-n])
                 elif 0x90 <= op <= 0x9f: n = op - 0x8f; need(n + 1); st[-1], st[-1-n] = st[-1-n], st[-1]
@@ -114,6 +116,7 @@ def check(evm, debug=False):
                             if rec: issues["A_target_not_jumpdest"].append((fname, pc, t))
                         elif t in funcs and op == 0x56 and (t != fentry or kind == "i"):
                             cname, cP, cR = funcs[t]
+                            if rec: edges[(fentry, t)] = max(edges.get((fentry, t), -9), len(st) - 1 - cP)
                             if not returns[t]:
                                 if rec: stats["call_to_nonreturning"] += 1
                             elif len(st) < cP + 1:
@@ -183,5 +186,6 @@ def check(evm, debug=False):
         "stats": dict(stats),
         "issues": {k: len(v) for k, v in issues.items()},
         "issue_samples": {k: [list(map(str, x)) for x in v[:3]] for k, v in issues.items()},
-        **({"_reached": reached, "_returns": returns, "_funcs": funcs, "_ins": ins, "_jt": jt} if debug else {}),
+        **({"_reached": reached, "_returns": returns, "_funcs": funcs, "_ins": ins, "_jt": jt,
+            "_edges": edges, "_height": height} if debug else {}),
     }
