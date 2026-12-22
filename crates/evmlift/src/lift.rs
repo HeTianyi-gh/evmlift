@@ -1,11 +1,12 @@
-//! Verifier and lifter: abstract interpretation of the EVM stack per function, with one context per
-//! (block, stack shape). A shape is the stack depth plus the positions of jump labels and of the function's
-//! return address. A contract is accepted only if every jump resolves statically, every function respects
-//! the arity solc reports, and shapes stay bounded; anything else is reported as an issue and the contract
-//! must not be compiled.
+//! Verifier and lifter: abstract interpretation of the EVM stack per function, with one copy of a block per
+//! stack shape. A shape is the stack depth plus the positions of jump labels and of the function's return
+//! address. A contract is accepted only if every jump resolves statically, every function respects the arity
+//! solc reports, and shapes stay bounded; anything else is an issue and the contract must not be compiled.
 
-use crate::opcode::{self, Spec};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use crate::Options;
+use crate::opcode::{self, OpInfo, Spec};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 
 pub const MAX_SHAPES_PER_BLOCK: usize = 64;
 
@@ -18,80 +19,90 @@ pub struct FunctionInfo {
     pub rets: u16,
 }
 
+/// Site of a deploy-time value: code bytes known only at deployment. Sites with the same `id` hold the same value.
+#[derive(Clone, Copy, Debug)]
+pub struct DeployValue {
+    pub id: u32,
+    pub start: u32,
+    pub len: u32,
+}
+
+/// 256-bit constant, least significant limb first.
+pub type Limbs = [u64; 4];
+
 #[derive(Clone, Copy, Debug)]
 pub struct Insn {
     pub pc: u32,
     pub op: u8,
-    /// PUSH immediate as little-endian u64 limbs (zero for other opcodes).
-    pub imm: [u64; 4],
+    /// PUSH immediate (zero for other opcodes).
+    pub imm: Limbs,
+    pub deploy_value: Option<u32>,
 }
 
-/// Decoded bytecode.
 pub struct Code {
-    pub bytes: Vec<u8>,
     pub insns: Vec<Insn>,
-    /// Instruction index by pc (`u32::MAX` for bytes inside PUSH immediates).
-    pub idx_of_pc: Vec<u32>,
+    /// Instruction index by pc; `u32::MAX` inside PUSH immediates.
+    idx_of_pc: Vec<u32>,
     pub jumpdests: HashSet<u32>,
-    pub leaders: BTreeSet<u32>,
 }
 
 impl Code {
-    pub fn decode(bytes: &[u8], spec: Spec) -> Code {
+    /// The whole byte string is decoded, trailing data included: the EVM accepts jumps to a JUMPDEST anywhere.
+    pub fn decode(bytes: &[u8], deploy_values: &[DeployValue]) -> Code {
+        let value_at: HashMap<u32, DeployValue> = deploy_values.iter().map(|v| (v.start, *v)).collect();
         let mut insns = Vec::new();
-        let mut idx_of_pc = vec![u32::MAX; bytes.len() + 1];
-        let mut i = 0usize;
+        let mut idx_of_pc = vec![u32::MAX; bytes.len()];
+        let mut i = 0;
         while i < bytes.len() {
             let op = bytes[i];
             let n = opcode::push_len(op);
-            let mut be = [0u8; 32];
             let avail = n.min(bytes.len() - i - 1);
-            // immediates past the end of code read as zero (EVM semantics), right-padded
+            // A PUSH cut off by the end of code reads zeros there.
+            let mut be = [0u8; 32];
             be[32 - n..32 - n + avail].copy_from_slice(&bytes[i + 1..i + 1 + avail]);
             let mut imm = [0u64; 4];
-            for (l, limb) in imm.iter_mut().enumerate() {
-                let off = 32 - 8 * (l + 1);
-                *limb = u64::from_be_bytes(be[off..off + 8].try_into().unwrap());
+            for (limb, chunk) in imm.iter_mut().zip(be.rchunks(8)) {
+                *limb = u64::from_be_bytes(chunk.try_into().unwrap());
             }
+            let value = value_at.get(&(i as u32 + 1)).filter(|v| n > 0 && v.len as usize == n && avail == n);
             idx_of_pc[i] = insns.len() as u32;
-            insns.push(Insn { pc: i as u32, op, imm });
+            insns.push(Insn { pc: i as u32, op, imm, deploy_value: value.map(|v| v.id) });
             i += 1 + n;
         }
         let jumpdests: HashSet<u32> = insns.iter().filter(|x| x.op == opcode::JUMPDEST).map(|x| x.pc).collect();
-        let mut leaders: BTreeSet<u32> = jumpdests.iter().copied().collect();
-        leaders.insert(0);
-        for (k, x) in insns.iter().enumerate() {
-            let ends = x.op == opcode::JUMP || x.op == opcode::JUMPI || opcode::info(x.op, spec).map_or(true, |i| i.terminates);
-            if ends && k + 1 < insns.len() {
-                leaders.insert(insns[k + 1].pc);
-            }
-        }
-        Code { bytes: bytes.to_vec(), insns, idx_of_pc, jumpdests, leaders }
+        Code { insns, idx_of_pc, jumpdests }
     }
 
-    pub fn idx(&self, pc: u32) -> Option<usize> {
-        self.idx_of_pc.get(pc as usize).copied().filter(|&i| i != u32::MAX).map(|i| i as usize)
+    /// Whether `v` cannot change what runs: it is exactly the operand of a PUSH, or in the data from `end` on. Anywhere
+    /// else its bytes could be read as instructions, or as a PUSH that swallows a JUMPDEST.
+    fn allows(&self, v: &DeployValue, end: usize) -> bool {
+        let (start, len) = (v.start as usize, v.len as usize);
+        if start >= end {
+            return len <= 32 && start + len <= self.idx_of_pc.len();
+        }
+        let push = v.start.checked_sub(1).and_then(|pc| self.idx(pc)).map(|i| self.insns[i]);
+        push.is_some_and(|p| p.deploy_value == Some(v.id) && opcode::push_len(p.op) == len)
+    }
+
+    fn idx(&self, pc: u32) -> Option<usize> {
+        self.idx_of_pc.get(pc as usize).filter(|&&i| i != u32::MAX).map(|&i| i as usize)
     }
 }
 
 /// Abstract stack value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AV {
-    /// A pushed constant that is a JUMPDEST: a code label.
+    /// A pushed constant that is the position of a JUMPDEST.
     Label(u32),
     /// The current function's return address.
     Ret,
-    /// Another pushed constant (values above u64 are `V`).
-    Const(u64),
-    /// The i-th parameter slot of the current function, as on entry.
-    Param(u16),
-    /// Anything else.
+    Const(Limbs),
+    /// Unknown data.
     V,
 }
 
-/// Shape key: depth plus label / return-address positions. Encoded as one u32 per slot:
-/// 0 = data, 1 = return address, 2 + pc = label.
-pub type Shape = Box<[u32]>;
+/// One entry per slot: 0 = data, 1 = return address, 2 + pc = label.
+type Shape = Box<[u32]>;
 
 fn shape_of(st: &[AV]) -> Shape {
     st.iter()
@@ -103,133 +114,128 @@ fn shape_of(st: &[AV]) -> Shape {
         .collect()
 }
 
-fn join(a: AV, b: AV) -> AV {
-    if a == b { a } else { AV::V }
+/// Where a resolved jump goes. Copies are indices into `LiftedFn::copies`, callees into `Lifted::fns`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    Copy(usize),
+    /// `base` is the caller's depth below the callee's return address slot.
+    Call { callee: usize, base: usize, cont: usize },
+    /// Nothing but the arguments is left in our frame, and the callee's results are ours.
+    TailCall { callee: usize },
+    /// Call of a function that never returns, so our frame is given up. solc may omit the return address: `base` is
+    /// then -1 at the bottom of the frame, and the callee's slot 0 does not exist.
+    Diverge { callee: usize, base: isize },
+    Return,
+}
+
+/// How a block copy ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    /// The last instruction ends the frame.
+    Halt,
+    Jump(Edge),
+    /// JUMPI, to copies of this function.
+    Branch { taken: usize, fall: usize },
 }
 
 /// A block analysed under one entry shape.
 #[derive(Clone, Debug)]
-pub struct Clone_ {
+pub struct Copy {
     pub block: u32,
     pub entry: Vec<AV>,
-    /// Maximum stack height (relative to the function's slot 0) reached inside the block.
-    pub max_height: usize,
+    pub insns: Range<usize>,
+    pub exit: Exit,
 }
 
 #[derive(Debug)]
 pub struct LiftedFn {
     /// `None` for the dispatcher (code entry at pc 0).
     pub info: Option<FunctionInfo>,
-    pub returns: bool,
-    pub clones: HashMap<(u32, Shape), Clone_>,
+    /// Some instruction accesses the return address slot, so it must exist.
+    touches_slot0: bool,
+    /// The function starts at copy 0. Only the dispatcher of empty code has none.
+    pub copies: Vec<Copy>,
 }
 
-#[derive(Debug, Default)]
-pub struct Report {
-    pub issues: HashMap<&'static str, Vec<String>>,
-    pub stats: HashMap<&'static str, u64>,
-    pub blocks: usize,
-    pub block_copies: usize,
-    pub max_shapes_per_block: usize,
-    pub unreached_blocks: usize,
+impl LiftedFn {
+    fn returns(&self) -> bool {
+        self.copies.iter().any(|c| matches!(c.exit, Exit::Jump(Edge::Return | Edge::TailCall { .. })))
+    }
 }
 
-impl Report {
-    fn issue(&mut self, kind: &'static str, msg: String) {
-        self.issues.entry(kind).or_default().push(msg);
-    }
-    fn stat(&mut self, kind: &'static str) {
-        *self.stats.entry(kind).or_default() += 1;
-    }
-    pub fn ok(&self) -> bool {
-        self.issues.is_empty()
-    }
+/// Why the verifier rejects a contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Issue {
+    /// The target of a jump is not a constant.
+    UnresolvedJump,
+    TargetNotJumpdest,
+    /// An instruction reads below the frame of its function.
+    BelowFrame,
+    ReturnAddressAsData,
+    ReturnAddressAsArgument,
+    ReturnAddressAsResult,
+    /// The return address is an operand of the instruction that ends the frame.
+    ReturnAddressInTerminator,
+    /// A function returns with a stack that does not match the result count solc reports.
+    ReturnDepth,
+    /// A call lacks arguments or a return address.
+    CallUnderflow,
+    /// The return address of a call is not a known position.
+    UnresolvedContinuation,
+    /// The entry point solc reports for a function is not an instruction.
+    EntryNotInstruction,
+    RunsOffTheEnd,
+    /// A deploy-time value is neither exactly the operand of a PUSH nor in the data after the code, or two share one.
+    InvalidDeployValue,
+    /// A block is reached with more stack shapes than we allow.
+    TooManyShapes,
+    /// A function needs more than `Options::max_tracked_slots`.
+    TooManySlots,
 }
+
+/// Details, in words, for every kind of issue found.
+pub type Issues = BTreeMap<Issue, Vec<String>>;
 
 pub struct Lifted {
     pub code: Code,
     pub spec: Spec,
-    /// Index 0 is the dispatcher; the rest follow `funcs` order.
+    /// Index 0 is the dispatcher; the rest are sorted by entry point.
     pub fns: Vec<LiftedFn>,
-    pub fn_index: HashMap<u32, usize>,
-    pub report: Report,
 }
 
-/// What a JUMP at the end of a clone does, resolved against the abstract stack.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Flow {
-    Jump { target: u32 },
-    Call { callee: u32, cont: Option<u32> },
-    TailCall { callee: u32 },
-    Return,
-    Unresolved(AV),
-    NotJumpdest(u64),
-}
-
-/// Resolve the transfer of control of a `JUMP`/`JUMPI` whose target operand is `tgt`, with the stack
-/// (after popping the target and, for JUMPI, the condition) being `st`.
-pub fn resolve(
-    code: &Code,
-    funcs: &HashMap<u32, FunctionInfo>,
-    returns: &HashMap<u32, bool>,
-    fentry: Option<u32>,
-    is_jumpi: bool,
-    tgt: AV,
-    st: &[AV],
-) -> Flow {
-    match tgt {
-        AV::Label(t) => {
-            if !is_jumpi {
-                if let Some(f) = funcs.get(&t) {
-                    let p = f.params as usize;
-                    // A jump to a function entry is a call when a continuation sits below its arguments.
-                    // A jump to the current function's own entry with its own return address there is a loop.
-                    let cont = if st.len() > p { Some(st[st.len() - 1 - p]) } else { None };
-                    let self_loop = Some(t) == fentry && cont == Some(AV::Ret);
-                    if !self_loop {
-                        if !returns.get(&t).copied().unwrap_or(true) {
-                            return Flow::Call { callee: t, cont: None };
-                        }
-                        return match cont {
-                            Some(AV::Ret) => Flow::TailCall { callee: t },
-                            Some(AV::Label(c)) => Flow::Call { callee: t, cont: Some(c) },
-                            Some(other) => Flow::Unresolved(other),
-                            None => Flow::Unresolved(AV::V),
-                        };
-                    }
-                }
-            }
-            Flow::Jump { target: t }
-        }
-        AV::Ret if fentry.is_some() => Flow::Return,
-        AV::Const(c) => {
-            if code.jumpdests.contains(&(c as u32)) && c <= u32::MAX as u64 {
-                Flow::Jump { target: c as u32 }
-            } else {
-                Flow::NotJumpdest(c)
-            }
-        }
-        other => Flow::Unresolved(other),
+impl Lifted {
+    /// Position after the last instruction that can run. The rest is data, whatever it looks like.
+    pub fn code_end(&self) -> usize {
+        let last = self.fns.iter().flat_map(|f| &f.copies).map(|c| c.insns.end).max().unwrap_or(0);
+        self.code.insns.get(last).map_or(self.code.idx_of_pc.len(), |ins| ins.pc as usize)
     }
 }
 
-/// Lift `bytes` given solc's function table. Always returns the analysis; check `report.ok()` before
-/// compiling. `code_len_hint` limits "unreached block" accounting to the code part (statistics only).
-pub fn lift(bytes: &[u8], functions: &[FunctionInfo], spec: Spec, code_len_hint: Option<usize>) -> Lifted {
-    let code = Code::decode(bytes, spec);
-    let funcs: HashMap<u32, FunctionInfo> = functions.iter().map(|f| (f.entry, f.clone())).collect();
-    let mut entries: Vec<u32> = funcs.keys().copied().collect();
-    entries.sort_unstable();
-    let mut returns: HashMap<u32, bool> = entries.iter().map(|&e| (e, true)).collect();
-    // Greatest fixpoint of "function can return": start optimistic, only flip to false when no path
-    // reaches the return. Errors can only add paths.
-    for _ in 0..16 {
+struct Funcs {
+    info: Vec<FunctionInfo>,
+    by_entry: HashMap<u32, usize>,
+    returns: Vec<bool>,
+}
+
+pub fn lift(
+    bytes: &[u8],
+    functions: &[FunctionInfo],
+    deploy_values: &[DeployValue],
+    options: &Options,
+) -> Result<Lifted, Issues> {
+    let code = Code::decode(bytes, deploy_values);
+    let by_pc: BTreeMap<u32, FunctionInfo> = functions.iter().map(|f| (f.entry, f.clone())).collect();
+    let info: Vec<FunctionInfo> = by_pc.into_values().collect();
+    let by_entry = info.iter().enumerate().map(|(i, f)| (f.entry, i)).collect();
+    let mut funcs = Funcs { returns: vec![false; info.len()], info, by_entry };
+
+    // Least fixpoint of "can return", so that functions that only ever call each other do not. A function with issues
+    // counts as not returning. If it still has them at the end, the contract is refused.
+    loop {
         let mut changed = false;
-        for &e in &entries {
-            let mut scratch = Report::default();
-            let f = analyze(&code, &funcs, &returns, Some(e), spec, &mut scratch, false);
-            if f.returns != returns[&e] {
-                returns.insert(e, f.returns);
+        for f in 0..funcs.info.len() {
+            if !funcs.returns[f] && Analysis::run(&code, &funcs, Some(f), options).is_ok_and(|l| l.returns()) {
+                funcs.returns[f] = true;
                 changed = true;
             }
         }
@@ -237,233 +243,605 @@ pub fn lift(bytes: &[u8], functions: &[FunctionInfo], spec: Spec, code_len_hint:
             break;
         }
     }
-    let mut report = Report::default();
-    let mut fns = vec![analyze(&code, &funcs, &returns, None, spec, &mut report, true)];
-    let mut fn_index = HashMap::new();
-    for &e in &entries {
-        fn_index.insert(e, fns.len());
-        fns.push(analyze(&code, &funcs, &returns, Some(e), spec, &mut report, true));
-    }
-    let limit = code_len_hint.unwrap_or(bytes.len()) as u32;
-    let leaders: BTreeSet<u32> = code.leaders.iter().copied().filter(|&pc| pc < limit).collect();
-    let mut per_block: HashMap<(usize, u32), usize> = HashMap::new();
-    let mut reached = HashSet::new();
-    for (fi, f) in fns.iter().enumerate() {
-        for (block, _) in f.clones.keys() {
-            *per_block.entry((fi, *block)).or_default() += 1;
-            reached.insert(*block);
+
+    let (mut fns, mut issues) = (Vec::new(), Issues::new());
+    for me in std::iter::once(None).chain((0..funcs.info.len()).map(Some)) {
+        match Analysis::run(&code, &funcs, me, options) {
+            Ok(f) => fns.push(f),
+            Err(found) => found.into_iter().for_each(|(kind, details)| issues.entry(kind).or_default().extend(details)),
         }
     }
-    report.blocks = leaders.len();
-    report.block_copies = per_block.values().sum();
-    report.max_shapes_per_block = per_block.values().copied().max().unwrap_or(0);
-    report.unreached_blocks = leaders.iter().filter(|pc| !reached.contains(pc)).count();
-    Lifted { code, spec, fns, fn_index, report }
+    if !issues.is_empty() {
+        return Err(issues);
+    }
+
+    check_missing_return_addresses(&mut fns, &mut issues);
+    let lifted = Lifted { code, spec: options.spec, fns };
+    let end = lifted.code_end();
+    for v in deploy_values.iter().filter(|v| !lifted.code.allows(v, end)) {
+        issue(&mut issues, Issue::InvalidDeployValue, format!("{v:?}"));
+    }
+    if issues.is_empty() { Ok(lifted) } else { Err(issues) }
 }
 
-fn analyze(
-    code: &Code,
-    funcs: &HashMap<u32, FunctionInfo>,
-    returns: &HashMap<u32, bool>,
-    fentry: Option<u32>,
-    spec: Spec,
-    rep: &mut Report,
-    rec: bool,
-) -> LiftedFn {
-    let (info, entry_stack, rets) = match fentry {
-        None => (None, vec![], None),
-        Some(e) => {
-            let f = funcs[&e].clone();
-            let mut st = vec![AV::Ret];
-            st.extend((0..f.params).map(AV::Param));
-            let r = f.rets as usize;
-            (Some(f), st, Some(r))
-        }
+fn check_missing_return_addresses(fns: &mut [LiftedFn], issues: &mut Issues) {
+    let diverging = |f: &LiftedFn| -> Vec<(usize, isize)> {
+        let edge = |c: &Copy| match c.exit {
+            Exit::Jump(Edge::Diverge { callee, base }) => Some((callee, base)),
+            _ => None,
+        };
+        f.copies.iter().filter_map(edge).collect()
     };
-    let fname = info.as_ref().map_or("<dispatch>".to_string(), |f| f.name.clone());
-    let mut clones: HashMap<(u32, Shape), Clone_> = HashMap::new();
-    let mut per_block: HashMap<u32, usize> = HashMap::new();
-    let mut blew: HashSet<u32> = HashSet::new();
-    let mut work: Vec<(u32, Shape)> = Vec::new();
-    let mut reached_ret = false;
-
-    let mut merge = |t: u32, st: &[AV], clones: &mut HashMap<(u32, Shape), Clone_>, work: &mut Vec<(u32, Shape)>, rep: &mut Report| {
-        if code.idx(t).is_none() {
-            return;
+    // A call at base 0 hands our own slot 0 on to the callee.
+    loop {
+        let touches = |f: &LiftedFn| diverging(f).iter().any(|&(callee, base)| base == 0 && fns[callee].touches_slot0);
+        let more: Vec<usize> = (0..fns.len()).filter(|&f| !fns[f].touches_slot0 && touches(&fns[f])).collect();
+        if more.is_empty() {
+            break;
         }
-        let key = (t, shape_of(st));
-        if let Some(c) = clones.get_mut(&key) {
-            let new: Vec<AV> = c.entry.iter().zip(st).map(|(a, b)| join(*a, *b)).collect();
-            if new != c.entry {
-                c.entry = new;
-                work.push(key);
-            }
-        } else {
-            let n = per_block.entry(t).or_default();
-            if *n >= MAX_SHAPES_PER_BLOCK {
-                if blew.insert(t) && rec {
-                    rep.issue("X_context_blowup", format!("{fname} @{t}"));
-                }
-                return;
-            }
-            *n += 1;
-            clones.insert(key.clone(), Clone_ { block: t, entry: st.to_vec(), max_height: st.len() });
-            work.push(key);
-        }
-    };
-
-    merge(fentry.unwrap_or(0), &entry_stack, &mut clones, &mut work, rep);
-    while let Some(key) = work.pop() {
-        let mut st = clones[&key].entry.clone();
-        let mut max_h = st.len();
-        let mut k = code.idx(key.0).unwrap();
-        loop {
-            let ins = code.insns[k];
-            let op = ins.op;
-            macro_rules! need {
-                ($n:expr) => {
-                    if st.len() < $n {
-                        if rec {
-                            rep.issue("C_below_baseline", format!("{fname} pc={} op={:#x} have={} need={}", ins.pc, op, st.len(), $n));
-                        }
-                        while st.len() < $n {
-                            st.insert(0, AV::V);
-                        }
-                    }
-                };
-            }
-            if (opcode::PUSH1..=opcode::PUSH32).contains(&op) || op == opcode::PUSH0 {
-                let small = ins.imm[1] == 0 && ins.imm[2] == 0 && ins.imm[3] == 0;
-                let v = if !small {
-                    AV::V
-                } else if ins.imm[0] <= u32::MAX as u64 && code.jumpdests.contains(&(ins.imm[0] as u32)) {
-                    AV::Label(ins.imm[0] as u32)
-                } else {
-                    AV::Const(ins.imm[0])
-                };
-                st.push(v);
-            } else if (opcode::DUP1..=opcode::DUP16).contains(&op) {
-                let n = (op - opcode::DUP1 + 1) as usize;
-                need!(n);
-                st.push(st[st.len() - n]);
-            } else if (opcode::SWAP1..=opcode::SWAP16).contains(&op) {
-                let n = (op - opcode::SWAP1 + 1) as usize;
-                need!(n + 1);
-                let l = st.len();
-                st.swap(l - 1, l - 1 - n);
-            } else if op == opcode::JUMP || op == opcode::JUMPI {
-                need!(if op == opcode::JUMP { 1 } else { 2 });
-                let tgt = st.pop().unwrap();
-                if op == opcode::JUMPI {
-                    st.pop();
-                }
-                if rec && !(k > 0 && (opcode::PUSH0..=opcode::PUSH32).contains(&code.insns[k - 1].op)) {
-                    rep.stat(match tgt {
-                        AV::Ret => "jump_target_not_pushed_immediately_before:ret",
-                        AV::Label(_) => "jump_target_not_pushed_immediately_before:label",
-                        _ => "jump_target_not_pushed_immediately_before:other",
-                    });
-                }
-                match resolve(code, funcs, returns, fentry, op == opcode::JUMPI, tgt, &st) {
-                    Flow::Jump { target } => {
-                        if rec {
-                            rep.stat("jump");
-                        }
-                        merge(target, &st, &mut clones, &mut work, rep);
-                    }
-                    Flow::Call { callee, cont } => {
-                        let f = &funcs[&callee];
-                        let (p, r) = (f.params as usize, f.rets as usize);
-                        match cont {
-                            None => {
-                                if rec {
-                                    rep.stat("call_to_nonreturning");
-                                }
-                            }
-                            Some(c) => {
-                                if rec {
-                                    rep.stat("call");
-                                }
-                                let mut nst = st[..st.len() - 1 - p].to_vec();
-                                nst.extend(std::iter::repeat_n(AV::V, r));
-                                max_h = max_h.max(nst.len());
-                                merge(c, &nst, &mut clones, &mut work, rep);
-                            }
-                        }
-                    }
-                    Flow::TailCall { .. } => {
-                        if rec {
-                            rep.stat("tailcall");
-                        }
-                        reached_ret = true;
-                    }
-                    Flow::Return => {
-                        reached_ret = true;
-                        if rec {
-                            rep.stat("return");
-                            if Some(st.len()) != rets {
-                                rep.issue("E_return_depth", format!("{fname} pc={} depth={} rets={:?}", ins.pc, st.len(), rets));
-                            }
-                        }
-                    }
-                    Flow::Unresolved(v) => {
-                        if rec {
-                            rep.issue("A_unresolved_jump", format!("{fname} pc={} target={v:?}", ins.pc));
-                        }
-                    }
-                    Flow::NotJumpdest(c) => {
-                        if rec {
-                            rep.issue("A_target_not_jumpdest", format!("{fname} pc={} target={c:#x}", ins.pc));
-                        }
-                    }
-                }
-                if op == opcode::JUMPI {
-                    merge(code.insns[k + 1].pc, &st, &mut clones, &mut work, rep);
-                }
-                break;
-            } else {
-                let Some(inf) = opcode::info(op, spec) else {
-                    if rec {
-                        rep.stat("undefined_opcode_halts");
-                    }
-                    break;
-                };
-                need!(inf.inputs as usize);
-                for _ in 0..inf.inputs {
-                    if st.pop() == Some(AV::Ret) && rec {
-                        let left = st.iter().filter(|v| **v == AV::Ret).count();
-                        if op == opcode::POP {
-                            rep.stat(if left > 0 { "ret_dropped_duplicate" } else { "ret_dropped_last_copy" });
-                        } else if inf.terminates {
-                            rep.stat("ret_discarded_by_terminator");
-                        } else {
-                            rep.issue("D_ret_used_as_data", format!("{fname} pc={} op={}", ins.pc, inf.name));
-                        }
-                    }
-                }
-                if inf.terminates {
-                    if rec {
-                        rep.stat("terminate");
-                    }
-                    break;
-                }
-                for _ in 0..inf.outputs {
-                    st.push(AV::V);
-                }
-            }
-            max_h = max_h.max(st.len());
-            k += 1;
-            if k >= code.insns.len() {
-                break; // running off the end of code is STOP
-            }
-            if code.leaders.contains(&code.insns[k].pc) {
-                merge(code.insns[k].pc, &st, &mut clones, &mut work, rep);
-                break;
-            }
-        }
-        if let Some(c) = clones.get_mut(&key) {
-            c.max_height = c.max_height.max(max_h);
+        for f in more {
+            fns[f].touches_slot0 = true;
         }
     }
-    LiftedFn { info, returns: reached_ret, clones }
+    for f in &*fns {
+        for (callee, base) in diverging(f) {
+            if base < 0 && fns[callee].touches_slot0 {
+                issue(issues, Issue::CallUnderflow, format!("callee={:?}", fns[callee].info));
+            }
+        }
+    }
+}
+
+fn issue(issues: &mut Issues, kind: Issue, msg: String) {
+    issues.entry(kind).or_default().push(msg);
+}
+
+/// State of the analysis of one function.
+struct Analysis<'a> {
+    code: &'a Code,
+    funcs: &'a Funcs,
+    /// `None` for the dispatcher.
+    me: Option<usize>,
+    options: &'a Options,
+    copies: Vec<Copy>,
+    /// Sum of the entry depths of `copies`.
+    slots: usize,
+    index: HashMap<(u32, Shape), usize>,
+    shapes: HashMap<u32, usize>,
+    /// Blocks reported for having too many shapes.
+    blew: HashSet<u32>,
+    work: Vec<usize>,
+    touches_slot0: bool,
+    issues: Issues,
+}
+
+impl Analysis<'_> {
+    fn run(code: &Code, funcs: &Funcs, me: Option<usize>, options: &Options) -> Result<LiftedFn, Issues> {
+        let mut a = Analysis {
+            code,
+            funcs,
+            me,
+            options,
+            copies: Vec::new(),
+            slots: 0,
+            index: HashMap::new(),
+            shapes: HashMap::new(),
+            blew: HashSet::new(),
+            work: Vec::new(),
+            touches_slot0: false,
+            issues: Issues::new(),
+        };
+        a.enter_function();
+        while let Some(c) = a.work.pop() {
+            a.visit(c);
+        }
+        if !a.issues.is_empty() {
+            return Err(a.issues);
+        }
+        Ok(LiftedFn { info: a.info().cloned(), touches_slot0: a.touches_slot0, copies: a.copies })
+    }
+
+    fn info(&self) -> Option<&FunctionInfo> {
+        self.me.map(|f| &self.funcs.info[f])
+    }
+
+    fn issue(&mut self, kind: Issue, msg: String) {
+        let name = self.info().map_or("<dispatch>", |f| &f.name);
+        let msg = format!("{name} {msg}");
+        issue(&mut self.issues, kind, msg);
+    }
+
+    /// Record an entry to block `pc` with stack `st`; `None` if that exceeds a limit.
+    fn enter(&mut self, pc: u32, st: &[AV]) -> Option<usize> {
+        let key = (pc, shape_of(st));
+        if let Some(&c) = self.index.get(&key) {
+            let mut changed = false;
+            for (old, new) in self.copies[c].entry.iter_mut().zip(st) {
+                if *old != *new && *old != AV::V {
+                    *old = AV::V;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.work.push(c);
+            }
+            return Some(c);
+        }
+        let n = self.shapes.entry(pc).or_default();
+        if *n >= MAX_SHAPES_PER_BLOCK {
+            if self.blew.insert(pc) {
+                self.issue(Issue::TooManyShapes, format!("@{pc}"));
+            }
+            return None;
+        }
+        if self.slots + st.len() > self.options.max_tracked_slots {
+            if !self.issues.contains_key(&Issue::TooManySlots) {
+                self.issue(Issue::TooManySlots, format!("@{pc}"));
+            }
+            return None;
+        }
+        *n += 1;
+        self.slots += st.len();
+        let c = self.copies.len();
+        self.copies.push(Copy { block: pc, entry: st.to_vec(), insns: 0..0, exit: Exit::Halt });
+        self.index.insert(key, c);
+        self.work.push(c);
+        Some(c)
+    }
+
+    /// The instruction that execution falls through to.
+    fn next(&mut self, k: usize) -> Option<Insn> {
+        let next = self.code.insns.get(k).copied();
+        if next.is_none() {
+            self.issue(Issue::RunsOffTheEnd, format!("pc={}", self.code.insns[k - 1].pc));
+        }
+        next
+    }
+
+    fn need(&mut self, st: &mut Vec<AV>, n: usize, ins: &Insn) {
+        if st.len() < n {
+            self.issue(Issue::BelowFrame, format!("pc={} op={:#x} have={} need={n}", ins.pc, ins.op, st.len()));
+            st.splice(0..0, std::iter::repeat_n(AV::V, n - st.len()));
+        }
+        self.touches_slot0 |= n > 0 && n == st.len();
+    }
+
+    fn enter_function(&mut self) {
+        let mut entry = Vec::new();
+        if let Some(f) = self.info() {
+            entry.push(AV::Ret);
+            entry.resize(1 + f.params as usize, AV::V);
+        }
+        let start = self.info().map_or(0, |f| f.entry);
+        if self.code.idx(start).is_some() {
+            self.enter(start, &entry);
+        } else if self.me.is_some() {
+            self.issue(Issue::EntryNotInstruction, format!("entry={start}"));
+        }
+    }
+
+    /// Follow copy `c` from its entry stack to its exit.
+    fn visit(&mut self, c: usize) {
+        let first = self.code.idx(self.copies[c].block).unwrap();
+        let mut st = self.copies[c].entry.clone();
+        let mut k = first;
+        let exit = loop {
+            let ins = &self.code.insns[k];
+            let op = ins.op;
+            k += 1;
+            if op == opcode::JUMP || op == opcode::JUMPI {
+                self.need(&mut st, if op == opcode::JUMP { 1 } else { 2 }, ins);
+                let target = st.pop().unwrap();
+                if op == opcode::JUMPI && st.pop() == Some(AV::Ret) {
+                    self.issue(Issue::ReturnAddressAsData, format!("pc={} JUMPI condition", ins.pc));
+                }
+                let taken = self.jump(ins, target, &st);
+                if op == opcode::JUMP {
+                    break taken.map_or(Exit::Halt, Exit::Jump);
+                }
+                let fall = self.next(k).and_then(|next| self.enter(next.pc, &st));
+                break match (taken, fall) {
+                    (Some(Edge::Copy(taken)), Some(fall)) => Exit::Branch { taken, fall },
+                    _ => Exit::Halt,
+                };
+            }
+            let Some(inf) = opcode::info(op, self.options.spec) else { break Exit::Halt };
+            self.step(&mut st, ins, inf);
+            if inf.terminates {
+                break Exit::Halt;
+            }
+            let Some(next) = self.next(k) else { break Exit::Halt };
+            if next.op == opcode::JUMPDEST {
+                break self.enter(next.pc, &st).map_or(Exit::Halt, |c| Exit::Jump(Edge::Copy(c)));
+            }
+        };
+        self.copies[c].insns = first..k;
+        self.copies[c].exit = exit;
+    }
+
+    fn step(&mut self, st: &mut Vec<AV>, ins: &Insn, inf: &OpInfo) {
+        let (op, inputs) = (ins.op, inf.inputs as usize);
+        self.need(st, inputs, ins);
+        let top = st.len();
+        match op {
+            opcode::PUSH0..=opcode::PUSH32 => st.push(match ins.imm {
+                _ if ins.deploy_value.is_some() => AV::V,
+                [x, 0, 0, 0] if u32::try_from(x).is_ok_and(|x| self.code.jumpdests.contains(&x)) => AV::Label(x as u32),
+                imm => AV::Const(imm),
+            }),
+            opcode::DUP1..=opcode::DUP16 => st.push(st[top - inputs]),
+            opcode::SWAP1..=opcode::SWAP16 => st.swap(top - 1, top - inputs),
+            opcode::POP => {
+                st.pop();
+            }
+            _ => {
+                if !inf.terminates {
+                    for _ in st[top - inputs..].iter().filter(|v| **v == AV::Ret) {
+                        self.issue(Issue::ReturnAddressAsData, format!("pc={} op={}", ins.pc, inf.name));
+                    }
+                } else if st[top - inputs..].contains(&AV::Ret) {
+                    self.issue(Issue::ReturnAddressInTerminator, format!("pc={} op={}", ins.pc, inf.name));
+                }
+                st.truncate(top - inputs);
+                st.resize(top - inputs + inf.outputs as usize, AV::V);
+            }
+        }
+    }
+
+    /// Resolve a jump to `target` with `st` left on the stack; `None` after reporting an issue.
+    fn jump(&mut self, ins: &Insn, target: AV, st: &[AV]) -> Option<Edge> {
+        let pc = ins.pc;
+        let funcs = self.funcs;
+        let rets = self.info().map_or(0, |f| f.rets as usize);
+        match target {
+            AV::Label(t) => {
+                let callee = funcs.by_entry.get(&t).copied().filter(|_| ins.op == opcode::JUMP);
+                if let Some(f) = callee {
+                    let FunctionInfo { name, params, rets: r, .. } = &funcs.info[f];
+                    let (p, r) = (*params as usize, *r as usize);
+                    if !funcs.returns[f] && st.len() >= p {
+                        let args = st.len() - p;
+                        if st[args..].contains(&AV::Ret) {
+                            self.issue(Issue::ReturnAddressAsArgument, format!("pc={pc} callee={name}"));
+                        }
+                        return Some(Edge::Diverge { callee: f + 1, base: args as isize - 1 });
+                    }
+                    let cont = st.len().checked_sub(p + 1).map(|base| (base, st[base]));
+                    // A jump to our own entry with our return address where a call has the callee's is a loop.
+                    if !(callee == self.me && matches!(cont, Some((_, AV::Ret)))) {
+                        let Some((base, cont)) = cont else {
+                            self.issue(Issue::CallUnderflow, format!("pc={pc} callee={name}"));
+                            return None;
+                        };
+                        if st[base + 1..].contains(&AV::Ret) {
+                            self.issue(Issue::ReturnAddressAsArgument, format!("pc={pc} callee={name}"));
+                        }
+                        let callee = f + 1;
+                        return match cont {
+                            AV::Ret => {
+                                if base != 0 || r != rets {
+                                    let msg = format!("pc={pc} callee={name} base={base} results={r} rets={rets}");
+                                    self.issue(Issue::ReturnDepth, msg);
+                                }
+                                Some(Edge::TailCall { callee })
+                            }
+                            AV::Label(c) => {
+                                let mut after = st[..base].to_vec();
+                                after.resize(base + r, AV::V);
+                                self.enter(c, &after).map(|cont| Edge::Call { callee, base, cont })
+                            }
+                            other => {
+                                let msg = format!("pc={pc} callee={name} cont={other:?}");
+                                self.issue(Issue::UnresolvedContinuation, msg);
+                                None
+                            }
+                        };
+                    }
+                }
+                self.enter(t, st).map(Edge::Copy)
+            }
+            AV::Ret if ins.op == opcode::JUMP => {
+                self.check_return(pc, st, rets);
+                Some(Edge::Return)
+            }
+            AV::Const(c) => {
+                self.issue(Issue::TargetNotJumpdest, format!("pc={pc} target={c:x?}"));
+                None
+            }
+            AV::Ret | AV::V => {
+                self.issue(Issue::UnresolvedJump, format!("pc={pc} target={target:?}"));
+                None
+            }
+        }
+    }
+
+    /// At a return the frame must hold exactly the results.
+    fn check_return(&mut self, pc: u32, st: &[AV], rets: usize) {
+        if st.len() != rets {
+            self.issue(Issue::ReturnDepth, format!("pc={pc} depth={} rets={rets}", st.len()));
+        }
+        if st.contains(&AV::Ret) {
+            self.issue(Issue::ReturnAddressAsResult, format!("pc={pc}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Issue::*;
+    use super::*;
+    use crate::asm::{asm, function, unhex};
+
+    /// `fns`: name, parameters, results.
+    fn lift_asm(src: &str, fns: &[(&str, u16, u16)]) -> Result<Lifted, Issues> {
+        let (code, labels) = asm(src);
+        let fns: Vec<_> = fns.iter().map(|&(n, p, r)| function(&labels, n, p, r)).collect();
+        lift(&code, &fns, &[], &Options::default())
+    }
+
+    fn lifted(src: &str, fns: &[(&str, u16, u16)]) -> Lifted {
+        lift_asm(src, fns).unwrap_or_else(|issues| panic!("{issues:?}"))
+    }
+
+    fn kinds(r: Result<Lifted, Issues>) -> Vec<Issue> {
+        r.err().unwrap_or_default().into_keys().collect()
+    }
+
+    fn issues(src: &str, fns: &[(&str, u16, u16)]) -> Vec<Issue> {
+        kinds(lift_asm(src, fns))
+    }
+
+    const CALL_INC: &str = "@back 0x05 @inc JUMP back: STOP inc: 0x01 ADD SWAP1 JUMP";
+
+    #[test]
+    fn calls_and_returns() {
+        let l = lifted(CALL_INC, &[("inc", 1, 1)]);
+        let Exit::Jump(Edge::Call { callee: 1, base: 0, cont }) = l.fns[0].copies[0].exit else { panic!() };
+        assert_eq!(l.fns[0].copies[cont].entry.len(), 1);
+        assert_eq!(l.fns[1].copies[0].exit, Exit::Jump(Edge::Return));
+    }
+
+    /// Lifting reports exactly these issues, and does not panic.
+    #[track_caller]
+    fn refused(src: &str, fns: &[(&str, u16, u16)], expected: &[Issue]) {
+        let (code, labels) = asm(src);
+        let fns: Vec<_> = fns.iter().map(|&(n, p, r)| function(&labels, n, p, r)).collect();
+        refused_code(&code, &fns, &[], expected);
+    }
+
+    #[track_caller]
+    fn refused_code(code: &[u8], fns: &[FunctionInfo], deploy_values: &[DeployValue], expected: &[Issue]) {
+        let Err(issues) = lift(code, fns, deploy_values, &Options::default()) else { panic!("accepted") };
+        assert_eq!(issues.into_keys().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn refuses_bad_jumps() {
+        refused("0x00 CALLDATALOAD JUMP", &[], &[UnresolvedJump]);
+        // Not a JUMPDEST, a JUMPDEST byte in push data, beyond the code, and a target that agrees in the low bits only.
+        refused("0x00 JUMP", &[], &[TargetNotJumpdest]);
+        refused("0x5b 0x01 JUMP", &[], &[TargetNotJumpdest]);
+        refused("0xffff JUMP", &[], &[TargetNotJumpdest]);
+        let (code, labels) = asm("0x100000000000000000000000000000013 JUMP a: STOP");
+        assert_eq!(labels["a"], 0x13);
+        refused_code(&code, &[], &[], &[TargetNotJumpdest]);
+        let (code, labels) = asm("0x100000007 JUMP a: STOP");
+        assert_eq!(labels["a"], 7);
+        refused_code(&code, &[], &[], &[TargetNotJumpdest]);
+        refused("0x01 0x00 JUMPI STOP", &[], &[TargetNotJumpdest]);
+        refused("a: 0x01 @a JUMP", &[], &[TooManyShapes]);
+        for off_the_end in ["0x01", "a: 0x01 @a JUMPI", "JUMPDEST"] {
+            refused(off_the_end, &[], &[RunsOffTheEnd]);
+        }
+    }
+
+    #[test]
+    fn refuses_calls_that_do_not_fit() {
+        refused("POP STOP", &[], &[BelowFrame]);
+        refused("0x01 @r @f JUMP r: STOP f: DUP2 0x00 0x00 REVERT", &[("f", 0, 0)], &[BelowFrame]);
+        refused(CALL_INC, &[("inc", 1, 2)], &[ReturnDepth]);
+        refused(CALL_INC, &[("inc", 1, 0)], &[ReturnDepth]);
+        // With two parameters `inc` would jump to one of them; with none, its argument is its return address.
+        refused(CALL_INC, &[("inc", 2, 1)], &[UnresolvedJump]);
+        refused("@back 0x05 @f JUMP back: STOP f: JUMP", &[("f", 0, 0)], &[UnresolvedContinuation]);
+        refused("@f JUMP f: POP JUMP", &[("f", 1, 0)], &[CallUnderflow]);
+        refused("0x01 0x02 @f JUMP f: POP JUMP", &[("f", 1, 0)], &[UnresolvedContinuation]);
+    }
+
+    const CALL_F: &str = "@back @f JUMP back: STOP f:";
+
+    #[test]
+    fn refuses_misuse_of_the_return_address() {
+        // As an operand, a branch condition, an operand of the last instruction, a result and an argument.
+        refused(&format!("{CALL_F} DUP1 0x01 ADD POP JUMP"), &[("f", 0, 0)], &[ReturnAddressAsData]);
+        refused(&format!("{CALL_F} DUP1 @f JUMPI JUMP"), &[("f", 0, 0)], &[ReturnAddressAsData]);
+        refused(&format!("{CALL_F} 0x00 RETURN"), &[("f", 0, 0)], &[ReturnAddressInTerminator]);
+        refused(&format!("{CALL_F} DUP1 JUMP"), &[("f", 0, 1)], &[ReturnAddressAsResult]);
+        let g = "@c DUP2 @g JUMP c: JUMP g: POP JUMP";
+        refused(&format!("{CALL_F} {g}"), &[("f", 0, 0), ("g", 1, 0)], &[ReturnAddressAsArgument]);
+        // Only an unconditional jump returns, and only a frame that holds nothing else is given up in a tail call.
+        refused(&format!("{CALL_F} 0x01 SWAP1 JUMPI STOP"), &[("f", 0, 0)], &[UnresolvedJump]);
+        let tail = "@g JUMP g: 0x01 SWAP1 JUMP";
+        assert_eq!(issues(&format!("{CALL_F} {tail}"), &[("f", 0, 1), ("g", 0, 1)]), []);
+        refused(&format!("{CALL_F} 0x07 DUP2 {tail}"), &[("f", 0, 1), ("g", 0, 1)], &[ReturnDepth]);
+        // g returns fewer results than f must.
+        refused(&format!("{CALL_F} {tail}"), &[("f", 0, 2), ("g", 0, 1)], &[ReturnDepth]);
+        // g never returns, and stores its argument.
+        let store = "0x00 MSTORE 0x00 0x00 REVERT";
+        let g = format!("DUP1 @g JUMP g: {store}");
+        refused(&format!("{CALL_F} {g}"), &[("f", 0, 0), ("g", 1, 0)], &[ReturnAddressAsArgument]);
+        // j is entered with data in its top slot first, and with the return address second.
+        let f = format!("f: 0x00 CALLDATALOAD @x JUMPI DUP1 @j JUMP x: DUP2 @j JUMP j: {store}");
+        refused(&format!("@back 0x09 @f JUMP back: STOP {f}"), &[("f", 1, 0)], &[ReturnAddressAsData]);
+    }
+
+    #[test]
+    fn refuses_wrong_descriptions() {
+        let (code, _) = asm("0x5b POP STOP");
+        let at = |entry| [FunctionInfo { name: "f".into(), entry, params: 0, rets: 0 }];
+        for nowhere in [1, 4, 1000, u32::MAX] {
+            refused_code(&code, &at(nowhere), &[], &[EntryNotInstruction]);
+        }
+        refused_code(&[], &at(0), &[], &[EntryNotInstruction]);
+        assert!(lift(&[], &[], &[], &Options::default()).is_ok());
+        // An instruction that nothing jumps to is harmless.
+        assert!(lift(&code, &at(3), &[], &Options::default()).is_ok());
+        // Half of an operand, an opcode, beyond the code, nothing at all.
+        let (code, _) = asm("0x1122 POP STOP");
+        for (start, len) in [(1, 1), (0, 1), (100, 32), (u32::MAX, 1), (4, 0)] {
+            refused_code(&code, &[], &[DeployValue { id: 0, start, len }], &[InvalidDeployValue]);
+        }
+    }
+
+    /// Every deploy-time value is checked, not one per position: `bind` ignores the bytes of all of them.
+    #[test]
+    fn refuses_overlapping_deploy_values() {
+        let (code, _) = asm("0x05 PUSH0 MSTORE 0x20 PUSH0 RETURN");
+        let value = |id, len| DeployValue { id, start: 1, len };
+        let refused = |values: &[DeployValue]| refused_code(&code, &[], values, &[InvalidDeployValue]);
+        for wrong in [(1, 7), (1, 70), (1, 1), (0, 7)].map(|(id, len)| [value(id, len), value(0, 1)]) {
+            refused(&wrong);
+            refused(&[wrong[1], wrong[0]]);
+        }
+    }
+
+    /// `sol/Factory.sol` compiled by solc 0.8.35 with 200 runs. The bytecode of `Second`, with a library's address, is
+    /// data there, after the metadata of `First`, whose hash happens to end in 0x7f. Read as a PUSH32, that swallows
+    /// the PUSH20 before the address.
+    #[test]
+    fn deploy_time_values_in_data_need_no_push() {
+        let code = unhex(include_str!("../tests/sol/Factory.hex").trim());
+        assert_eq!((code[366], code[398]), (0x7f, 0x73));
+        let library = DeployValue { id: 0, start: 399, len: 20 };
+        let l = lift(&code, &[], &[library], &Options::default()).unwrap_or_else(|issues| panic!("{issues:?}"));
+        assert!(l.code_end() <= 366);
+        assert!(l.code.insns.iter().all(|i| i.deploy_value.is_none()));
+    }
+
+    #[test]
+    fn only_data_after_the_code_may_hold_any_deploy_time_value() {
+        let refused = |src: &str, start, len| {
+            kinds(lift(&asm(src).0, &[], &[DeployValue { id: 0, start, len }], &Options::default()))
+        };
+        // The value is at 2 to 4, in the operand of a PUSH4 that never runs.
+        assert_eq!(refused("STOP 0x11223344", 2, 3), []);
+        assert_eq!(refused("STOP 0x11223344", 2, 4), []);
+        // Beyond the code, or longer than a word.
+        assert_eq!(refused("STOP 0x11223344", 2, 5), [InvalidDeployValue]);
+        assert_eq!(refused(&format!("STOP {}", "STOP ".repeat(40)), 2, 33), [InvalidDeployValue]);
+        // Between code that runs: a 0x63 among these bytes would swallow the JUMPDEST.
+        let gap = "@after JUMP 0x11223344 after: STOP";
+        assert_eq!(refused(gap, 6, 3), [InvalidDeployValue]);
+        assert_eq!(refused(gap, 5, 4), []);
+    }
+
+    /// f returns through block b. Once g is known to return, 64 other ways into b come first and use up its shapes.
+    #[test]
+    fn refuses_too_many_shapes_that_appear_late() {
+        let ways: String = (0..64).map(|i| format!("0x00 CALLDATALOAD @w{i} JUMPI ")).collect();
+        let blocks: String = (0..64).map(|i| format!("w{i}: @l{i} @b JUMP ")).collect();
+        let labels: String = (0..64).map(|i| format!("l{i}: ")).collect();
+        let src = format!(
+            "@m @f JUMP m: STOP
+             f: 0x00 CALLDATALOAD @direct JUMPI @c @g JUMP c: {ways} 0x00 0x00 REVERT
+             direct: @out @b JUMP out: JUMP
+             b: JUMP {blocks} {labels} 0x00 0x00 REVERT
+             g: JUMP"
+        );
+        refused(&src, &[("f", 0, 0), ("g", 0, 0)], &[TooManyShapes]);
+    }
+
+    #[test]
+    fn refuses_functions_that_need_too_many_slots() {
+        // Every round pushes 400 more values: without the limit this takes gigabytes.
+        let grows = format!("loop: {} @loop JUMP", "PUSH0 JUMPDEST ".repeat(400));
+        assert_eq!(issues(&grows, &[]), [TooManySlots]);
+        // Entry depths 0, 1 and 2.
+        let (code, _) = asm("PUSH0 a: PUSH0 b: STOP");
+        let with = |max_tracked_slots| lift(&code, &[], &[], &Options { max_tracked_slots, ..Options::default() });
+        assert!(with(3).is_ok());
+        assert_eq!(kinds(with(2)), [TooManySlots]);
+    }
+
+    #[test]
+    fn a_call_that_never_returns_may_lack_a_return_address() {
+        assert_eq!(issues("0x07 @f JUMP f: POP 0x00 0x00 REVERT", &[("f", 1, 0)]), []);
+        // This one pops its return address, so it needs one.
+        let pops = "f: POP POP 0x00 0x00 REVERT";
+        assert_eq!(issues(&format!("0x07 @f JUMP {pops}"), &[("f", 1, 0)]), [CallUnderflow]);
+        assert_eq!(issues(&format!("0x00 0x07 @f JUMP {pops}"), &[("f", 1, 0)]), []);
+        // Through an intermediate function that hands its own on.
+        let via = "0x07 @g JUMP g: @f JUMP";
+        assert_eq!(issues(&format!("{via} {pops}"), &[("f", 1, 0), ("g", 1, 0)]), [CallUnderflow]);
+    }
+
+    #[test]
+    fn blocks_are_copied_per_shape() {
+        // `shared` is entered with one and with two values, and jumps to a different label each time.
+        let l = lifted(
+            "0x00 CALLDATALOAD @two JUMPI @a 0x01 @shared JUMP \
+             two: 0x02 @b 0x01 @shared JUMP shared: POP JUMP a: STOP b: STOP",
+            &[],
+        );
+        let mut blocks: Vec<u32> = l.fns[0].copies.iter().map(|c| c.block).collect();
+        let n = blocks.len();
+        blocks.sort();
+        blocks.dedup();
+        assert_eq!(n, blocks.len() + 1);
+    }
+
+    #[test]
+    fn finds_every_function_that_returns() {
+        // f returns only after g does, and g comes later: that takes a second round.
+        let l = lifted(&format!("{CALL_F} @c @g JUMP c: JUMP g: JUMP"), &[("f", 0, 0), ("g", 0, 0)]);
+        assert!(matches!(l.fns[0].copies[0].exit, Exit::Jump(Edge::Call { callee: 1, .. })));
+        // The only way back from f is a tail call.
+        let l = lifted("@back @f JUMP back: STOP g: JUMP f: @g JUMP", &[("f", 0, 0), ("g", 0, 0)]);
+        assert!(matches!(l.fns[0].copies[0].exit, Exit::Jump(Edge::Call { callee: 2, .. })));
+        assert_eq!(l.fns[2].copies[0].exit, Exit::Jump(Edge::TailCall { callee: 1 }));
+    }
+
+    #[test]
+    fn some_jumps_to_an_entry_are_not_calls() {
+        let l = lifted(&format!("{CALL_F} 0x00 CALLDATALOAD @g JUMPI JUMP g: JUMP"), &[("f", 0, 0), ("g", 0, 0)]);
+        assert!(matches!(l.fns[1].copies[0].exit, Exit::Branch { .. }));
+        let l = lifted("@back 0x05 @f JUMP back: STOP f: DUP1 @x JUMPI @f JUMP x: POP JUMP", &[("f", 1, 0)]);
+        assert!(l.fns[1].copies.iter().any(|c| c.exit == Exit::Jump(Edge::Copy(0))));
+    }
+
+    #[test]
+    fn constants_that_differ_are_forgotten() {
+        let src = "0x00 CALLDATALOAD @a JUMPI 0x01 @j JUMP a: 0x02 @j JUMP j: k: POP STOP";
+        let (_, labels) = asm(src);
+        for block in ["j", "k"] {
+            let l = lifted(src, &[]);
+            let copies: Vec<_> = l.fns[0].copies.iter().filter(|c| c.block == labels[block]).collect();
+            assert_eq!(copies.len(), 1);
+            assert_eq!(copies[0].entry, [AV::V]);
+        }
+    }
+
+    #[test]
+    fn unknown_instructions_halt() {
+        let clz = asm("0x01 CLZ POP STOP").0;
+        for (code, spec, runs) in [
+            (&[0x0c, 0x50, 0x00][..], Spec::Osaka, 1),
+            (&clz, Spec::Osaka, 4),
+            (&clz, Spec::Prague, 2),
+            (&clz, Spec::Cancun, 2),
+        ] {
+            let l = lift(code, &[], &[], &Options { spec, ..Options::default() }).unwrap_or_else(|e| panic!("{e:?}"));
+            assert_eq!((l.fns[0].copies[0].insns.clone(), l.fns[0].copies[0].exit), (0..runs, Exit::Halt));
+        }
+    }
+
+    #[test]
+    fn deploy_time_values_are_unknown_data() {
+        let (code, labels) = asm("0x0000000000000000000000000000000000000005 JUMP");
+        assert!(labels.is_empty());
+        let value = |start, len| [DeployValue { id: 0, start, len }];
+        let kinds = |v: &[DeployValue]| kinds(lift(&code, &[], v, &Options::default()));
+        assert_eq!(kinds(&[]), [TargetNotJumpdest]);
+        assert_eq!(kinds(&value(1, 20)), [UnresolvedJump]);
+    }
 }

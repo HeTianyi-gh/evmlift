@@ -4,5 +4,27 @@
 //!
 //! See `DESIGN.md` at the repository root.
 
+#[cfg(test)]
+mod asm;
+// Hidden modules are internals, public only for our own tests.
+#[doc(hidden)]
 pub mod lift;
+#[doc(hidden)]
 pub mod opcode;
+
+pub use lift::{DeployValue, FunctionInfo, Issue, Issues};
+pub use opcode::Spec;
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub spec: Spec,
+    /// Stack slots tracked per function, summed over the entries of its block copies. A function that needs more is
+    /// refused, which bounds the compiler's memory on hostile code.
+    pub max_tracked_slots: usize,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options { spec: Spec::Osaka, max_tracked_slots: 65536 }
+    }
+}

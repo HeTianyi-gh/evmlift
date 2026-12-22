@@ -18,7 +18,7 @@ pub struct OpInfo {
     pub inputs: u8,
     pub outputs: u8,
     pub static_gas: u32,
-    /// Ends execution of the frame (STOP, RETURN, REVERT, INVALID, SELFDESTRUCT, undefined opcodes).
+    /// Ends execution of the frame (STOP, RETURN, REVERT, INVALID, SELFDESTRUCT).
     pub terminates: bool,
     /// The instruction observes the remaining gas: a gas segment must end right after it.
     pub observes_gas: bool,
@@ -34,6 +34,7 @@ const fn obs(name: &'static str, inputs: u8, outputs: u8, static_gas: u32) -> Op
     Some(OpInfo { name, inputs, outputs, static_gas, terminates: false, observes_gas: true })
 }
 
+pub const STOP: u8 = 0x00;
 pub const JUMP: u8 = 0x56;
 pub const JUMPI: u8 = 0x57;
 pub const JUMPDEST: u8 = 0x5b;
