@@ -32,5 +32,7 @@ Read `DESIGN.md` before changing anything; it is the source of truth for scope a
   results and gas exactly.
 - **Corpus:** see `corpus/README.md` to fetch and build it. `corpus/src` and `corpus/out` are never committed.
 - **Linear history:** always squash a branch into a single commit on top of `main`. No merge commits.
+- **Commit messages:** `<type>(<optional scope>): <short summary>`, e.g. `fix(lift): reject calls with missing arguments`.
+  Types: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `build`, `ci`, `chore`.
 - **Git:** commit only when asked, on the current branch. No agent attribution in commit
   messages: no Codex or Claude session lines, no `Co-Authored-By` for an agent.
