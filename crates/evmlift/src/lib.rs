@@ -13,6 +13,8 @@ pub mod analysis;
 pub mod lift;
 #[doc(hidden)]
 pub mod opcode;
+#[doc(hidden)]
+pub mod solc;
 
 pub use lift::{DeployValue, FunctionInfo, Issue, Issues};
 pub use opcode::Spec;
