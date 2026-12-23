@@ -1,0 +1,145 @@
+//! The EVM's environment, provided by the embedder.
+
+use ruint::aliases::U256;
+
+pub type Address = [u8; 20];
+
+/// Values of a storage slot around an SSTORE.
+#[derive(Clone, Copy, Debug)]
+pub struct Stored {
+    /// At the start of the transaction.
+    pub original: U256,
+    /// Before this SSTORE.
+    pub previous: U256,
+    pub is_cold: bool,
+}
+
+/// What the cost of a call depends on.
+#[derive(Clone, Copy, Debug)]
+pub struct CallTarget {
+    pub is_cold: bool,
+    /// Zero nonce and balance, and no code (EIP-161).
+    pub is_empty: bool,
+    /// If the account delegates its code (EIP-7702), whether the delegate was cold. Looking it up warms it.
+    pub delegate_is_cold: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Destroyed {
+    /// The beneficiary was cold.
+    pub is_cold: bool,
+    /// The account had a balance to send.
+    pub had_value: bool,
+    /// The beneficiary was not empty (EIP-161).
+    pub target_exists: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallKind {
+    Call,
+    CallCode,
+    DelegateCall,
+    StaticCall,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CallRequest<'a> {
+    pub kind: CallKind,
+    /// Includes the stipend.
+    pub gas: u64,
+    /// Whose code runs. If that delegates (EIP-7702), the delegate's.
+    pub code_address: Address,
+    /// ADDRESS in the called code: whose storage and balance it uses.
+    pub address: Address,
+    /// CALLER in the called code.
+    pub caller: Address,
+    /// CALLVALUE in the called code. Moves from `caller` to `address`, except for `DelegateCall`.
+    pub value: U256,
+    pub input: &'a [u8],
+    /// The called code must not change any state.
+    pub is_static: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CreateRequest<'a> {
+    pub gas: u64,
+    pub caller: Address,
+    pub value: U256,
+    pub init_code: &'a [u8],
+    /// `Some` for CREATE2.
+    pub salt: Option<U256>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// STOP, RETURN or SELFDESTRUCT.
+    Success,
+    Revert,
+    /// Exceptional halt.
+    Halt,
+    /// A limit that is not the EVM's, a failure of the host, or a bug. The whole execution is aborted, and its state
+    /// changes must be discarded.
+    InternalError,
+}
+
+/// How a call or creation ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallResult {
+    pub outcome: Outcome,
+    /// Zero after a halt.
+    pub gas_left: u64,
+    /// Gas refund, including that of nested calls. Zero unless the outcome is success.
+    pub refund: i64,
+    pub output: Vec<u8>,
+}
+
+/// Storage, accounts and other contracts, as the running code sees them.
+///
+/// The host reports facts and performs effects. Apart from `call` and `create`, evmlift charges for them, in part only
+/// afterwards: if the gas does not suffice, the running call halts.
+///
+/// Methods that report whether something was cold also warm it (EIP-2929). `address` is always the account whose
+/// storage and balance the running code uses.
+///
+/// A method returns `None` if the host failed, for example to read its database. Then the whole execution is aborted
+/// with `InternalError`; the host keeps the reason. `call` and `create` report a failure with that outcome instead.
+///
+/// Whoever starts a call or creation must undo its effects if it does not succeed, warming and logs included.
+pub trait Host {
+    /// Value, and whether the slot was cold.
+    fn sload(&mut self, address: &Address, key: U256) -> Option<(U256, bool)>;
+    fn sstore(&mut self, address: &Address, key: U256, value: U256) -> Option<Stored>;
+    fn tload(&mut self, address: &Address, key: U256) -> U256;
+    fn tstore(&mut self, address: &Address, key: U256, value: U256);
+    fn log(&mut self, address: &Address, topics: &[U256], data: &[u8]);
+
+    /// Balance, and whether the account was cold.
+    fn balance(&mut self, account: &Address) -> Option<(U256, bool)>;
+    /// Code size, and whether the account was cold. For an account that delegates its code (EIP-7702), this and the
+    /// next two are about the delegation itself, not about the delegate's code.
+    fn code_size(&mut self, account: &Address) -> Option<(u64, bool)>;
+    /// Code hash, or zero for an empty account (EIP-161), and whether the account was cold.
+    fn code_hash(&mut self, account: &Address) -> Option<(U256, bool)>;
+    /// Copy code from `offset` on, with zeros after its end. Follows `code_size` for the same account.
+    fn code_copy(&mut self, account: &Address, offset: u64, to: &mut [u8]) -> Option<()>;
+
+    /// Zero unless `number` is one of the 256 blocks before this one.
+    fn block_hash(&mut self, number: U256) -> Option<U256>;
+    /// Zero if the transaction has no such blob.
+    fn blob_hash(&mut self, index: U256) -> U256;
+
+    /// Look up the account whose code a call is about to run. `call` follows, unless the gas does not suffice.
+    fn call_target(&mut self, code_address: &Address) -> Option<CallTarget>;
+    /// Run a call. If it cannot start, because `caller` lacks the balance or calls are nested too deep, the result is a
+    /// `Revert` that returns all its gas and has no output.
+    fn call(&mut self, request: &CallRequest) -> CallResult;
+    /// Create a contract, and return its address if that succeeded. A creation that cannot start ends like such a call,
+    /// also if the caller's nonce is at its maximum (EIP-2681).
+    ///
+    /// Once it starts, the caller's nonce stays increased and the new address stays warm, whatever the outcome. After
+    /// the init code, the host charges for storing the code, and checks it (EIP-170, EIP-3541).
+    fn create(&mut self, request: &CreateRequest) -> (CallResult, Option<Address>);
+    /// Move the balance to `target`. If the account was created in this transaction, also destroy it, with any balance
+    /// that is left (EIP-6780).
+    fn selfdestruct(&mut self, address: &Address, target: &Address) -> Option<Destroyed>;
+}
