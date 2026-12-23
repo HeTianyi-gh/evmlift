@@ -191,7 +191,7 @@ pub enum Issue {
     InvalidDeployValue,
     /// A block is reached with more EVM stack shapes than we allow.
     TooManyShapes,
-    /// A function needs more than `Options::max_tracked_evm_stack_slots`.
+    /// The contract needs more than `Options::max_tracked_evm_stack_slots`.
     TooManyEvmStackSlots,
 }
 
@@ -236,8 +236,12 @@ pub fn lift(
     // counts as not returning. If it still has them at the end, the contract is refused.
     loop {
         let mut changed = false;
+        let mut slots_left = options.max_tracked_evm_stack_slots;
         for f in 0..funcs.info.len() {
-            if !funcs.returns[f] && Analysis::run(&code, &funcs, Some(f), options).is_ok_and(|l| l.returns()) {
+            if funcs.returns[f] {
+                continue;
+            }
+            if Analysis::run(&code, &funcs, Some(f), options.spec, &mut slots_left).is_ok_and(|l| l.returns()) {
                 funcs.returns[f] = true;
                 changed = true;
             }
@@ -249,8 +253,9 @@ pub fn lift(
 
     // The dispatcher goes first, so function `f` of `funcs` is `f + 1` in edges.
     let (mut fns, mut issues) = (Vec::new(), Issues::new());
+    let mut slots_left = options.max_tracked_evm_stack_slots;
     for me in std::iter::once(None).chain((0..funcs.info.len()).map(Some)) {
-        match Analysis::run(&code, &funcs, me, options) {
+        match Analysis::run(&code, &funcs, me, options.spec, &mut slots_left) {
             Ok(f) => fns.push(f),
             Err(found) => found.into_iter().for_each(|(kind, details)| issues.entry(kind).or_default().extend(details)),
         }
@@ -307,10 +312,10 @@ struct Analysis<'a> {
     funcs: &'a Funcs,
     /// `None` for the dispatcher.
     me: Option<usize>,
-    options: &'a Options,
+    spec: Spec,
     copies: Vec<Copy>,
-    /// Sum of the EVM stack depths at entry of `copies`.
-    slots: usize,
+    /// What is left of `Options::max_tracked_evm_stack_slots`.
+    slots_left: &'a mut usize,
     index: HashMap<(u32, Shape), usize>,
     shapes: HashMap<u32, usize>,
     /// Blocks reported for having too many shapes.
@@ -320,15 +325,21 @@ struct Analysis<'a> {
     issues: Issues,
 }
 
-impl Analysis<'_> {
-    fn run(code: &Code, funcs: &Funcs, me: Option<usize>, options: &Options) -> Result<LiftedFn, Issues> {
+impl<'a> Analysis<'a> {
+    fn run(
+        code: &'a Code,
+        funcs: &'a Funcs,
+        me: Option<usize>,
+        spec: Spec,
+        slots_left: &'a mut usize,
+    ) -> Result<LiftedFn, Issues> {
         let mut a = Analysis {
             code,
             funcs,
             me,
-            options,
+            spec,
             copies: Vec::new(),
-            slots: 0,
+            slots_left,
             index: HashMap::new(),
             shapes: HashMap::new(),
             blew: HashSet::new(),
@@ -379,14 +390,15 @@ impl Analysis<'_> {
             }
             return None;
         }
-        if self.slots + st.len() > self.options.max_tracked_evm_stack_slots {
+        let slots = st.len() + 1;
+        if slots > *self.slots_left {
             if !self.issues.contains_key(&Issue::TooManyEvmStackSlots) {
                 self.issue(Issue::TooManyEvmStackSlots, format!("@{pc}"));
             }
             return None;
         }
         *n += 1;
-        self.slots += st.len();
+        *self.slots_left -= slots;
         let c = self.copies.len();
         self.copies.push(Copy { block: pc, entry: st.to_vec(), insns: 0..0, exit: Exit::Halt });
         self.index.insert(key, c);
@@ -450,7 +462,7 @@ impl Analysis<'_> {
                     _ => Exit::Halt,
                 };
             }
-            let Some(inf) = opcode::info(op, self.options.spec) else { break Exit::Halt };
+            let Some(inf) = opcode::info(op, self.spec) else { break Exit::Halt };
             self.step(&mut st, ins, inf);
             if inf.terminates {
                 break Exit::Halt;
@@ -757,17 +769,24 @@ mod tests {
     }
 
     #[test]
-    fn refuses_functions_that_need_too_many_slots() {
+    fn refuses_contracts_that_need_too_many_slots() {
         // Every round pushes 400 more values: without the limit this takes gigabytes.
         let grows = format!("loop: {} @loop JUMP", "PUSH0 JUMPDEST ".repeat(400));
         assert_eq!(issues(&grows, &[]), [TooManyEvmStackSlots]);
-        // EVM stack depths 0, 1 and 2 at entry.
-        let (code, _) = asm("PUSH0 a: PUSH0 b: STOP");
-        let with = |max_tracked_evm_stack_slots| {
-            lift(&code, &[], &[], &Options { max_tracked_evm_stack_slots, ..Options::default() })
+        let with = |src: &str, names: &[&str], max_tracked_evm_stack_slots| {
+            let (code, labels) = asm(src);
+            let entry = |n: &&str| FunctionInfo { name: n.to_string(), entry: labels[*n], params: 0, rets: 0 };
+            let functions: Vec<_> = names.iter().map(entry).collect();
+            lift(&code, &functions, &[], &Options { max_tracked_evm_stack_slots, ..Options::default() })
         };
-        assert!(with(3).is_ok());
-        assert_eq!(kinds(with(2)), [TooManyEvmStackSlots]);
+        // Three copies, entered at EVM stack depths 0, 1 and 2.
+        let src = "PUSH0 a: PUSH0 b: STOP";
+        assert!(with(src, &[], 3 + 3).is_ok());
+        assert_eq!(kinds(with(src, &[], 3 + 2)), [TooManyEvmStackSlots]);
+        // Each function has its own copy of the block they share. The dispatcher has one, each function two at depth 1.
+        let src = "STOP f: @both JUMP g: @both JUMP both: JUMP";
+        assert!(with(src, &["f", "g"], 1 + 4 + 4).is_ok());
+        assert_eq!(kinds(with(src, &["f", "g"], 1 + 4 + 3)), [TooManyEvmStackSlots]);
     }
 
     #[test]
