@@ -8,6 +8,8 @@
 mod asm;
 // Hidden modules are internals, public only for our own tests.
 #[doc(hidden)]
+pub mod analysis;
+#[doc(hidden)]
 pub mod lift;
 #[doc(hidden)]
 pub mod opcode;

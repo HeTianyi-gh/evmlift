@@ -584,7 +584,7 @@ impl<'a> Analysis<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::Issue::*;
     use super::*;
     use crate::asm::{asm, function, unhex};
@@ -596,7 +596,7 @@ mod tests {
         lift(&code, &fns, &[], &Options::default())
     }
 
-    fn lifted(src: &str, fns: &[(&str, u16, u16)]) -> Lifted {
+    pub fn lifted(src: &str, fns: &[(&str, u16, u16)]) -> Lifted {
         lift_asm(src, fns).unwrap_or_else(|issues| panic!("{issues:?}"))
     }
 

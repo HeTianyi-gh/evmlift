@@ -80,8 +80,7 @@ labels or the return address. It accepts a contract only if:
 - every function starts at an instruction, and either can return or never does, as its callers assume;
 - every deploy-time value is the operand of a `PUSH`, or in the data after the last code that can run;
 - each block has a bounded number of EVM stack shapes, and the whole contract a bounded total size of them
-  (configurable);
-- every recursive cycle deepens the EVM stack, because the EVM stack limit is what bounds native recursion.
+  (configurable).
 
 A block entered with different shapes is copied per shape, so every slot has one meaning and every branch target is
 static. Deploy-time values are treated as unknown data, so acceptance holds for every deployment.
@@ -95,17 +94,17 @@ operations and shifts are inline; division, `EXP`, keccak and the like are runti
 returns are native. `RETURN`, `REVERT` and halts leave from any depth through a stub that restores the registers saved
 on entry.
 
-**Gas.** Code is cut into segments, each ending after an instruction that observes gas (`GAS`, `CALL*`, `CREATE*`,
-`SSTORE`) or at the end of a block. A segment's fixed cost is charged on entry; operand-dependent costs are charged at
-the instruction. This is exact: observed values are the same, and out-of-gas happens in the same executions. It may
-halt earlier within the segment, but a halted frame is rolled back and its gas consumed either way.
+**Gas.** Code is cut into gas segments, each ending after an instruction that observes gas (`GAS`, `CALL*`,
+`CREATE*`, `SSTORE`) or at the end of a block. A segment's fixed cost is charged on entry; operand-dependent costs are
+charged at the instruction. This is exact: observed values are the same, and a frame halts exceptionally in the same
+executions. It may halt earlier within the segment, but a halted frame is rolled back and its gas consumed either way.
 
 **EVM stack limit.** The EVM halts beyond 1024 stack slots, and so must we, although the EVM stack no longer exists.
 Depth at every point is known relative to the function's entry.
-- Without recursion, the maximum is computed at compile time. Within the limit, no check is emitted; beyond it, every
-  function is checked.
+- The maximum over functions outside recursion is computed at compile time. Within the limit, no check is emitted for
+  them; beyond it, every function is checked.
 - Functions in or reachable from a recursive cycle are checked. A checked function receives its EVM stack base as an
-  argument, and each segment checks that its maximum depth fits. Functions that call a checked one receive their
+  argument, and each gas segment checks that its maximum depth fits. Functions that call a checked one receive their
   EVM stack base too, to pass it on.
 
 **Memory.** EVM memory is a reserved address range whose base never moves. Accesses check bounds, and a helper grows it
@@ -214,8 +213,10 @@ crash, hang or exhaust the host.
   optimized CLIF.
 - **Traps:** no trapping instructions are emitted. Code the verifier did not reach aborts with `InternalError`.
 - **EVM memory:** growth is paid for before it is committed, and capped by a configurable limit.
-- **Native stack:** the worst case per contract follows from the call graph, the EVM stack limit and Cranelift's frame
-  sizes, spills included. It is checked before entering a frame.
+- **Native stack:** the limit is the stack of the thread, which the embedder chooses. The call graph and Cranelift's
+  frame sizes, spills included, give the most that calls can use without recursion, and that much must be free when a
+  contract starts. In every recursive cycle, a function checks it again on entry. Without enough, the execution aborts
+  with `InternalError`.
 - **Termination:** every loop costs gas.
 - **Isolation:** code pages are never writable and executable at once, and generated code has no global state.
 
