@@ -72,15 +72,15 @@ code to spare the instruction cache.
 
 ## Lifting
 
-The verifier interprets each function's stack abstractly, tracking depth and which slots hold jump labels or the
-return address. It accepts a contract only if:
+The verifier interprets each function's part of the EVM stack abstractly, tracking its depth and which slots hold jump
+labels or the return address. It accepts a contract only if:
 - every jump goes to a known label or is a return;
 - every call and return matches solc's parameter and return counts;
 - the return address is only jumped to or dropped, never passed on, returned or read as data;
 - every function starts at an instruction, and either can return or never does, as its callers assume;
 - every deploy-time value is the operand of a `PUSH`, or in the data after the last code that can run;
-- each block has a bounded number of stack shapes, and each function a bounded total stack size (configurable);
-- every recursive cycle deepens the EVM stack, because the stack limit is what bounds native recursion.
+- each block has a bounded number of EVM stack shapes, and each function a bounded total EVM stack size (configurable);
+- every recursive cycle deepens the EVM stack, because the EVM stack limit is what bounds native recursion.
 
 A block entered with different shapes is copied per shape, so every slot has one meaning and every branch target is
 static. Deploy-time values are treated as unknown data, so acceptance holds for every deployment.
@@ -99,13 +99,13 @@ on entry.
 the instruction. This is exact: observed values are the same, and out-of-gas happens in the same executions. It may
 halt earlier within the segment, but a halted frame is rolled back and its gas consumed either way.
 
-**Stack limit.** The EVM halts beyond 1024 stack slots, and so must we, although the stack no longer exists. Depth at
-every point is known relative to the function's entry.
+**EVM stack limit.** The EVM halts beyond 1024 stack slots, and so must we, although the EVM stack no longer exists.
+Depth at every point is known relative to the function's entry.
 - Without recursion, the maximum is computed at compile time. Within the limit, no check is emitted; beyond it, every
   function is checked.
-- Functions in or reachable from a recursive cycle are checked. A checked function receives its base depth as an
-  argument, and each segment checks that its maximum depth fits. Functions that call a checked one receive their base
-  depth too, to pass it on.
+- Functions in or reachable from a recursive cycle are checked. A checked function receives its EVM stack base as an
+  argument, and each segment checks that its maximum depth fits. Functions that call a checked one receive their
+  EVM stack base too, to pass it on.
 
 **Memory.** EVM memory is a reserved address range whose base never moves. Accesses check bounds, and a helper grows it
 and charges for expansion.
@@ -142,7 +142,7 @@ In a frame that halts exceptionally, the halt reason and the trace of host acces
 The checks:
 - **Per opcode:** SMT proofs that each inline lowering equals the 256-bit operation, for all inputs.
 - **Per contract:** a validator, independent of the lifter, compares bytecode with CLIF: values, control flow, effect
-  order, gas and stack guards. It runs in CI over the contract corpus, and on demand with `evmlift validate`. It is
+  order, gas and EVM stack checks. It runs in CI over the contract corpus, and on demand with `evmlift validate`. It is
   not part of `compile`.
 - **End to end:** real transactions must reproduce the chain's result (see *Transaction benchmark*). Execution is also
 compared with revm, results and gas exactly, and fuzzed with mutated bytecode and hostile inputs. Every executed
@@ -213,7 +213,7 @@ crash, hang or exhaust the host.
   optimized CLIF.
 - **Traps:** no trapping instructions are emitted. Code the verifier did not reach aborts with `InternalError`.
 - **EVM memory:** growth is paid for before it is committed, and capped by a configurable limit.
-- **Native stack:** the worst case per contract follows from the call graph, the stack limit and Cranelift's frame
+- **Native stack:** the worst case per contract follows from the call graph, the EVM stack limit and Cranelift's frame
   sizes, spills included. It is checked before entering a frame.
 - **Termination:** every loop costs gas.
 - **Isolation:** code pages are never writable and executable at once, and generated code has no global state.

@@ -1,7 +1,9 @@
-//! Verifier and lifter: abstract interpretation of the EVM stack per function, with one copy of a block per
-//! stack shape. A shape is the stack depth plus the positions of jump labels and of the function's return
-//! address. A contract is accepted only if every jump resolves statically, every function respects the arity
-//! solc reports, and shapes stay bounded; anything else is an issue and the contract must not be compiled.
+//! Verifier and lifter: abstract interpretation of the EVM stack per function, with one copy of a block per EVM stack
+//! shape. A shape is the EVM stack depth plus the positions of jump labels and of the function's return address. A
+//! function's frame is its part of the EVM stack, from its return address up.
+//!
+//! A contract is accepted only if every jump resolves statically, every function respects the arity solc reports, and
+//! shapes stay bounded; anything else is an issue and the contract must not be compiled.
 
 use crate::Options;
 use crate::opcode::{self, OpInfo, Spec};
@@ -89,7 +91,7 @@ impl Code {
     }
 }
 
-/// Abstract stack value.
+/// Abstract value of an EVM stack slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AV {
     /// A pushed constant that is the position of a JUMPDEST.
@@ -101,7 +103,7 @@ pub enum AV {
     V,
 }
 
-/// One entry per slot: 0 = data, 1 = return address, 2 + pc = label.
+/// One entry per EVM stack slot: 0 = data, 1 = return address, 2 + pc = label.
 type Shape = Box<[u32]>;
 
 fn shape_of(st: &[AV]) -> Shape {
@@ -118,12 +120,12 @@ fn shape_of(st: &[AV]) -> Shape {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edge {
     Copy(usize),
-    /// `base` is the caller's depth below the callee's return address slot.
+    /// `base` is the caller's EVM stack depth below the callee's return address slot.
     Call { callee: usize, base: usize, cont: usize },
     /// Nothing but the arguments is left in our frame, and the callee's results are ours.
     TailCall { callee: usize },
     /// Call of a function that never returns, so our frame is given up. solc may omit the return address: `base` is
-    /// then -1 at the bottom of the frame, and the callee's slot 0 does not exist.
+    /// then -1 at the bottom of the frame, and the callee's return address slot does not exist.
     Diverge { callee: usize, base: isize },
     Return,
 }
@@ -131,7 +133,7 @@ pub enum Edge {
 /// How a block copy ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
-    /// The last instruction ends the frame.
+    /// The last instruction ends the contract call.
     Halt,
     Jump(Edge),
     /// JUMPI, to copies of this function.
@@ -152,7 +154,7 @@ pub struct LiftedFn {
     /// `None` for the dispatcher (code entry at pc 0).
     pub info: Option<FunctionInfo>,
     /// Some instruction accesses the return address slot, so it must exist.
-    touches_slot0: bool,
+    touches_return_address: bool,
     /// The function starts at copy 0. Only the dispatcher of empty code has none.
     pub copies: Vec<Copy>,
 }
@@ -174,9 +176,9 @@ pub enum Issue {
     ReturnAddressAsData,
     ReturnAddressAsArgument,
     ReturnAddressAsResult,
-    /// The return address is an operand of the instruction that ends the frame.
+    /// The return address is an operand of the instruction that ends the contract call.
     ReturnAddressInTerminator,
-    /// A function returns with a stack that does not match the result count solc reports.
+    /// A function returns with an EVM stack that does not match the result count solc reports.
     ReturnDepth,
     /// A call lacks arguments or a return address.
     CallUnderflow,
@@ -187,10 +189,10 @@ pub enum Issue {
     RunsOffTheEnd,
     /// A deploy-time value is neither exactly the operand of a PUSH nor in the data after the code, or two share one.
     InvalidDeployValue,
-    /// A block is reached with more stack shapes than we allow.
+    /// A block is reached with more EVM stack shapes than we allow.
     TooManyShapes,
-    /// A function needs more than `Options::max_tracked_slots`.
-    TooManySlots,
+    /// A function needs more than `Options::max_tracked_evm_stack_slots`.
+    TooManyEvmStackSlots,
 }
 
 /// Details, in words, for every kind of issue found.
@@ -199,8 +201,9 @@ pub type Issues = BTreeMap<Issue, Vec<String>>;
 pub struct Lifted {
     pub code: Code,
     pub spec: Spec,
-    /// Index 0 is the dispatcher; the rest are sorted by entry point.
     pub fns: Vec<LiftedFn>,
+    /// Index in `fns` of the dispatcher: the code at pc 0, where the EVM starts every run. Nothing calls it.
+    pub dispatcher: usize,
 }
 
 impl Lifted {
@@ -244,6 +247,7 @@ pub fn lift(
         }
     }
 
+    // The dispatcher goes first, so function `f` of `funcs` is `f + 1` in edges.
     let (mut fns, mut issues) = (Vec::new(), Issues::new());
     for me in std::iter::once(None).chain((0..funcs.info.len()).map(Some)) {
         match Analysis::run(&code, &funcs, me, options) {
@@ -256,7 +260,7 @@ pub fn lift(
     }
 
     check_missing_return_addresses(&mut fns, &mut issues);
-    let lifted = Lifted { code, spec: options.spec, fns };
+    let lifted = Lifted { code, spec: options.spec, fns, dispatcher: 0 };
     let end = lifted.code_end();
     for v in deploy_values.iter().filter(|v| !lifted.code.allows(v, end)) {
         issue(&mut issues, Issue::InvalidDeployValue, format!("{v:?}"));
@@ -272,20 +276,21 @@ fn check_missing_return_addresses(fns: &mut [LiftedFn], issues: &mut Issues) {
         };
         f.copies.iter().filter_map(edge).collect()
     };
-    // A call at base 0 hands our own slot 0 on to the callee.
+    // A call at base 0 hands our own return address slot on to the callee.
     loop {
-        let touches = |f: &LiftedFn| diverging(f).iter().any(|&(callee, base)| base == 0 && fns[callee].touches_slot0);
-        let more: Vec<usize> = (0..fns.len()).filter(|&f| !fns[f].touches_slot0 && touches(&fns[f])).collect();
+        let hands_on = |&(callee, base): &(usize, isize)| base == 0 && fns[callee].touches_return_address;
+        let touches = |f: &LiftedFn| diverging(f).iter().any(hands_on);
+        let more: Vec<usize> = (0..fns.len()).filter(|&f| !fns[f].touches_return_address && touches(&fns[f])).collect();
         if more.is_empty() {
             break;
         }
         for f in more {
-            fns[f].touches_slot0 = true;
+            fns[f].touches_return_address = true;
         }
     }
     for f in &*fns {
         for (callee, base) in diverging(f) {
-            if base < 0 && fns[callee].touches_slot0 {
+            if base < 0 && fns[callee].touches_return_address {
                 issue(issues, Issue::CallUnderflow, format!("callee={:?}", fns[callee].info));
             }
         }
@@ -304,14 +309,14 @@ struct Analysis<'a> {
     me: Option<usize>,
     options: &'a Options,
     copies: Vec<Copy>,
-    /// Sum of the entry depths of `copies`.
+    /// Sum of the EVM stack depths at entry of `copies`.
     slots: usize,
     index: HashMap<(u32, Shape), usize>,
     shapes: HashMap<u32, usize>,
     /// Blocks reported for having too many shapes.
     blew: HashSet<u32>,
     work: Vec<usize>,
-    touches_slot0: bool,
+    touches_return_address: bool,
     issues: Issues,
 }
 
@@ -328,7 +333,7 @@ impl Analysis<'_> {
             shapes: HashMap::new(),
             blew: HashSet::new(),
             work: Vec::new(),
-            touches_slot0: false,
+            touches_return_address: false,
             issues: Issues::new(),
         };
         a.enter_function();
@@ -338,7 +343,7 @@ impl Analysis<'_> {
         if !a.issues.is_empty() {
             return Err(a.issues);
         }
-        Ok(LiftedFn { info: a.info().cloned(), touches_slot0: a.touches_slot0, copies: a.copies })
+        Ok(LiftedFn { info: a.info().cloned(), touches_return_address: a.touches_return_address, copies: a.copies })
     }
 
     fn info(&self) -> Option<&FunctionInfo> {
@@ -351,7 +356,7 @@ impl Analysis<'_> {
         issue(&mut self.issues, kind, msg);
     }
 
-    /// Record an entry to block `pc` with stack `st`; `None` if that exceeds a limit.
+    /// Record an entry to block `pc` with EVM stack `st`; `None` if that exceeds a limit.
     fn enter(&mut self, pc: u32, st: &[AV]) -> Option<usize> {
         let key = (pc, shape_of(st));
         if let Some(&c) = self.index.get(&key) {
@@ -374,9 +379,9 @@ impl Analysis<'_> {
             }
             return None;
         }
-        if self.slots + st.len() > self.options.max_tracked_slots {
-            if !self.issues.contains_key(&Issue::TooManySlots) {
-                self.issue(Issue::TooManySlots, format!("@{pc}"));
+        if self.slots + st.len() > self.options.max_tracked_evm_stack_slots {
+            if !self.issues.contains_key(&Issue::TooManyEvmStackSlots) {
+                self.issue(Issue::TooManyEvmStackSlots, format!("@{pc}"));
             }
             return None;
         }
@@ -403,7 +408,7 @@ impl Analysis<'_> {
             self.issue(Issue::BelowFrame, format!("pc={} op={:#x} have={} need={n}", ins.pc, ins.op, st.len()));
             st.splice(0..0, std::iter::repeat_n(AV::V, n - st.len()));
         }
-        self.touches_slot0 |= n > 0 && n == st.len();
+        self.touches_return_address |= n > 0 && n == st.len();
     }
 
     fn enter_function(&mut self) {
@@ -420,7 +425,7 @@ impl Analysis<'_> {
         }
     }
 
-    /// Follow copy `c` from its entry stack to its exit.
+    /// Follow copy `c` from its EVM stack at entry to its exit.
     fn visit(&mut self, c: usize) {
         let first = self.code.idx(self.copies[c].block).unwrap();
         let mut st = self.copies[c].entry.clone();
@@ -488,7 +493,7 @@ impl Analysis<'_> {
         }
     }
 
-    /// Resolve a jump to `target` with `st` left on the stack; `None` after reporting an issue.
+    /// Resolve a jump to `target` with `st` left on the EVM stack; `None` after reporting an issue.
     fn jump(&mut self, ins: &Insn, target: AV, st: &[AV]) -> Option<Edge> {
         let pc = ins.pc;
         let funcs = self.funcs;
@@ -755,12 +760,14 @@ mod tests {
     fn refuses_functions_that_need_too_many_slots() {
         // Every round pushes 400 more values: without the limit this takes gigabytes.
         let grows = format!("loop: {} @loop JUMP", "PUSH0 JUMPDEST ".repeat(400));
-        assert_eq!(issues(&grows, &[]), [TooManySlots]);
-        // Entry depths 0, 1 and 2.
+        assert_eq!(issues(&grows, &[]), [TooManyEvmStackSlots]);
+        // EVM stack depths 0, 1 and 2 at entry.
         let (code, _) = asm("PUSH0 a: PUSH0 b: STOP");
-        let with = |max_tracked_slots| lift(&code, &[], &[], &Options { max_tracked_slots, ..Options::default() });
+        let with = |max_tracked_evm_stack_slots| {
+            lift(&code, &[], &[], &Options { max_tracked_evm_stack_slots, ..Options::default() })
+        };
         assert!(with(3).is_ok());
-        assert_eq!(kinds(with(2)), [TooManySlots]);
+        assert_eq!(kinds(with(2)), [TooManyEvmStackSlots]);
     }
 
     #[test]
@@ -770,9 +777,12 @@ mod tests {
         let pops = "f: POP POP 0x00 0x00 REVERT";
         assert_eq!(issues(&format!("0x07 @f JUMP {pops}"), &[("f", 1, 0)]), [CallUnderflow]);
         assert_eq!(issues(&format!("0x00 0x07 @f JUMP {pops}"), &[("f", 1, 0)]), []);
-        // Through an intermediate function that hands its own on.
-        let via = "0x07 @g JUMP g: @f JUMP";
-        assert_eq!(issues(&format!("{via} {pops}"), &[("f", 1, 0), ("g", 1, 0)]), [CallUnderflow]);
+        // Through functions that hand their own on.
+        let via = "0x07 @h JUMP h: @g JUMP g: @f JUMP";
+        assert_eq!(issues(&format!("{via} {pops}"), &[("f", 1, 0), ("g", 1, 0), ("h", 1, 0)]), [CallUnderflow]);
+        // Here g hands on a slot that it pushed itself.
+        let via = "0x07 @g JUMP g: 0x07 @f JUMP";
+        assert_eq!(issues(&format!("{via} {pops}"), &[("f", 1, 0), ("g", 1, 0)]), []);
     }
 
     #[test]

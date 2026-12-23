@@ -18,13 +18,13 @@ pub use opcode::Spec;
 #[derive(Clone, Debug)]
 pub struct Options {
     pub spec: Spec,
-    /// Stack slots tracked per function, summed over the entries of its block copies. A function that needs more is
-    /// refused, which bounds the compiler's memory on hostile code.
-    pub max_tracked_slots: usize,
+    /// EVM stack slots tracked per function, summed over the entries of its block copies. A function that needs more
+    /// is refused, which bounds the compiler's memory on hostile code.
+    pub max_tracked_evm_stack_slots: usize,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { spec: Spec::Osaka, max_tracked_slots: 65536 }
+        Options { spec: Spec::Osaka, max_tracked_evm_stack_slots: 65536 }
     }
 }

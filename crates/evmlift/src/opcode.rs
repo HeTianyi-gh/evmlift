@@ -1,4 +1,4 @@
-//! EVM opcode table: stack effect, static gas, and the flags the lifter and gas segmentation need.
+//! EVM opcode table: EVM stack effect, static gas, and the flags the lifter and gas segmentation need.
 //!
 //! "Static gas" is the part of an instruction's cost that does not depend on operands or state; it is
 //! charged up front per gas segment. Operand/state-dependent parts (memory expansion, copy words, warm/cold
@@ -18,7 +18,7 @@ pub struct OpInfo {
     pub inputs: u8,
     pub outputs: u8,
     pub static_gas: u32,
-    /// Ends execution of the frame (STOP, RETURN, REVERT, INVALID, SELFDESTRUCT).
+    /// Ends the contract call (STOP, RETURN, REVERT, INVALID, SELFDESTRUCT).
     pub terminates: bool,
     /// The instruction observes the remaining gas: a gas segment must end right after it.
     pub observes_gas: bool,
