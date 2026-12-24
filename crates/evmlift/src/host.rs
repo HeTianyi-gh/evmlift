@@ -77,6 +77,9 @@ pub enum Outcome {
     Revert,
     /// Exceptional halt.
     Halt,
+    /// The region for EVM memory is full. The whole execution is aborted, and its state changes must be discarded. A
+    /// larger region may help.
+    OutOfMemory,
     /// A limit that is not the EVM's, a failure of the host, or a bug. The whole execution is aborted, and its state
     /// changes must be discarded.
     InternalError,
@@ -103,6 +106,7 @@ pub struct CallResult {
 ///
 /// A method returns `None` if the host failed, for example to read its database. Then the whole execution is aborted
 /// with `InternalError`; the host keeps the reason. `call` and `create` report a failure with that outcome instead.
+/// If they return `InternalError` or `OutOfMemory`, the calling code ends the same way.
 ///
 /// Whoever starts a call or creation must undo its effects if it does not succeed, warming and logs included.
 pub trait Host {

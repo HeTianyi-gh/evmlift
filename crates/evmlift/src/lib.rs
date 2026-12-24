@@ -13,11 +13,14 @@ pub mod host;
 #[doc(hidden)]
 pub mod lift;
 #[doc(hidden)]
+pub mod memory;
+#[doc(hidden)]
 pub mod opcode;
 #[doc(hidden)]
 pub mod solc;
 
 pub use lift::{DeployValue, FunctionInfo, Issue, Issues};
+pub use memory::EvmMemory;
 pub use opcode::Spec;
 
 #[derive(Clone, Debug)]

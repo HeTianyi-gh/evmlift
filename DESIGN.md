@@ -44,7 +44,9 @@ Among correct designs, prefer the fastest compiled program, then the fewest assu
 ```rust
 let artifact: Artifact<H> = compile::<H>(&solc_input, "UniswapV3Pool", &options)?; // once per contract
 let program: Program<H> = artifact.bind(&deployed_bytecode)?;                      // once per deployment
-program.call(&mut host, &frame);
+
+let memory = EvmMemory::new(&mut region);                                          // any `&mut [u8]`
+program.call(&mut host, &memory, &frame);
 ```
 
 `compile` runs solc, verifies, lifts and generates code. It requires `viaIR` in the compiler settings, and fails with
@@ -107,8 +109,9 @@ Depth at every point is known relative to the function's entry.
   argument, and each gas segment checks that its maximum depth fits. Functions that call a checked one receive their
   EVM stack base too, to pass it on.
 
-**Memory.** EVM memory is a reserved address range whose base never moves. Accesses check bounds, and a helper grows it
-and charges for expansion.
+**EVM memory.** The embedder owns it: each execution gets one contiguous region, and evmlift allocates none. Nested
+calls share the region. A callee's EVM memory starts where its caller's ends, so its base never moves. Accesses check
+bounds, and a helper grows it, charges for expansion and clears the new part.
 
 **Deploy-time values.** Each deployment has a table of them, already in native limb order. The `PUSH` of such
 a value is a read-only load from it.
@@ -130,8 +133,9 @@ native code matches the EVM on:
 - every external call, including the gas passed;
 - every `GAS` value;
 
-or it aborts with `InternalError`. That signals one of our own limits or a bug, never an EVM result. It aborts the
-whole execution, and the embedder must discard its state changes.
+or it aborts with `OutOfMemory`, when the embedder's region is too small, or with `InternalError`, which signals one of
+our own limits or a bug. Neither is an EVM result. They abort the whole execution, and the embedder must discard its
+state changes.
 
 In a frame that halts exceptionally, the halt reason and the trace of host accesses may differ.
 
@@ -208,11 +212,12 @@ contracts count equally, the overall result is not a mainnet average.
 Bytecode and inputs are untrusted. Native code must not touch memory it does not own, jump anywhere unexpected, or
 crash, hang or exhaust the host.
 
-- **Data:** every access is bounds-checked with full 256-bit offsets. Guard regions are a second line of defence.
+- **Data:** every access is bounds-checked with full 256-bit offsets.
 - **Control:** no indirect calls or jump tables. Calls go only to lifted functions and known helpers, checked on the
   optimized CLIF.
 - **Traps:** no trapping instructions are emitted. Code the verifier did not reach aborts with `InternalError`.
-- **EVM memory:** growth is paid for before it is committed, and capped by a configurable limit.
+- **EVM memory:** growth is paid for first, and never leaves the embedder's region: when that is full, the execution
+  aborts with `OutOfMemory`.
 - **Native stack:** the limit is the stack of the thread, which the embedder chooses. The call graph and Cranelift's
   frame sizes, spills included, give the most that calls can use without recursion, and that much must be free when a
   contract starts. In every recursive cycle, a function checks it again on entry. Without enough, the execution aborts
