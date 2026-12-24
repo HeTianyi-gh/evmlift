@@ -136,6 +136,8 @@ pub trait Host {
     fn call_target(&mut self, code_address: &Address) -> Option<CallTarget>;
     /// Run a call. If it cannot start, because `caller` lacks the balance or calls are nested too deep, the result is a
     /// `Revert` that returns all its gas and has no output.
+    ///
+    /// The host moves the value, and may run the code by any means: natively, or in an interpreter.
     fn call(&mut self, request: &CallRequest) -> CallResult;
     /// Create a contract, and return its address if that succeeded. A creation that cannot start ends like such a call,
     /// also if the caller's nonce is at its maximum (EIP-2681).

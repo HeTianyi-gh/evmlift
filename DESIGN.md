@@ -117,8 +117,13 @@ bounds, and a helper grows it, charges for expansion and clears the new part.
 a value is a read-only load from it.
 
 **Host.** Host functions are symbols bound when compiling: specialised for `H`, or through a vtable-backed `H` for
-dynamic linking. The host runs called contracts by whatever means it likes. A call is an ordinary nested native call,
-so the caller's state stays where the register allocator put it.
+dynamic linking. A call is an ordinary nested native call, so the caller's state stays where the register allocator put
+it.
+
+**Mixed execution.** evmlift runs single contract calls, not transactions. The embedder decides for each call whether
+native code or an interpreter runs it, and neither side knows what the other is. In both directions the embedder makes
+the checkpoint, moves the value and undoes a failed call. `OutOfMemory` and `InternalError` are not results that a
+calling contract may see: they end the whole execution, through interpreted callers too.
 
 ## Correctness
 
