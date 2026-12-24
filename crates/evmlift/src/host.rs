@@ -124,7 +124,8 @@ pub trait Host {
     fn code_size(&mut self, account: &Address) -> Option<(u64, bool)>;
     /// Code hash, or zero for an empty account (EIP-161), and whether the account was cold.
     fn code_hash(&mut self, account: &Address) -> Option<(U256, bool)>;
-    /// Copy code from `offset` on, with zeros after its end. Follows `code_size` for the same account.
+    /// Copy code from `offset` on, with zeros after its end. Follows `code_size` for the same account. `offset` may be
+    /// anything, and `to` may be empty.
     fn code_copy(&mut self, account: &Address, offset: u64, to: &mut [u8]) -> Option<()>;
 
     /// Zero unless `number` is one of the 256 blocks before this one.
