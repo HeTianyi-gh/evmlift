@@ -764,6 +764,7 @@ dependencies = [
  "cranelift-jit",
  "cranelift-module",
  "cranelift-native",
+ "libc",
  "ruint",
  "serde",
  "serde_json",

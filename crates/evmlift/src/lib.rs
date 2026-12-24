@@ -15,6 +15,8 @@ pub mod lift;
 #[doc(hidden)]
 pub mod memory;
 #[doc(hidden)]
+pub mod native_stack;
+#[doc(hidden)]
 pub mod opcode;
 #[doc(hidden)]
 pub mod solc;

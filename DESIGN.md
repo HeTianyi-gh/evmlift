@@ -223,8 +223,9 @@ crash, hang or exhaust the host.
 - **Traps:** no trapping instructions are emitted. Code the verifier did not reach aborts with `InternalError`.
 - **EVM memory:** growth is paid for first, and never leaves the embedder's region: when that is full, the execution
   aborts with `OutOfMemory`.
-- **Native stack:** the limit is the stack of the thread, which the embedder chooses. The call graph and Cranelift's
-  frame sizes, spills included, give the most that calls can use without recursion, and that much must be free when a
+- **Native stack:** the limit is the stack of the thread, which the embedder chooses. On the main thread of a Linux
+  process the limit is an estimate, so a firm guarantee needs a spawned thread. The call graph and Cranelift's frame
+  sizes, spills included, give the most that calls can use without recursion, and that much must be free when a
   contract starts. In every recursive cycle, a function checks it again on entry. Without enough, the execution aborts
   with `InternalError`.
 - **Termination:** every loop costs gas.
