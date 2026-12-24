@@ -4,11 +4,15 @@
 //!
 //! See `DESIGN.md` at the repository root.
 
+const _: () = assert!(usize::BITS == 64, "EVM memory offsets need 64 bits");
+
 #[cfg(test)]
 mod asm;
 // Hidden modules are internals, public only for our own tests.
 #[doc(hidden)]
 pub mod analysis;
+#[doc(hidden)]
+pub mod helpers;
 pub mod host;
 #[doc(hidden)]
 pub mod lift;

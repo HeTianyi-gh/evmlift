@@ -53,6 +53,18 @@ impl CallMemory<'_> {
         self.memory.base.wrapping_add(self.start)
     }
 
+    /// In bytes. Not while a nested call runs.
+    pub fn size(&self) -> usize {
+        self.memory.used.get().checked_sub(self.start).expect("calls end innermost first")
+    }
+
+    /// # Safety
+    /// No nested call runs, and generated code does not use the EVM memory meanwhile.
+    pub unsafe fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: within the region, and in use by this call only.
+        unsafe { std::slice::from_raw_parts_mut(self.base(), self.size()) }
+    }
+
     /// Grow to `words` words, the new ones zero. `None` if the region is full. Not while a nested call runs.
     pub fn grow(&self, words: usize) -> Option<()> {
         let (used, end) = (self.memory.used.get(), self.start.checked_add(words.checked_mul(WORD)?)?);
@@ -81,8 +93,7 @@ mod tests {
     struct Region<const N: usize>([u8; N]);
 
     fn bytes<'c>(call: &'c mut CallMemory) -> &'c mut [u8] {
-        let size = call.memory.used.get() - call.start;
-        unsafe { std::slice::from_raw_parts_mut(call.base(), size) }
+        unsafe { call.bytes() }
     }
 
     #[test]
