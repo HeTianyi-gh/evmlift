@@ -6,7 +6,7 @@
 //!
 //! The host may panic: "C-unwind" lets a panic pass through where generated code supports that.
 
-use crate::host::{Address, Host, Stored};
+use crate::host::{Address, CallKind, CallRequest, CallResult, CreateRequest, Host, Outcome, Stored};
 use crate::memory::CallMemory;
 use ruint::aliases::U256;
 use std::ops::Range;
@@ -20,6 +20,9 @@ pub enum Status {
     OutOfGas,
     /// A change of state in a static call.
     StaticViolation,
+    /// `RETURNDATACOPY` beyond the end.
+    ReturnDataOutOfBounds,
+    InitCodeTooLarge,
     OutOfMemory,
     /// The host failed.
     InternalError,
@@ -32,11 +35,15 @@ pub struct Ctx<'a, H> {
     pub memory: CallMemory<'a>,
     /// Whose storage and balance the contract uses.
     pub address: Address,
+    pub caller: Address,
+    pub value: U256,
     pub is_static: bool,
     /// Gas refund so far, which may be negative.
     pub refund: i64,
     pub input: &'a [u8],
     pub code: &'a [u8],
+    /// Of the last nested call or creation.
+    pub returndata: Vec<u8>,
     /// Where `RETURN` or `REVERT` found the output in EVM memory.
     pub output: Range<usize>,
 }
@@ -72,6 +79,10 @@ const COLD_ACCOUNT: u128 = 2600;
 const NEW_ACCOUNT: u128 = 25_000;
 /// SSTORE needs more gas than a plain transfer of value passes on (EIP-2200).
 const SSTORE_SENTRY: u64 = 2300;
+const VALUE_TRANSFER: u128 = 9000;
+/// What the callee gets on top if value is sent.
+const STIPEND: u64 = 2300;
+const MAX_INIT_CODE: u64 = 49_152;
 
 fn charge(gas: &mut u64, cost: u128) -> Result<(), Status> {
     *gas = u64::try_from(cost).ok().and_then(|cost| gas.checked_sub(cost)).ok_or(Status::OutOfGas)?;
@@ -115,6 +126,11 @@ fn sstore_cost(Stored { original, previous, is_cold }: Stored, new: U256) -> (u1
         refund += (if original.is_zero() { SET } else { RESET } - WARM) as i64;
     }
     (cold + WARM, refund)
+}
+
+/// The most gas that can be passed on (EIP-150).
+fn all_but_one_64th(gas: u64) -> u64 {
+    gas - gas / 64
 }
 
 // Operands.
@@ -198,6 +214,90 @@ fn log<H: Host>(ctx: &mut Ctx<H>, gas: &mut u64, a: &[U256]) -> Result<(), Statu
     Ok(())
 }
 
+/// Take back what a callee left, and return whether it succeeded.
+fn settle<H>(ctx: &mut Ctx<H>, gas: &mut u64, result: &CallResult) -> Result<bool, Status> {
+    let refund = match result.outcome {
+        Outcome::Success => result.refund,
+        Outcome::Revert | Outcome::Halt => 0,
+        Outcome::OutOfMemory => return Err(Status::OutOfMemory),
+        Outcome::InternalError => return Err(Status::InternalError),
+    };
+    // Only wrong numbers from the host can overflow.
+    ctx.refund = ctx.refund.checked_add(refund).ok_or(Status::InternalError)?;
+    *gas = gas.checked_add(result.gas_left).ok_or(Status::InternalError)?;
+    Ok(result.outcome == Outcome::Success)
+}
+
+/// `a`: gas, whose code, then offset and length of the input and of the output. Returns what the instruction pushes.
+fn call_with<H: Host>(
+    ctx: &mut Ctx<H>,
+    gas: &mut u64,
+    kind: CallKind,
+    value: U256,
+    a: [U256; 6],
+) -> Result<U256, Status> {
+    let sends = !value.is_zero();
+    if kind == CallKind::Call && sends {
+        ctx.require_non_static_call()?;
+    }
+    let (input, output) = (range(a[2], a[3])?, range(a[4], a[5])?);
+    let code_address = to_address(a[1]);
+    let target = ctx.host.call_target(&code_address).ok_or(Status::InternalError)?;
+    let adds_account = kind == CallKind::Call && sends && target.is_empty;
+    let cost = account_access(target.is_cold)
+        + target.delegate_is_cold.map_or(0, account_access)
+        + if sends { VALUE_TRANSFER } else { 0 }
+        + if adds_account { NEW_ACCOUNT } else { 0 };
+    charge(gas, cost)?;
+    // Growing EVM memory comes last and once, since out of gas goes before out of memory.
+    grow(&mut ctx.memory, gas, input.end.max(output.end) as u64)?;
+
+    let passed = all_but_one_64th(*gas).min(a[0].saturating_to());
+    *gas -= passed;
+    let (address, caller, value) = match kind {
+        CallKind::Call | CallKind::StaticCall => (code_address, ctx.address, value),
+        CallKind::CallCode => (ctx.address, ctx.address, value),
+        CallKind::DelegateCall => (ctx.address, ctx.caller, ctx.value),
+    };
+    let result = ctx.host.call(&CallRequest {
+        kind,
+        gas: passed + if sends { STIPEND } else { 0 },
+        code_address,
+        address,
+        caller,
+        value,
+        input: &bytes(&mut ctx.memory)[input],
+        is_static: ctx.is_static || kind == CallKind::StaticCall,
+    });
+    let succeeded = settle(ctx, gas, &result)?;
+    let len = output.len().min(result.output.len());
+    bytes(&mut ctx.memory)[output.start..][..len].copy_from_slice(&result.output[..len]);
+    ctx.returndata = result.output;
+    Ok(U256::from(succeeded))
+}
+
+/// Returns what the instruction pushes.
+fn create_with<H: Host>(ctx: &mut Ctx<H>, gas: &mut u64, a: [U256; 3], salt: Option<U256>) -> Result<U256, Status> {
+    ctx.require_non_static_call()?;
+    let [value, offset, len] = a;
+    if len > U256::from(MAX_INIT_CODE) {
+        return Err(Status::InitCodeTooLarge);
+    }
+    // EIP-3860, and hashing the code for CREATE2.
+    charge(gas, words(to_u64(len)?) * if salt.is_some() { 2 + 6 } else { 2 })?;
+    let init_code = operand(&mut ctx.memory, gas, offset, len)?;
+    let passed = all_but_one_64th(*gas);
+    *gas -= passed;
+    let init_code = &bytes(&mut ctx.memory)[init_code];
+    let request = CreateRequest { gas: passed, caller: ctx.address, value, init_code, salt };
+    let (result, address) = ctx.host.create(&request);
+    let created = address.filter(|_| result.outcome == Outcome::Success);
+    settle(ctx, gas, &result)?;
+    // The output of a creation that succeeded is the contract's code.
+    ctx.returndata = if created.is_some() { Vec::new() } else { result.output };
+    Ok(created.map_or(U256::ZERO, |address| U256::from_be_slice(&address)))
+}
+
 // What generated code calls.
 
 /// The only one that takes a number instead of operands.
@@ -225,6 +325,14 @@ helpers! {
 
     fn codecopy(ctx, gas, a: 3) {
         copy(&mut ctx.memory, gas, ctx.code, *a)
+    }
+
+    fn returndatacopy(ctx, gas, a: 3) {
+        // Unlike other sources, this one does not read as zero beyond its end (EIP-211).
+        if a[1].checked_add(a[2]).is_none_or(|end| end > U256::from(ctx.returndata.len())) {
+            return Err(Status::ReturnDataOutOfBounds);
+        }
+        copy(&mut ctx.memory, gas, &ctx.returndata, *a)
     }
 
     fn mcopy(ctx, gas, a: 3) {
@@ -337,6 +445,36 @@ helpers! {
         Ok(())
     }
 
+    fn call(ctx, gas, a: 7) {
+        a[0] = call_with(ctx, gas, CallKind::Call, a[2], [a[0], a[1], a[3], a[4], a[5], a[6]])?;
+        Ok(())
+    }
+
+    fn callcode(ctx, gas, a: 7) {
+        a[0] = call_with(ctx, gas, CallKind::CallCode, a[2], [a[0], a[1], a[3], a[4], a[5], a[6]])?;
+        Ok(())
+    }
+
+    fn delegatecall(ctx, gas, a: 6) {
+        a[0] = call_with(ctx, gas, CallKind::DelegateCall, U256::ZERO, *a)?;
+        Ok(())
+    }
+
+    fn staticcall(ctx, gas, a: 6) {
+        a[0] = call_with(ctx, gas, CallKind::StaticCall, U256::ZERO, *a)?;
+        Ok(())
+    }
+
+    fn create(ctx, gas, a: 3) {
+        a[0] = create_with(ctx, gas, *a, None)?;
+        Ok(())
+    }
+
+    fn create2(ctx, gas, a: 4) {
+        a[0] = create_with(ctx, gas, [a[0], a[1], a[2]], Some(a[3]))?;
+        Ok(())
+    }
+
     fn selfdestruct(ctx, gas, a: 1) {
         ctx.require_non_static_call()?;
         let destroyed = ctx.host.selfdestruct(&ctx.address, &to_address(a[0])).ok_or(Status::InternalError)?;
@@ -369,6 +507,11 @@ mod tests {
         BlockHash(U256),
         BlobHash(U256),
         Selfdestruct(Address, Address),
+        CallTarget(Address),
+        /// Gas, then whose code, ADDRESS and CALLER in the called code, value, input, whether it is static.
+        Call(CallKind, u64, [Address; 3], U256, Vec<u8>, bool),
+        /// Gas, caller, value, init code, salt.
+        Create(u64, Address, U256, Vec<u8>, Option<U256>),
     }
 
     /// Gives the answers it was set up with, and records what it was asked.
@@ -378,6 +521,11 @@ mod tests {
         destroyed: (bool, bool),
         /// `original` and `previous` of `Stored`.
         stored: (U256, U256),
+        /// `is_empty` and `delegate_is_cold` of `CallTarget`.
+        target: (bool, Option<bool>),
+        /// How calls and creations end.
+        result: CallResult,
+        created: Option<Address>,
         /// Index of the question that the host fails to answer.
         fails_at: Option<usize>,
         asked: Vec<Asked>,
@@ -433,14 +581,18 @@ mod tests {
             self.asked.push(Asked::BlobHash(index));
             ANSWER
         }
-        fn call_target(&mut self, _: &Address) -> Option<CallTarget> {
-            unimplemented!()
+        fn call_target(&mut self, account: &Address) -> Option<CallTarget> {
+            let (is_empty, delegate_is_cold) = self.target;
+            self.answer(Asked::CallTarget(*account), CallTarget { is_cold: self.is_cold, is_empty, delegate_is_cold })
         }
-        fn call(&mut self, _: &CallRequest) -> CallResult {
-            unimplemented!()
+        fn call(&mut self, r: &CallRequest) -> CallResult {
+            let accounts = [r.code_address, r.address, r.caller];
+            self.asked.push(Asked::Call(r.kind, r.gas, accounts, r.value, r.input.to_vec(), r.is_static));
+            self.result.clone()
         }
-        fn create(&mut self, _: &CreateRequest) -> (CallResult, Option<Address>) {
-            unimplemented!()
+        fn create(&mut self, r: &CreateRequest) -> (CallResult, Option<Address>) {
+            self.asked.push(Asked::Create(r.gas, r.caller, r.value, r.init_code.to_vec(), r.salt));
+            (self.result.clone(), self.created)
         }
         fn selfdestruct(&mut self, address: &Address, target: &Address) -> Option<Destroyed> {
             let (had_value, target_exists) = self.destroyed;
@@ -455,7 +607,10 @@ mod tests {
     /// Words in the region for EVM memory.
     const REGION: usize = 64;
     const ADDRESS: Address = [0xad; 20];
+    const CALLER: Address = [0xca; 20];
 
+    const NONE: U256 = U256::ZERO;
+    const ALL: U256 = U256::MAX;
     // Operands use all 256 bits, so that a lost part shows.
     const KEY: U256 = U256::from_limbs([5, 6, 7, 8]);
     const VALUE: U256 = U256::from_limbs([9, 10, 11, 12]);
@@ -477,6 +632,9 @@ mod tests {
             is_cold: false,
             destroyed: (false, false),
             stored: (U256::ZERO, U256::ZERO),
+            target: (false, None),
+            result: CallResult { outcome: Outcome::Success, gas_left: 0, refund: 0, output: Vec::new() },
+            created: None,
             fails_at: None,
             asked: Vec::new(),
         };
@@ -485,10 +643,13 @@ mod tests {
             host,
             memory: memory.start_call(),
             address: ADDRESS,
+            caller: CALLER,
+            value: ANSWER,
             is_static: false,
             refund: 0,
             input: b"input",
             code: b"code",
+            returndata: Vec::new(),
             output: 0..0,
         });
     }
@@ -564,6 +725,35 @@ mod tests {
             assert_eq!(codecopy(ctx, GAS, &mut [word(0), word(1), word(2)]), GAS - 3);
             assert_eq!(bytes(&mut ctx.memory)[..3], *b"od\0");
         });
+    }
+
+    #[test]
+    fn returndatacopy_stays_within_the_data() {
+        for (from, len, status) in [
+            (word(0), word(40), Status::Running),
+            (word(7), word(33), Status::Running),
+            (word(40), word(0), Status::Running),
+            (word(41), word(0), Status::ReturnDataOutOfBounds),
+            (word(8), word(33), Status::ReturnDataOutOfBounds),
+            (ALL, word(1), Status::ReturnDataOutOfBounds),
+            (word(1), ALL, Status::ReturnDataOutOfBounds),
+        ] {
+            with_ctx(|ctx| {
+                let data: Vec<u8> = (0..40).collect();
+                ctx.returndata = data.clone();
+                let gas = returndatacopy(ctx, GAS, &mut [word(1), from, len]);
+                assert_eq!((ctx.status, &ctx.returndata), (status, &data));
+                if status == Status::Running {
+                    let (from, len) = (from.to::<usize>(), len.to::<usize>());
+                    let words = (len as u64).div_ceil(32);
+                    // The copy starts at byte 1, but still ends in the same word.
+                    assert_eq!(GAS - gas, 3 * words + 3 * words);
+                    if len > 0 {
+                        assert_eq!(bytes(&mut ctx.memory)[1..][..len], data[from..][..len]);
+                    }
+                }
+            });
+        }
     }
 
     #[test]
@@ -888,6 +1078,301 @@ mod tests {
             for (is_cold, cost) in [(false, cost), (true, cost + 2600)] {
                 costs(on!(selfdestruct, ACCOUNT_WORD), cost, |ctx| {
                     (ctx.host.is_cold, ctx.host.destroyed) = (is_cold, (had_value, target_exists));
+                });
+            }
+        }
+    }
+
+    // Calls and creation.
+
+    #[test]
+    fn calls_cost_what_the_target_and_the_value_ask_for() {
+        let calls = [
+            (on!(call, ALL, ACCOUNT_WORD, NONE, NONE, NONE, NONE, NONE), false, false),
+            (on!(call, ALL, ACCOUNT_WORD, VALUE, NONE, NONE, NONE, NONE), true, true),
+            (on!(callcode, ALL, ACCOUNT_WORD, NONE, NONE, NONE, NONE, NONE), false, false),
+            (on!(callcode, ALL, ACCOUNT_WORD, VALUE, NONE, NONE, NONE, NONE), true, false),
+            (on!(delegatecall, ALL, ACCOUNT_WORD, NONE, NONE, NONE, NONE), false, false),
+            (on!(staticcall, ALL, ACCOUNT_WORD, NONE, NONE, NONE, NONE), false, false),
+        ];
+        for (call, sends, may_create) in calls {
+            for (is_cold, access) in [(false, 100), (true, 2600)] {
+                for (delegate, more) in [(None, 0), (Some(false), 100), (Some(true), 2600)] {
+                    for is_empty in [false, true] {
+                        let transfer = if sends { 9000 } else { 0 };
+                        let creation = if may_create && is_empty { 25_000 } else { 0 };
+                        costs(call, access + more + transfer + creation, |ctx| {
+                            (ctx.host.is_cold, ctx.host.target) = (is_cold, (is_empty, delegate));
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn calls_request_what_the_evm_would_run() {
+        let input = |ctx: &mut Ctx<Mock>| {
+            grow_memory(ctx, GAS, 32);
+            bytes(&mut ctx.memory)[3..8].copy_from_slice(b"input");
+        };
+        let calls = [
+            (
+                on!(call, word(500), ACCOUNT_WORD, VALUE, word(3), word(5), NONE, NONE),
+                Asked::Call(CallKind::Call, 2800, [ACCOUNT, ACCOUNT, ADDRESS], VALUE, b"input".to_vec(), false),
+            ),
+            (
+                on!(callcode, word(500), ACCOUNT_WORD, VALUE, word(3), word(5), NONE, NONE),
+                Asked::Call(CallKind::CallCode, 2800, [ACCOUNT, ADDRESS, ADDRESS], VALUE, b"input".to_vec(), false),
+            ),
+            (
+                on!(call, word(500), ACCOUNT_WORD, NONE, word(3), word(5), NONE, NONE),
+                Asked::Call(CallKind::Call, 500, [ACCOUNT, ACCOUNT, ADDRESS], NONE, b"input".to_vec(), false),
+            ),
+            (
+                on!(delegatecall, word(500), ACCOUNT_WORD, word(3), word(5), NONE, NONE),
+                Asked::Call(CallKind::DelegateCall, 500, [ACCOUNT, ADDRESS, CALLER], ANSWER, b"input".to_vec(), false),
+            ),
+            (
+                on!(staticcall, word(500), ACCOUNT_WORD, word(3), word(5), NONE, NONE),
+                Asked::Call(CallKind::StaticCall, 500, [ACCOUNT, ACCOUNT, ADDRESS], NONE, b"input".to_vec(), true),
+            ),
+        ];
+        for (n, (call, mut asked)) in calls.into_iter().enumerate() {
+            for in_static in [false, true] {
+                with_ctx(|ctx| {
+                    input(ctx);
+                    ctx.is_static = in_static;
+                    let (gas, _) = call(ctx, GAS);
+                    // Only CALL sends value to another account.
+                    if in_static && n == 0 {
+                        assert_eq!((ctx.status, ctx.host.asked.len()), (Status::StaticViolation, 0));
+                        return;
+                    }
+                    if let Asked::Call(.., is_static) = &mut asked {
+                        *is_static |= in_static;
+                    }
+                    assert_eq!(ctx.status, Status::Running);
+                    assert_eq!(ctx.host.asked, [Asked::CallTarget(ACCOUNT), asked.clone()]);
+                    // The first two send value. The caller does not pay the stipend, except through the 9,000.
+                    assert_eq!(GAS - gas, 100 + 500 + if n < 2 { 9000 } else { 0 });
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_64th_of_the_gas_stays() {
+        for (left, requested, passed) in [
+            (6400, ALL, 6300),
+            (6400, U256::from(1u128 << 64), 6300),
+            (6400, word(6301), 6300),
+            (1 << 63, ALL, (1 << 63) - (1 << 57)),
+            (6400, word(6299), 6299),
+            (127, ALL, 126),
+            (63, ALL, 63),
+            (0, ALL, 0),
+        ] {
+            with_ctx(|ctx| {
+                ctx.host.result.gas_left = 10;
+                let gas = staticcall(ctx, 100 + left, &mut [requested, ACCOUNT_WORD, NONE, NONE, NONE, NONE]);
+                assert_eq!(gas, left - passed + 10);
+                assert!(matches!(ctx.host.asked[1], Asked::Call(_, gas, ..) if gas == passed));
+            });
+            with_ctx(|ctx| {
+                ctx.host.result.gas_left = 10;
+                // A creation gets as much as possible.
+                let gas = create(ctx, left, &mut [NONE; 3]);
+                assert_eq!(gas, left / 64 + 10);
+                assert!(matches!(ctx.host.asked[0], Asked::Create(gas, ..) if gas == left - left / 64));
+            });
+        }
+    }
+
+    /// The host's result, what the instruction pushes, and the refund, which was 7.
+    fn endings() -> [(CallResult, bool, i64); 4] {
+        let result = |outcome, gas_left, output: &[u8]| {
+            let output = output.to_vec();
+            CallResult { outcome, gas_left, refund: -3, output }
+        };
+        [
+            (result(Outcome::Success, 5, &[8; 40]), true, 4),
+            (result(Outcome::Revert, 5, &[8; 40]), false, 7),
+            (result(Outcome::Revert, 5, b""), false, 7),
+            (result(Outcome::Halt, 0, b""), false, 7),
+        ]
+    }
+
+    #[test]
+    fn calls_take_back_what_the_callee_left() {
+        for (result, succeeded, refund) in endings() {
+            // Room for less than was returned, and for more.
+            for len in [0, 36, 60] {
+                with_ctx(|ctx| {
+                    grow_memory(ctx, GAS, 64);
+                    bytes(&mut ctx.memory).fill(9);
+                    (ctx.host.result, ctx.refund, ctx.returndata) = (result.clone(), 7, b"old".to_vec());
+                    let mut a = [NONE, ACCOUNT_WORD, NONE, NONE, word(2), word(len)];
+                    let gas = staticcall(ctx, 1000, &mut a);
+                    assert_eq!((gas, a[0]), (900 + result.gas_left, U256::from(succeeded)));
+                    assert_eq!((ctx.refund, &ctx.returndata), (refund, &result.output));
+                    let mut expected = [9; 64];
+                    let written = result.output.len().min(len as usize);
+                    expected[2..][..written].copy_from_slice(&result.output[..written]);
+                    assert_eq!(*bytes(&mut ctx.memory), expected);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn calls_grow_memory_for_input_and_output() {
+        const END: U256 = U256::from_limbs([32 * REGION as u64, 0, 0, 0]);
+        for (call, words) in [
+            (on!(staticcall, NONE, ACCOUNT_WORD, word(0), word(33), word(64), word(1)), 3),
+            (on!(staticcall, NONE, ACCOUNT_WORD, word(64), word(1), word(0), word(33)), 3),
+            (on!(staticcall, NONE, ACCOUNT_WORD, ALL, NONE, ALL, NONE), 0),
+        ] {
+            costs(call, 100 + 3 * words, |_| ());
+            with_ctx(|ctx| {
+                call(ctx, GAS);
+                assert_eq!(ctx.memory.size() as u64, 32 * words);
+            });
+        }
+        // Paid before the gas is divided.
+        with_ctx(|ctx| {
+            staticcall(ctx, 100 + 3 + 6400, &mut [ALL, ACCOUNT_WORD, NONE, word(1), NONE, NONE]);
+            assert!(matches!(ctx.host.asked[1], Asked::Call(_, 6300, ..)));
+        });
+        // Too large for the region, but first of all too expensive.
+        for call in [
+            on!(staticcall, NONE, ACCOUNT_WORD, END, word(1), NONE, NONE),
+            on!(staticcall, NONE, ACCOUNT_WORD, NONE, NONE, END, word(1)),
+            on!(staticcall, NONE, ACCOUNT_WORD, END, word(1), word(32), END),
+        ] {
+            for (gas, status) in [(202, Status::OutOfGas), (100 + 3 * 65 + 65 * 65 / 512 - 1, Status::OutOfGas)] {
+                with_ctx(|ctx| {
+                    call(ctx, gas);
+                    assert_eq!(ctx.status, status);
+                });
+            }
+        }
+        with_ctx(|ctx| {
+            staticcall(ctx, 100 + 3 * 65 + 65 * 65 / 512, &mut [NONE, ACCOUNT_WORD, END, word(1), NONE, NONE]);
+            assert_eq!(ctx.status, Status::OutOfMemory);
+        });
+        for (offset, len) in [(ALL, word(1)), (word(u64::MAX), word(1)), (NONE, U256::from(1u128 << 64))] {
+            for a in [[ALL, KEY, offset, len, NONE, NONE], [ALL, KEY, NONE, NONE, offset, len]] {
+                with_ctx(|ctx| {
+                    staticcall(ctx, u64::MAX, &mut a.clone());
+                    assert_eq!(ctx.status, Status::OutOfGas);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn creations_request_what_the_evm_would_run() {
+        for (call, salt, per_word) in [
+            (on!(create, VALUE, word(3), word(33)), None, 2),
+            (on!(create2, VALUE, word(3), word(33), KEY), Some(KEY), 8),
+        ] {
+            costs(call, 2 * per_word, |ctx| assert_eq!(grow_memory(ctx, 6, 64), 0));
+            with_ctx(|ctx| {
+                grow_memory(ctx, GAS, 64);
+                bytes(&mut ctx.memory)[3..36].fill(9);
+                call(ctx, 2 * per_word);
+                assert_eq!(ctx.host.asked, [Asked::Create(0, ADDRESS, VALUE, vec![9; 33], salt)]);
+            });
+            with_ctx(|ctx| {
+                ctx.is_static = true;
+                call(ctx, GAS);
+                assert_eq!((ctx.status, ctx.host.asked.len()), (Status::StaticViolation, 0));
+            });
+        }
+        // Unlike a call, also without value.
+        with_ctx(|ctx| {
+            ctx.is_static = true;
+            create(ctx, GAS, &mut [NONE; 3]);
+            assert_eq!(ctx.status, Status::StaticViolation);
+        });
+    }
+
+    #[test]
+    fn creations_take_back_what_the_init_code_left() {
+        for (result, succeeded, refund) in endings() {
+            with_ctx(|ctx| {
+                (ctx.host.result, ctx.refund, ctx.returndata) = (result.clone(), 7, b"old".to_vec());
+                // Even if the host names an address after a failure.
+                ctx.host.created = Some(ACCOUNT);
+                let mut a = [NONE; 3];
+                assert_eq!(create(ctx, 0, &mut a), result.gas_left);
+                assert_eq!(a[0], if succeeded { ACCOUNT_WORD << 96 >> 96 } else { NONE });
+                let returndata = if succeeded { &[][..] } else { &result.output };
+                assert_eq!((ctx.refund, &ctx.returndata[..]), (refund, returndata));
+            });
+        }
+    }
+
+    #[test]
+    fn creations_run_out_of_gas_before_memory() {
+        let growing = 3 * 65 + 65 * 65 / 512;
+        for (gas, status) in [(2 * 65 + growing - 1, Status::OutOfGas), (2 * 65 + growing, Status::OutOfMemory)] {
+            with_ctx(|ctx| {
+                create(ctx, gas, &mut [NONE, NONE, word(32 * 65)]);
+                assert_eq!(ctx.status, status);
+            });
+        }
+    }
+
+    #[test]
+    fn init_code_has_a_limit() {
+        for (len, status) in [
+            // More than the region holds.
+            (word(49_152), Status::OutOfMemory),
+            (word(49_153), Status::InitCodeTooLarge),
+            (ALL, Status::InitCodeTooLarge),
+        ] {
+            with_ctx(|ctx| {
+                create(ctx, GAS, &mut [NONE, NONE, len]);
+                assert_eq!((ctx.status, ctx.host.asked.len()), (status, 0));
+            });
+        }
+    }
+
+    #[test]
+    fn a_nested_abort_ends_the_whole_execution() {
+        let calls = [
+            on!(call, ALL, ACCOUNT_WORD, NONE, NONE, NONE, NONE, NONE),
+            on!(callcode, ALL, ACCOUNT_WORD, NONE, NONE, NONE, NONE, NONE),
+            on!(delegatecall, ALL, ACCOUNT_WORD, NONE, NONE, NONE, NONE),
+            on!(staticcall, ALL, ACCOUNT_WORD, NONE, NONE, NONE, NONE),
+            on!(create, NONE, NONE, NONE),
+            on!(create2, NONE, NONE, NONE, NONE),
+        ];
+        for (n, call) in calls.into_iter().enumerate() {
+            for (outcome, status) in
+                [(Outcome::OutOfMemory, Status::OutOfMemory), (Outcome::InternalError, Status::InternalError)]
+            {
+                with_ctx(|ctx| {
+                    ctx.host.result.outcome = outcome;
+                    call(ctx, GAS);
+                    assert_eq!(ctx.status, status);
+                });
+            }
+            // Numbers that no callee can leave.
+            for (gas_left, refund) in [(u64::MAX, 0), (0, i64::MAX)] {
+                with_ctx(|ctx| {
+                    (ctx.host.result.gas_left, ctx.host.result.refund, ctx.refund) = (gas_left, refund, 1);
+                    call(ctx, GAS);
+                    assert_eq!(ctx.status, Status::InternalError);
+                });
+            }
+            if n < 4 {
+                with_ctx(|ctx| {
+                    ctx.host.fails_at = Some(0);
+                    call(ctx, GAS);
+                    assert_eq!((ctx.status, ctx.host.asked.len()), (Status::InternalError, 1));
                 });
             }
         }

@@ -85,21 +85,23 @@ pub enum Outcome {
     InternalError,
 }
 
-/// How a call or creation ended.
+/// How a call or creation ended. evmlift relies on what is said here, without checking it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallResult {
     pub outcome: Outcome,
-    /// Zero after a halt.
+    /// Zero after a halt, and never more than the request's `gas`.
     pub gas_left: u64,
-    /// Gas refund, including that of nested calls. Zero unless the outcome is success.
+    /// Gas refund, including that of nested calls. Only counts if the outcome is success.
     pub refund: i64,
+    /// Empty after a halt.
     pub output: Vec<u8>,
 }
 
 /// Storage, accounts and other contracts, as the running code sees them.
 ///
-/// The host reports facts and performs effects. Apart from `call` and `create`, evmlift charges for them, in part only
-/// afterwards: if the gas does not suffice, the running call halts.
+/// The host reports facts and performs effects. evmlift charges for them, in part only afterwards: if the gas does not
+/// suffice, the running call halts. Of `call` and `create`, the host only charges for what the called code or the init
+/// code does, and for storing the new contract's code.
 ///
 /// Methods that report whether something was cold also warm it (EIP-2929). `address` is always the account whose
 /// storage and balance the running code uses.
@@ -135,16 +137,17 @@ pub trait Host {
 
     /// Look up the account whose code a call is about to run. `call` follows, unless the gas does not suffice.
     fn call_target(&mut self, code_address: &Address) -> Option<CallTarget>;
-    /// Run a call. If it cannot start, because `caller` lacks the balance or calls are nested too deep, the result is a
-    /// `Revert` that returns all its gas and has no output.
+    /// Run a call. If it cannot start, because calls are nested too deep or `caller` lacks the balance for a value that
+    /// moves, the result is a `Revert` that returns all its gas and has no output.
     ///
     /// The host moves the value, and may run the code by any means: natively, or in an interpreter.
     fn call(&mut self, request: &CallRequest) -> CallResult;
-    /// Create a contract, and return its address if that succeeded. A creation that cannot start ends like such a call,
-    /// also if the caller's nonce is at its maximum (EIP-2681).
+    /// Create a contract, and return its address exactly if that succeeded. A creation that cannot start ends like such
+    /// a call, also if the caller's nonce is at its maximum (EIP-2681). But if the address is taken, it halts
+    /// (EIP-684).
     ///
-    /// Once it starts, the caller's nonce stays increased and the new address stays warm, whatever the outcome. After
-    /// the init code, the host charges for storing the code, and checks it (EIP-170, EIP-3541).
+    /// Once it starts, the caller's nonce stays increased and the new address stays warm, whatever the outcome. The
+    /// host also checks the code that the init code returns (EIP-170, EIP-3541).
     fn create(&mut self, request: &CreateRequest) -> (CallResult, Option<Address>);
     /// Move the balance to `target`. If the account was created in this transaction, also destroy it, with any balance
     /// that is left (EIP-6780).
