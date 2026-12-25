@@ -6,11 +6,12 @@
 //!
 //! The host may panic: "C-unwind" lets a panic pass through where generated code supports that.
 
-use crate::host::{Address, CallKind, CallRequest, CallResult, CreateRequest, Host, Outcome, Stored};
+use crate::host::{Address, CallKind, CallRequest, CallResult, CreateRequest, Env, Host, Outcome, Stored};
 use crate::memory::CallMemory;
 use crate::opcode::Instruction;
 use ruint::aliases::U256;
-use std::ops::Range;
+use std::marker::PhantomData;
+use std::ops::{Deref, Range};
 use tiny_keccak::{Hasher, Keccak};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +19,7 @@ use tiny_keccak::{Hasher, Keccak};
 pub enum Status {
     Running,
     Success,
+    Revert,
     OutOfGas,
     EvmStackOverflow,
     InvalidOpcode,
@@ -29,6 +31,29 @@ pub enum Status {
     OutOfMemory,
     /// The host failed.
     InternalError,
+}
+
+/// A `&[T]` for generated code to read. Rust does not say how it lays out a `&[T]` itself.
+#[repr(C)]
+pub struct FixedLayoutSlice<'a, T> {
+    pub(crate) start: *const T,
+    pub(crate) len: usize,
+    slice: PhantomData<&'a [T]>,
+}
+
+impl<'a, T> From<&'a [T]> for FixedLayoutSlice<'a, T> {
+    fn from(slice: &'a [T]) -> FixedLayoutSlice<'a, T> {
+        FixedLayoutSlice { start: slice.as_ptr(), len: slice.len(), slice: PhantomData }
+    }
+}
+
+impl<T> Deref for FixedLayoutSlice<'_, T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        // SAFETY: these are the parts of a `&'a [T]`.
+        unsafe { std::slice::from_raw_parts(self.start, self.len) }
+    }
 }
 
 /// What a running contract call consists of, besides the values that generated code holds itself.
@@ -46,8 +71,11 @@ pub struct Ctx<'a, H> {
     pub is_static: bool,
     /// Gas refund so far, which may be negative.
     pub refund: i64,
-    pub input: &'a [u8],
-    pub code: &'a [u8],
+    pub env: &'a Env,
+    pub input: FixedLayoutSlice<'a, u8>,
+    pub code: FixedLayoutSlice<'a, u8>,
+    /// Indexed by `DeployValue::id`.
+    pub deploy_values: FixedLayoutSlice<'a, U256>,
     /// Of the last nested call or creation.
     pub returndata: Vec<u8>,
     /// Where `RETURN` or `REVERT` found the output in EVM memory.
@@ -353,11 +381,11 @@ helpers! {
     }
 
     fn calldatacopy(ctx, gas, a: 3) {
-        copy(&mut ctx.memory, gas, ctx.input, *a)
+        copy(&mut ctx.memory, gas, &ctx.input, *a)
     }
 
     fn codecopy(ctx, gas, a: 3) {
-        copy(&mut ctx.memory, gas, ctx.code, *a)
+        copy(&mut ctx.memory, gas, &ctx.code, *a)
     }
 
     fn returndatacopy(ctx, gas, a: 3) {
@@ -558,7 +586,7 @@ helpers! {
 
     fn calldataload(ctx, a: 1) {
         let mut word = [0; 32];
-        read(ctx.input, a[0], &mut word);
+        read(&ctx.input, a[0], &mut word);
         a[0] = U256::from_be_bytes(word);
     }
 }
@@ -566,21 +594,36 @@ helpers! {
 pub struct Helper {
     pub instruction: Instruction,
     pub address: *const u8,
+    /// Zero if its last argument is a number.
     pub operands: usize,
-    /// Takes `Ctx` and the gas left, and returns the gas left. It may end the contract.
+    pub takes_ctx: bool,
+    /// Takes the gas left, and returns the gas left. It may end the contract.
     pub takes_gas: bool,
 }
 
+/// The helper that each instruction uses.
 pub fn table<H: Host>() -> Vec<Helper> {
-    // The types make sure that `operands` and `takes_gas` are those of the helper.
+    // The types make sure that a `Helper` describes its function.
     fn pure<const N: usize>(instruction: Instruction, f: extern "C-unwind" fn(&mut [U256; N])) -> Helper {
-        Helper { instruction, address: f as *const u8, operands: N, takes_gas: false }
+        Helper { instruction, address: f as *const u8, operands: N, takes_ctx: false, takes_gas: false }
+    }
+    fn with_ctx<H, const N: usize>(
+        instruction: Instruction,
+        f: extern "C-unwind" fn(&mut Ctx<H>, &mut [U256; N]),
+    ) -> Helper {
+        Helper { instruction, address: f as *const u8, operands: N, takes_ctx: true, takes_gas: false }
     }
     fn with_gas<H, const N: usize>(
         instruction: Instruction,
         f: extern "C-unwind" fn(&mut Ctx<H>, u64, &mut [U256; N]) -> u64,
     ) -> Helper {
-        Helper { instruction, address: f as *const u8, operands: N, takes_gas: true }
+        Helper { instruction, address: f as *const u8, operands: N, takes_ctx: true, takes_gas: true }
+    }
+    fn with_gas_and_number<H>(
+        instruction: Instruction,
+        f: extern "C-unwind" fn(&mut Ctx<H>, u64, u64) -> u64,
+    ) -> Helper {
+        Helper { instruction, address: f as *const u8, operands: 0, takes_ctx: true, takes_gas: true }
     }
     vec![
         pure(Instruction::DIV, div),
@@ -590,9 +633,15 @@ pub fn table<H: Host>() -> Vec<Helper> {
         pure(Instruction::ADDMOD, addmod),
         pure(Instruction::MULMOD, mulmod),
         pure(Instruction::SIGNEXTEND, signextend),
+        with_ctx(Instruction::CALLDATALOAD, calldataload::<H>),
+        with_gas_and_number(Instruction::MLOAD, grow_memory::<H>),
+        with_gas_and_number(Instruction::MSTORE, grow_memory::<H>),
+        with_gas_and_number(Instruction::MSTORE8, grow_memory::<H>),
         with_gas(Instruction::EXP, exp::<H>),
         with_gas(Instruction::SLOAD, sload::<H>),
         with_gas(Instruction::SSTORE, sstore::<H>),
+        with_gas(Instruction::RETURN, output::<H>),
+        with_gas(Instruction::REVERT, output::<H>),
     ]
 }
 
@@ -757,8 +806,10 @@ pub(crate) mod tests {
             value: ANSWER,
             is_static: false,
             refund: 0,
-            input: b"input",
-            code: b"code",
+            env: &Env::default(),
+            input: b"input"[..].into(),
+            code: b"code"[..].into(),
+            deploy_values: [][..].into(),
             returndata: Vec::new(),
             output: 0..0,
         });
@@ -999,7 +1050,7 @@ pub(crate) mod tests {
         let far = [word(u64::MAX), word(1) << 64, word(1) << 255, ALL].map(|offset| (offset, &padded[end..][..32]));
         for (offset, expected) in near.chain(far) {
             with_ctx(|ctx| {
-                ctx.input = INPUT;
+                ctx.input = INPUT.into();
                 let mut a = [offset];
                 calldataload(ctx, &mut a);
                 assert_eq!((a[0], ctx.status), (U256::from_be_slice(expected), Status::Running));

@@ -5,9 +5,9 @@ use crate::Options;
 use crate::analysis::{CallGraph, EVM_STACK_LIMIT, GasSegment, gas_segments};
 use crate::clif::{self, Word};
 use crate::helpers::{self, Ctx, Helper, Status};
-use crate::host::Host;
+use crate::host::{Env, Host};
 use crate::lift::{AV, Copy, Edge, Exit, Insn, Lifted, LiftedFn, Limbs};
-use crate::opcode::{self, Instruction};
+use crate::opcode::{self, Instruction, OpInfo};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{self, AbiParam, Block, InstBuilder, MemFlagsData, Signature, StackSlot, Value, types::*};
 use cranelift_codegen::isa::CallConv;
@@ -28,7 +28,8 @@ impl<H> NativeCode<H> {
     /// which means nothing after a halt. If the host panics, the process aborts.
     ///
     /// # Safety
-    /// The native stack has room for the contract's internal calls. Nothing checks this yet.
+    /// The native stack has room for the contract's internal calls. Nothing checks this yet. `ctx.deploy_values` has a
+    /// value for every `DeployValue::id` that the contract was lifted with.
     pub unsafe fn run(&self, ctx: &mut Ctx<H>, gas: u64) -> u64 {
         (self.entry)(ctx, gas)
     }
@@ -104,7 +105,7 @@ struct Callees {
 
 fn helper_signature(helper: &Helper, convention: CallConv) -> Signature {
     let mut signature = Signature::new(convention);
-    signature.params = vec![AbiParam::new(I64); if helper.takes_gas { 3 } else { 1 }];
+    signature.params = vec![AbiParam::new(I64); 1 + helper.takes_ctx as usize + helper.takes_gas as usize];
     signature.returns = vec![AbiParam::new(I64); helper.takes_gas as usize];
     signature
 }
@@ -379,7 +380,7 @@ impl<'a, 'b> Generator<'a, 'b> {
         let mut registers = self.b.inst_results(call).to_vec();
         let gas = match interface.returns_gas() {
             true => registers.remove(0),
-            false => self.b.ins().load(I64, MemFlagsData::trusted(), self.ctx, GAS_LEFT),
+            false => self.load_from_ctx(offset_of!(Ctx<()>, gas_left)),
         };
         self.b.def_var(self.gas, gas);
         (registers, address)
@@ -404,7 +405,7 @@ impl<'a, 'b> Generator<'a, 'b> {
         if self.callees.functions[self.current_function].1.returns_gas() {
             values.push(gas);
         } else {
-            self.b.ins().store(MemFlagsData::trusted(), gas, self.ctx, GAS_LEFT);
+            self.store_in_ctx(offset_of!(Ctx<()>, gas_left), gas);
         }
         values.extend(register_results.as_flattened());
         self.b.ins().return_(&values);
@@ -442,7 +443,7 @@ impl<'a, 'b> Generator<'a, 'b> {
 
     fn end_contract(&mut self, status: Status) {
         let status = self.b.ins().iconst(I64, status as i64);
-        self.b.ins().store(MemFlagsData::trusted(), status, self.ctx, STATUS);
+        self.store_in_ctx(offset_of!(Ctx<()>, status), status);
         self.return_without_results();
     }
 
@@ -454,7 +455,7 @@ impl<'a, 'b> Generator<'a, 'b> {
 
     fn return_if_ended(&mut self) {
         const { assert!(Status::Running as u64 == 0) };
-        let status = self.b.ins().load(I64, MemFlagsData::trusted(), self.ctx, STATUS);
+        let status = self.load_from_ctx(offset_of!(Ctx<()>, status));
         let ended = self.ended_block();
         let next = self.b.create_block();
         self.b.ins().brif(status, ended, &[], next, &[]);
@@ -475,6 +476,14 @@ impl<'a, 'b> Generator<'a, 'b> {
         };
         let result = match info.instruction {
             Instruction::STOP => return self.end_contract(Status::Success),
+            Instruction::RETURN => {
+                self.pop_and_call_helper(info);
+                return self.end_contract(Status::Success);
+            }
+            Instruction::REVERT => {
+                self.pop_and_call_helper(info);
+                return self.end_contract(Status::Revert);
+            }
             Instruction::INVALID => return self.halt(Status::InvalidOpcode),
             // The operands of a jump are not data: `Exit` has the target, and `block_copy` pops the condition.
             Instruction::JUMP | Instruction::JUMPI | Instruction::POP => {
@@ -482,7 +491,13 @@ impl<'a, 'b> Generator<'a, 'b> {
                 return;
             }
             Instruction::JUMPDEST => return,
-            Instruction::PUSH | Instruction::PUSH0 if ins.deploy_value.is_none() => SlotValue::Constant(ins.imm),
+            Instruction::PUSH | Instruction::PUSH0 => match ins.deploy_value {
+                None => SlotValue::Constant(ins.imm),
+                Some(id) => {
+                    let values = self.load_from_ctx(offset_of!(Ctx<()>, deploy_values.start));
+                    self.word_in(values, 32 * id as usize)
+                }
+            },
             Instruction::DUP => self.evm_stack[self.evm_stack.len() - info.inputs as usize],
             Instruction::SWAP => {
                 let top = self.evm_stack.len() - 1;
@@ -526,6 +541,45 @@ impl<'a, 'b> Generator<'a, 'b> {
                 SlotValue::Word(clif::emit_u256_signextend(&mut self.b, index, x))
             }
 
+            Instruction::MLOAD => {
+                let offset = self.pop_word();
+                let pointer = self.evm_memory(info.instruction, offset, 32);
+                SlotValue::Word(clif::emit_u256_load_big_endian(&mut self.b, pointer))
+            }
+            Instruction::MSTORE => {
+                let (offset, x) = (self.pop_word(), self.pop_word());
+                let pointer = self.evm_memory(info.instruction, offset, 32);
+                return clif::emit_u256_store_big_endian(&mut self.b, pointer, x);
+            }
+            Instruction::MSTORE8 => {
+                let (offset, x) = (self.pop_word(), self.pop_word());
+                let pointer = self.evm_memory(info.instruction, offset, 1);
+                return clif::emit_u256_store_lowest_byte(&mut self.b, pointer, x);
+            }
+            Instruction::CALLDATALOAD => self.calldataload(),
+            Instruction::MSIZE => self.u64_in_ctx(offset_of!(Ctx<()>, memory.size)),
+            Instruction::CALLDATASIZE => self.u64_in_ctx(offset_of!(Ctx<()>, input.len)),
+            Instruction::CODESIZE => self.u64_in_ctx(offset_of!(Ctx<()>, code.len)),
+
+            Instruction::ADDRESS => self.evm_address_in(self.ctx, offset_of!(Ctx<()>, address)),
+            Instruction::CALLER => self.evm_address_in(self.ctx, offset_of!(Ctx<()>, caller)),
+            Instruction::CALLVALUE => self.word_in(self.ctx, offset_of!(Ctx<()>, value)),
+            Instruction::ORIGIN => {
+                let env = self.load_from_ctx(offset_of!(Ctx<()>, env));
+                self.evm_address_in(env, offset_of!(Env, origin))
+            }
+            Instruction::COINBASE => {
+                let env = self.load_from_ctx(offset_of!(Ctx<()>, env));
+                self.evm_address_in(env, offset_of!(Env, coinbase))
+            }
+            Instruction::GASPRICE => self.word_in_env(offset_of!(Env, gas_price)),
+            Instruction::TIMESTAMP => self.word_in_env(offset_of!(Env, timestamp)),
+            Instruction::NUMBER => self.word_in_env(offset_of!(Env, number)),
+            Instruction::PREVRANDAO => self.word_in_env(offset_of!(Env, prevrandao)),
+            Instruction::GASLIMIT => self.word_in_env(offset_of!(Env, gas_limit)),
+            Instruction::CHAINID => self.word_in_env(offset_of!(Env, chain_id)),
+            Instruction::BASEFEE => self.word_in_env(offset_of!(Env, base_fee)),
+            Instruction::BLOBBASEFEE => self.word_in_env(offset_of!(Env, blob_base_fee)),
             Instruction::PC => SlotValue::Constant([ins.pc as u64, 0, 0, 0]),
             Instruction::GAS => {
                 let gas = self.b.use_var(self.gas);
@@ -541,49 +595,25 @@ impl<'a, 'b> Generator<'a, 'b> {
             | Instruction::EXP
             | Instruction::SLOAD
             | Instruction::SSTORE => {
-                let (id, helper) = &self.callees.helpers[&info.instruction];
-                assert_eq!(helper.operands, info.inputs as usize);
-                let result = self.call_helper(*id, helper);
+                let result = self.pop_and_call_helper(info);
                 if info.outputs == 0 {
                     return;
                 }
-                SlotValue::Word(self.load_word(result, 0))
+                self.word_in(result, 0)
             }
             // No `_`: a new instruction must not compile until this function handles it.
-            Instruction::PUSH
-            | Instruction::PUSH0
-            | Instruction::KECCAK256
-            | Instruction::ADDRESS
+            Instruction::KECCAK256
             | Instruction::BALANCE
-            | Instruction::ORIGIN
-            | Instruction::CALLER
-            | Instruction::CALLVALUE
-            | Instruction::CALLDATALOAD
-            | Instruction::CALLDATASIZE
             | Instruction::CALLDATACOPY
-            | Instruction::CODESIZE
             | Instruction::CODECOPY
-            | Instruction::GASPRICE
             | Instruction::EXTCODESIZE
             | Instruction::EXTCODECOPY
             | Instruction::RETURNDATASIZE
             | Instruction::RETURNDATACOPY
             | Instruction::EXTCODEHASH
             | Instruction::BLOCKHASH
-            | Instruction::COINBASE
-            | Instruction::TIMESTAMP
-            | Instruction::NUMBER
-            | Instruction::PREVRANDAO
-            | Instruction::GASLIMIT
-            | Instruction::CHAINID
             | Instruction::SELFBALANCE
-            | Instruction::BASEFEE
             | Instruction::BLOBHASH
-            | Instruction::BLOBBASEFEE
-            | Instruction::MLOAD
-            | Instruction::MSTORE
-            | Instruction::MSTORE8
-            | Instruction::MSIZE
             | Instruction::TLOAD
             | Instruction::TSTORE
             | Instruction::MCOPY
@@ -595,11 +625,9 @@ impl<'a, 'b> Generator<'a, 'b> {
             | Instruction::CREATE
             | Instruction::CALL
             | Instruction::CALLCODE
-            | Instruction::RETURN
             | Instruction::DELEGATECALL
             | Instruction::CREATE2
             | Instruction::STATICCALL
-            | Instruction::REVERT
             | Instruction::SELFDESTRUCT => {
                 todo!("{:?}", info.instruction)
             }
@@ -617,21 +645,110 @@ impl<'a, 'b> Generator<'a, 'b> {
         SlotValue::Flag(emit(&mut self.b, x, y))
     }
 
-    fn call_helper(&mut self, id: FuncId, helper: &Helper) -> Value {
-        let operands: Vec<Word> = (0..helper.operands).map(|_| self.pop_word()).collect();
-        let address = self.scratch(helper.operands);
-        self.store_words(address, &operands);
-        let f = self.module.declare_func_in_func(id, self.b.func);
+    fn pop_and_call_helper(&mut self, info: &OpInfo) -> Value {
+        let operands: Vec<Word> = (0..info.inputs).map(|_| self.pop_word()).collect();
+        self.call_helper_on_words(info.instruction, &operands)
+    }
+
+    /// Returns the address of the result, which has replaced the first word.
+    fn call_helper_on_words(&mut self, instruction: Instruction, words: &[Word]) -> Value {
+        assert_eq!(self.callees.helpers[&instruction].1.operands, words.len());
+        let address = self.scratch(words.len());
+        self.store_words(address, words);
+        self.call_helper(instruction, address);
+        address
+    }
+
+    fn call_helper(&mut self, instruction: Instruction, last_argument: Value) {
+        let (id, helper) = &self.callees.helpers[&instruction];
+        let f = self.module.declare_func_in_func(*id, self.b.func);
+        let mut arguments = Vec::new();
+        if helper.takes_ctx {
+            arguments.push(self.ctx);
+        }
         if helper.takes_gas {
-            let gas = self.b.use_var(self.gas);
-            let call = self.b.ins().call(f, &[self.ctx, gas, address]);
+            arguments.push(self.b.use_var(self.gas));
+        }
+        arguments.push(last_argument);
+        let call = self.b.ins().call(f, &arguments);
+        if helper.takes_gas {
             let left = self.b.inst_results(call)[0];
             self.b.def_var(self.gas, left);
             self.return_if_ended();
-        } else {
-            self.b.ins().call(f, &[address]);
         }
-        address
+    }
+
+    /// Pointer to `len` bytes of EVM memory from `offset` on. Grows the EVM memory if it does not hold them yet.
+    fn evm_memory(&mut self, instruction: Instruction, offset: Word, len: u64) -> Value {
+        let end = clif::emit_end_of_access(&mut self.b, offset, len);
+        let size = self.load_from_ctx(offset_of!(Ctx<()>, memory.size));
+        let must_grow = self.b.ins().icmp(IntCC::UnsignedGreaterThan, end, size);
+        let (grow, next) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(grow);
+        self.b.ins().brif(must_grow, grow, &[], next, &[]);
+
+        self.b.switch_to_block(grow);
+        // If the true end is beyond the highest `u64`, this ends the contract: no gas pays for that much.
+        self.call_helper(instruction, end);
+        self.b.ins().jump(next, &[]);
+
+        self.b.switch_to_block(next);
+        let first_byte = self.load_from_ctx(offset_of!(Ctx<()>, memory.first_byte));
+        self.b.ins().iadd(first_byte, offset[0])
+    }
+
+    fn calldataload(&mut self) -> SlotValue {
+        let offset = self.pop_word();
+        let end = clif::emit_end_of_access(&mut self.b, offset, 32);
+        let len = self.load_from_ctx(offset_of!(Ctx<()>, input.len));
+        let reaches_past_input = self.b.ins().icmp(IntCC::UnsignedGreaterThan, end, len);
+        let (past_input, within, next) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(past_input);
+        let result = std::array::from_fn(|_| self.b.append_block_param(next, I64));
+        self.b.ins().brif(reaches_past_input, past_input, &[], within, &[]);
+
+        self.b.switch_to_block(within);
+        let input = self.load_from_ctx(offset_of!(Ctx<()>, input.start));
+        let pointer = self.b.ins().iadd(input, offset[0]);
+        let word = clif::emit_u256_load_big_endian(&mut self.b, pointer);
+        self.b.ins().jump(next, &word.map(Into::into));
+
+        self.b.switch_to_block(past_input);
+        let address = self.call_helper_on_words(Instruction::CALLDATALOAD, &[offset]);
+        let word = self.load_word(address, 0);
+        self.b.ins().jump(next, &word.map(Into::into));
+
+        self.b.switch_to_block(next);
+        SlotValue::Word(result)
+    }
+
+    /// `field` is an offset in `Ctx<()>`, which is laid out like the `Ctx` of any host.
+    fn load_from_ctx(&mut self, field: usize) -> Value {
+        self.b.ins().load(I64, MemFlagsData::trusted(), self.ctx, field as i32)
+    }
+
+    fn store_in_ctx(&mut self, field: usize, value: Value) {
+        self.b.ins().store(MemFlagsData::trusted(), value, self.ctx, field as i32);
+    }
+
+    fn u64_in_ctx(&mut self, field: usize) -> SlotValue {
+        let value = self.load_from_ctx(field);
+        SlotValue::Word(clif::emit_u256_from_u64(&mut self.b, value))
+    }
+
+    fn word_in_env(&mut self, field: usize) -> SlotValue {
+        let env = self.load_from_ctx(offset_of!(Ctx<()>, env));
+        self.word_in(env, field)
+    }
+
+    fn word_in(&mut self, pointer: Value, offset: usize) -> SlotValue {
+        let pointer = self.b.ins().iadd_imm_s(pointer, offset as i64);
+        SlotValue::Word(self.load_word(pointer, 0))
+    }
+
+    fn evm_address_in(&mut self, pointer: Value, offset: usize) -> SlotValue {
+        let pointer = self.b.ins().iadd_imm_s(pointer, offset as i64);
+        SlotValue::Word(clif::emit_u256_load_evm_address(&mut self.b, pointer))
     }
 
     fn pop(&mut self) -> SlotValue {
@@ -674,15 +791,14 @@ impl<'a, 'b> Generator<'a, 'b> {
     }
 }
 
-// `Ctx` is laid out the same for every host.
-const STATUS: i32 = offset_of!(Ctx<()>, status) as i32;
-const GAS_LEFT: i32 = offset_of!(Ctx<()>, gas_left) as i32;
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DeployValue;
+    use crate::EvmMemory;
     use crate::asm::{asm, function};
     use crate::helpers::tests::{ADDRESS, ANSWER, Asked, Mock, with_ctx};
+    use crate::host::Address;
     use crate::lift::lift;
     use ruint::aliases::U256;
 
@@ -713,8 +829,13 @@ mod tests {
     }
 
     fn run(contract: &NativeCode<Mock>, gas: u64) -> End {
+        run_with(contract, gas, |_| {})
+    }
+
+    fn run_with(contract: &NativeCode<Mock>, gas: u64, prepare: impl FnOnce(&mut Ctx<Mock>)) -> End {
         let mut end = None;
         with_ctx(|ctx| {
+            prepare(ctx);
             // SAFETY: the tests need far less than a thread's native stack.
             let gas_left = unsafe { contract.run(ctx, gas) };
             let gas_left = if ctx.status == Status::Success { gas_left } else { 0 };
@@ -827,6 +948,181 @@ mod tests {
             unsafe { contract.run(ctx, GAS) };
             assert_eq!(ctx.host.asked, [Asked::Sload(ADDRESS, word(5)), Asked::Sstore(ADDRESS, word(6), ANSWER)]);
         });
+    }
+
+    #[test]
+    fn evm_memory() {
+        let x = wide(10);
+        for offset in [0, 1, 31, 32, 100] {
+            let src = format!("0x{x:x} 0x{offset:x} MSTORE 0x{offset:x} MLOAD 0x0 SSTORE STOP");
+            assert_eq!(stored(&src, &[]), [(0, x)], "{offset}");
+            let src = format!("0x{x:x} 0x{offset:x} MSTORE 0x{:x} MLOAD 0x0 SSTORE STOP", offset + 8);
+            assert_eq!(stored(&src, &[]), [(0, x << 64)], "{offset}");
+        }
+        let src = format!("0x{x:x} 0x0 MSTORE 0x12ab 0x2 MSTORE8 0x0 MLOAD 0x0 SSTORE STOP");
+        let mut bytes = x.to_be_bytes::<32>();
+        bytes[2] = 0xab;
+        assert_eq!(stored(&src, &[]), [(0, U256::from_be_bytes(bytes))]);
+    }
+
+    #[test]
+    fn evm_memory_growth() {
+        // The size after an access at an offset, which is only known at run time.
+        for (access, offset, size) in [
+            ("MLOAD POP", 0, 32),
+            ("MLOAD POP", 1, 64),
+            ("0x1 SWAP1 MSTORE", 32, 64),
+            ("0x1 SWAP1 MSTORE", 33, 96),
+            ("0x1 SWAP1 MSTORE8", 31, 32),
+            ("0x1 SWAP1 MSTORE8", 32, 64),
+        ] {
+            let src = format!("@back 0x{offset:x} @f JUMP back: MSIZE 0x0 SSTORE STOP f: {access} JUMP");
+            assert_eq!(stored(&src, &[("f", 1, 0)]), [(0, word(size))], "{access} {offset}");
+        }
+        assert_eq!(stored("MSIZE 0x0 SSTORE STOP", &[]), [(0, word(0))]);
+        // 3 for each of 24 words and 24 * 24 / 512, once.
+        check_cost("0x2e0 MLOAD POP 0x2e0 MLOAD POP 0x5 MLOAD POP STOP", &[], 3 * 8 + 73);
+    }
+
+    #[test]
+    fn evm_memory_out_of_reach() {
+        let highest = U256::from(u64::MAX);
+        let far =
+            [highest - word(32), highest - word(31), highest - word(30), highest, U256::ONE << 64, U256::ONE << 128];
+        for offset in far.into_iter().chain([U256::ONE << 192, U256::MAX]) {
+            for access in ["MLOAD", "0x1 SWAP1 MSTORE", "0x1 SWAP1 MSTORE8"] {
+                let constant = format!("0x{offset:x} {access} STOP");
+                let argument = format!("@back 0x{offset:x} @f JUMP back: STOP f: {access} STOP");
+                for contract in [compile_asm(&constant, &[]), compile_asm(&argument, &[("f", 1, 0)])] {
+                    assert_eq!(run(&contract, u64::MAX).status, Status::OutOfGas, "{offset} {access}");
+                }
+            }
+        }
+        // The mock's region is much smaller than what the gas pays for.
+        assert_eq!(run(&compile_asm("0x100000 MLOAD STOP", &[]), u64::MAX).status, Status::OutOfMemory);
+    }
+
+    #[test]
+    fn evm_memory_beyond_4_gib() {
+        // Only touched where the contracts write, so it takes hardly any real memory.
+        const SIZE: usize = (1 << 32) + 64;
+        let memory: &EvmMemory = Box::leak(Box::new(EvmMemory::new(vec![0; SIZE + 32].leak())));
+        let x = wide(10);
+        for offset in [(1 << 31) - 16, 1_u64 << 31, (1 << 32) - 16, 1 << 32] {
+            let constant = format!("0x{x:x} 0x{offset:x} MSTORE 0x{offset:x} MLOAD");
+            let argument = format!("@back 0x{offset:x} @f JUMP back:");
+            let end = "0x0 SSTORE 0x0 MLOAD 0x1 SSTORE STOP";
+            let f = format!("f: 0x{x:x} DUP2 MSTORE MLOAD SWAP1 JUMP");
+            for contract in [
+                compile_asm(&format!("{constant} {end}"), &[]),
+                compile_asm(&format!("{argument} {end} {f}"), &[("f", 1, 1)]),
+            ] {
+                let end = run_with(&contract, GAS, |ctx| {
+                    ctx.memory = memory.start_call();
+                    ctx.memory.size = SIZE;
+                });
+                assert_eq!(end.stored, [(0, x), (1, word(0))], "{offset}");
+            }
+        }
+    }
+
+    #[test]
+    fn call_data() {
+        // Reading beyond the input would find the other numbers.
+        let input = &Vec::from_iter(1..=200).leak()[..70];
+        let highest = U256::from(u64::MAX);
+        for offset in [0, 1, 37, 38, 39, 69, 70, 71]
+            .map(word)
+            .into_iter()
+            .chain([highest - word(31), highest])
+            .chain([64, 128, 192, 255].map(|bit| U256::ONE << bit))
+        {
+            let contract = compile_asm(
+                &format!(
+                    "@back 0x{offset:x} @f JUMP back: 0x0 SSTORE CALLDATASIZE \
+                  0x1 SSTORE STOP f: CALLDATALOAD SWAP1 JUMP"
+                ),
+                &[("f", 1, 1)],
+            );
+            let expected: [u8; 32] = std::array::from_fn(|i| {
+                offset.checked_add(word(i as u64)).and_then(|o| input.get(o.saturating_to::<usize>())).map_or(0, |b| *b)
+            });
+            // Longer than the input, so that mixing up the two lengths shows.
+            let code = [0; 300][..].into();
+            let end = run_with(&contract, GAS, |ctx| (ctx.input, ctx.code) = (input.into(), code));
+            assert_eq!(end.stored, [(0, U256::from_be_bytes(expected)), (1, word(70))], "{offset}");
+        }
+    }
+
+    #[test]
+    fn values_of_the_call_and_the_block() {
+        let address = |first: u8| -> Address { std::array::from_fn(|i| first + i as u8) };
+        let env: &Env = Box::leak(Box::new(Env {
+            origin: address(1),
+            gas_price: wide(100),
+            coinbase: address(30),
+            timestamp: wide(200),
+            number: wide(300),
+            prevrandao: wide(400),
+            gas_limit: wide(500),
+            chain_id: wide(600),
+            base_fee: wide(700),
+            blob_base_fee: wide(800),
+        }));
+        for (instruction, expected) in [
+            ("ADDRESS", U256::from_be_slice(&ADDRESS)),
+            ("CALLER", U256::from_be_slice(&address(60))),
+            ("CALLVALUE", wide(900)),
+            ("CODESIZE", word(77)),
+            ("ORIGIN", U256::from_be_slice(&env.origin)),
+            ("GASPRICE", env.gas_price),
+            ("COINBASE", U256::from_be_slice(&env.coinbase)),
+            ("TIMESTAMP", env.timestamp),
+            ("NUMBER", env.number),
+            ("PREVRANDAO", env.prevrandao),
+            ("GASLIMIT", env.gas_limit),
+            ("CHAINID", env.chain_id),
+            ("BASEFEE", env.base_fee),
+            ("BLOBBASEFEE", env.blob_base_fee),
+        ] {
+            let end = run_with(&compile_asm(&format!("{instruction} 0x0 SSTORE STOP"), &[]), GAS, |ctx| {
+                (ctx.caller, ctx.value, ctx.env, ctx.code) = (address(60), wide(900), env, [0; 77][..].into());
+            });
+            assert_eq!(end.stored, [(0, expected)], "{instruction}");
+        }
+    }
+
+    #[test]
+    fn deploy_time_values() {
+        // Two sites share a value. The bytes in the code do not count.
+        let (code, _) = asm("0xaaaa 0x0 SSTORE 0xbbbb 0x1 SSTORE 0xcccc 0x2 SSTORE STOP");
+        let sites = [(1, 1), (7, 0), (13, 1)].map(|(start, id)| DeployValue { id, start, len: 2 });
+        let options = &Options::default();
+        let contract = compile(&lift(&code, &[], &sites, options).unwrap(), options).unwrap();
+        let values: &[U256] = vec![wide(10), wide(20)].leak();
+        let end = run_with(&contract, GAS, |ctx| ctx.deploy_values = values.into());
+        assert_eq!(end.stored, [(0, wide(20)), (1, wide(10)), (2, wide(20))]);
+    }
+
+    #[test]
+    fn output() {
+        for (instruction, status) in [("RETURN", Status::Success), ("REVERT", Status::Revert)] {
+            // From an internal function, too.
+            for src in ["0x1234 0x0 MSTORE 0x3 0x1f {} f: STOP", "0x1234 0x0 MSTORE 0x7 @f JUMP f: 0x3 0x1f {}"] {
+                let contract = compile_asm(&src.replace("{}", instruction), &[("f", 1, 0)]);
+                let mut output = Vec::new();
+                with_ctx(|ctx| {
+                    // SAFETY: the tests need far less than a thread's native stack.
+                    let gas_left = unsafe { contract.run(ctx, 100) };
+                    let spent = if src.contains("@f") { 9 + 3 + 14 + 1 + 6 + 3 } else { 9 + 3 + 6 + 3 };
+                    assert_eq!((ctx.status, gas_left, ctx.output.clone()), (status, 100 - spent, 31..34), "{src}");
+                    // SAFETY: the contract has ended.
+                    output.extend_from_slice(&unsafe { ctx.memory.bytes() }[ctx.output.clone()]);
+                });
+                assert_eq!(output, [0x34, 0, 0]);
+            }
+        }
+        assert_eq!(run(&compile_asm("0x1 0x0 RETURN", &[]), 8).status, Status::OutOfGas);
     }
 
     #[test]

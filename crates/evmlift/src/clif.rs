@@ -6,7 +6,7 @@
 
 use crate::lift::Limbs;
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{InstBuilder, Value, types::*};
+use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value, types::*};
 use cranelift_frontend::FunctionBuilder;
 
 /// A 256-bit word in generated code: four `I64`, least significant first.
@@ -227,6 +227,50 @@ pub fn emit_u256_clz(b: Builder, x: Word) -> Word {
         n = b.ins().select(*limb, here, below);
     }
     emit_u256_from_u64(b, n)
+}
+
+// Contracts choose the offsets into EVM memory and call data, and a `host::Address` is just bytes.
+const UNALIGNED: MemFlagsData = MemFlagsData::new().with_notrap();
+
+pub fn emit_u256_load_big_endian(b: Builder, pointer: Value) -> Word {
+    std::array::from_fn(|limb| {
+        let bytes = b.ins().load(I64, UNALIGNED, pointer, 24 - 8 * limb as i32);
+        b.ins().bswap(bytes)
+    })
+}
+
+pub fn emit_u256_store_big_endian(b: Builder, pointer: Value, x: Word) {
+    for (limb, value) in x.into_iter().enumerate() {
+        let bytes = b.ins().bswap(value);
+        b.ins().store(UNALIGNED, bytes, pointer, 24 - 8 * limb as i32);
+    }
+}
+
+pub fn emit_u256_store_lowest_byte(b: Builder, pointer: Value, x: Word) {
+    b.ins().istore8(UNALIGNED, x[0], pointer, 0);
+}
+
+/// Loads a `host::Address`, which is big-endian.
+pub fn emit_u256_load_evm_address(b: Builder, pointer: Value) -> Word {
+    let high = b.ins().load(I32, UNALIGNED, pointer, 0);
+    let high = b.ins().bswap(high);
+    let high = b.ins().uextend(I64, high);
+    let [middle, low] = [4, 12].map(|offset| {
+        let bytes = b.ins().load(I64, UNALIGNED, pointer, offset);
+        b.ins().bswap(bytes)
+    });
+    let zero = b.ins().iconst(I64, 0);
+    [low, middle, high, zero]
+}
+
+/// The end of `len` bytes that start at `offset`, or the highest `u64` if it is beyond that.
+pub fn emit_end_of_access(b: Builder, offset: Word, len: u64) -> Value {
+    let len = b.ins().iconst(I64, len as i64);
+    let (end, wraps) = b.ins().uadd_overflow(offset[0], len);
+    let wraps = b.ins().uextend(I64, wraps);
+    let exceeds_u64 = emit_any_bit(b, [wraps, offset[1], offset[2], offset[3]]);
+    let highest = b.ins().iconst(I64, -1);
+    b.ins().select(exceeds_u64, highest, end)
 }
 
 #[cfg(test)]

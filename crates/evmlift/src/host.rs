@@ -4,6 +4,22 @@ use ruint::aliases::U256;
 
 pub type Address = [u8; 20];
 
+/// The block and the transaction, as the instructions named like the fields see them.
+#[derive(Clone, Debug, Default)]
+#[repr(C)] // for generated code, which reads it
+pub struct Env {
+    pub origin: Address,
+    pub gas_price: U256,
+    pub coinbase: Address,
+    pub timestamp: U256,
+    pub number: U256,
+    pub prevrandao: U256,
+    pub gas_limit: U256,
+    pub chain_id: U256,
+    pub base_fee: U256,
+    pub blob_base_fee: U256,
+}
+
 /// Values of a storage slot around an SSTORE.
 #[derive(Clone, Copy, Debug)]
 pub struct Stored {

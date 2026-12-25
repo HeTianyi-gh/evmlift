@@ -5,6 +5,7 @@
 //! See `DESIGN.md` at the repository root.
 
 const _: () = assert!(usize::BITS == 64, "EVM memory offsets need 64 bits");
+const _: () = assert!(cfg!(target_endian = "little"), "generated code swaps the bytes of big-endian data");
 
 #[cfg(test)]
 mod asm;
