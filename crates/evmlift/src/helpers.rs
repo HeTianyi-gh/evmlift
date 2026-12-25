@@ -61,7 +61,8 @@ fn run<H>(ctx: &mut Ctx<H>, mut gas: u64, helper: impl FnOnce(&mut Ctx<H>, &mut 
     gas
 }
 
-/// Declares what generated code calls, so that no helper lacks "C-unwind". `a: 2` stands for two operands.
+/// Declares helpers that take gas and may end the contract, so that none of them lacks "C-unwind". `a: 2` stands for
+/// two operands.
 macro_rules! helpers {
     ($($(#[$doc:meta])* fn $name:ident($ctx:pat, $gas:pat, $a:ident: $n:literal) $body:block)*) => {$(
         $(#[$doc])*
@@ -158,6 +159,18 @@ fn words(bytes: u64) -> u128 {
     bytes.div_ceil(32).into()
 }
 
+// A `U256` has no sign. The EVM's signed instructions read the same 256 bits as a two's complement number, which these
+// functions call an i256.
+
+fn is_negative_i256(x: U256) -> bool {
+    x.bit(255)
+}
+
+/// The absolute value, unsigned: that of the lowest i256, 2^255, does not fit into an i256.
+fn abs_i256(x: U256) -> U256 {
+    if is_negative_i256(x) { x.wrapping_neg() } else { x }
+}
+
 // EVM memory.
 
 /// The contract's EVM memory. Takes only that part of `Ctx`, so that the host can be used meanwhile.
@@ -185,14 +198,19 @@ fn operand(memory: &mut CallMemory, gas: &mut u64, offset: U256, len: U256) -> R
     Ok(range)
 }
 
-/// Copy from `source`, which reads as zero beyond its end.
+/// Fill `to` from `source`, which reads as zero beyond its end.
+fn read(source: &[u8], from: U256, to: &mut [u8]) {
+    let source = usize::try_from(from).ok().and_then(|from| source.get(from..)).unwrap_or(&[]);
+    let (copied, rest) = to.split_at_mut(source.len().min(to.len()));
+    copied.copy_from_slice(&source[..copied.len()]);
+    rest.fill(0);
+}
+
+/// Copy from `source` to EVM memory.
 fn copy(memory: &mut CallMemory, gas: &mut u64, source: &[u8], [to, from, len]: [U256; 3]) -> Result<(), Status> {
     charge(gas, 3 * words(to_u64(len)?))?;
     let to = operand(memory, gas, to, len)?;
-    let source = usize::try_from(from).ok().and_then(|from| source.get(from..)).unwrap_or(&[]);
-    let (copied, rest) = bytes(memory)[to.clone()].split_at_mut(source.len().min(to.len()));
-    copied.copy_from_slice(&source[..copied.len()]);
-    rest.fill(0);
+    read(source, from, &mut bytes(memory)[to]);
     Ok(())
 }
 
@@ -484,11 +502,60 @@ helpers! {
     }
 }
 
+// These cost no gas beyond the static cost, and always succeed. Dividing by zero gives zero; ruint's `add_mod` and
+// `mul_mod` already do that.
+
+pub extern "C-unwind" fn div(a: &mut [U256; 2]) {
+    a[0] = a[0].checked_div(a[1]).unwrap_or(U256::ZERO);
+}
+
+/// `MOD`, which is a keyword in Rust.
+pub extern "C-unwind" fn rem(a: &mut [U256; 2]) {
+    a[0] = a[0].checked_rem(a[1]).unwrap_or(U256::ZERO);
+}
+
+pub extern "C-unwind" fn sdiv(a: &mut [U256; 2]) {
+    let quotient = abs_i256(a[0]).checked_div(abs_i256(a[1])).unwrap_or(U256::ZERO);
+    a[0] = if is_negative_i256(a[0]) != is_negative_i256(a[1]) { quotient.wrapping_neg() } else { quotient };
+}
+
+/// The result has the sign of the dividend.
+pub extern "C-unwind" fn smod(a: &mut [U256; 2]) {
+    let remainder = abs_i256(a[0]).checked_rem(abs_i256(a[1])).unwrap_or(U256::ZERO);
+    a[0] = if is_negative_i256(a[0]) { remainder.wrapping_neg() } else { remainder };
+}
+
+pub extern "C-unwind" fn addmod(a: &mut [U256; 3]) {
+    a[0] = a[0].add_mod(a[1], a[2]);
+}
+
+pub extern "C-unwind" fn mulmod(a: &mut [U256; 3]) {
+    a[0] = a[0].mul_mod(a[1], a[2]);
+}
+
+/// `a`: index of the byte that holds the sign, counted from the lowest, then the number.
+pub extern "C-unwind" fn signextend(a: &mut [U256; 2]) {
+    a[0] = match u64::try_from(a[0]) {
+        Ok(byte @ 0..31) => {
+            let bits_above_sign = 8 * (31 - byte as usize);
+            (a[1] << bits_above_sign).arithmetic_shr(bits_above_sign)
+        }
+        _ => a[1],
+    };
+}
+
+pub extern "C-unwind" fn calldataload<H: Host>(ctx: &mut Ctx<H>, a: &mut [U256; 1]) {
+    let mut word = [0; 32];
+    read(ctx.input, a[0], &mut word);
+    a[0] = U256::from_be_bytes(word);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::EvmMemory;
     use crate::host::*;
+    use ruint::aliases::U512;
 
     // The mock host.
 
@@ -803,6 +870,100 @@ mod tests {
             exp(ctx, 49, &mut [word(3), word(5)]);
             assert_eq!(ctx.status, Status::OutOfGas);
         });
+    }
+
+    type Arithmetic<const N: usize> = extern "C-unwind" fn(&mut [U256; N]);
+
+    fn compute<const N: usize>(helper: Arithmetic<N>, mut a: [U256; N]) -> U256 {
+        helper(&mut a);
+        a[0]
+    }
+
+    /// Numbers whose limbs, signs and sizes differ.
+    fn numbers() -> Vec<U256> {
+        let powers = [0_usize, 1, 2, 63, 64, 65, 127, 128, 192, 254, 255].into_iter().map(|n| word(1) << n);
+        let around = powers.flat_map(|p| [p - word(1), p, p + word(1), p.wrapping_neg()]);
+        around.chain([word(10), KEY, VALUE, KEY << 190, ACCOUNT_WORD]).collect()
+    }
+
+    #[test]
+    fn division() {
+        for a in numbers() {
+            assert_eq!((compute(div, [a, NONE]), compute(rem, [a, NONE])), (NONE, NONE));
+            assert_eq!((compute(sdiv, [a, NONE]), compute(smod, [a, NONE])), (NONE, NONE));
+            for b in numbers().into_iter().filter(|b| !b.is_zero()) {
+                let (quotient, remainder) = (compute(div, [a, b]), compute(rem, [a, b]));
+                assert!(remainder < b);
+                assert_eq!(quotient.checked_mul(b).unwrap().checked_add(remainder), Some(a), "{a} {b}");
+
+                let (quotient, remainder) = (compute(sdiv, [a, b]), compute(smod, [a, b]));
+                // The second check alone leaves room for wrong quotients: multiplying by an even `b` loses high bits.
+                let magnitude = compute(div, [abs_i256(a), abs_i256(b)]);
+                let expected = if a.bit(255) == b.bit(255) { magnitude } else { magnitude.wrapping_neg() };
+                assert_eq!(quotient, expected, "{a} {b}");
+                assert_eq!(quotient.wrapping_mul(b).wrapping_add(remainder), a, "{a} {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn signed_division_rounds_towards_zero() {
+        let signed = |n: i64| if n < 0 { word(n.unsigned_abs()).wrapping_neg() } else { word(n as u64) };
+        for (a, b, quotient, remainder) in
+            [(7, 2, 3, 1), (-7, 2, -3, -1), (7, -2, -3, 1), (-7, -2, 3, -1), (-6, 2, -3, 0)]
+        {
+            let operands = [signed(a), signed(b)];
+            assert_eq!((compute(sdiv, operands), compute(smod, operands)), (signed(quotient), signed(remainder)));
+        }
+        // The only quotient that does not fit.
+        let lowest = word(1) << 255;
+        assert_eq!((compute(sdiv, [lowest, ALL]), compute(smod, [lowest, ALL])), (lowest, NONE));
+    }
+
+    #[test]
+    fn addmod_and_mulmod_do_not_overflow() {
+        for a in numbers() {
+            for b in numbers() {
+                assert_eq!((compute(addmod, [a, b, NONE]), compute(mulmod, [a, b, NONE])), (NONE, NONE));
+                for m in numbers().into_iter().filter(|m| !m.is_zero()) {
+                    let [x, y, z] = [a, b, m].map(U512::from);
+                    assert_eq!(U512::from(compute(addmod, [a, b, m])), (x + y) % z, "{a} {b} {m}");
+                    assert_eq!(U512::from(compute(mulmod, [a, b, m])), x * y % z, "{a} {b} {m}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn signextend_copies_the_sign_upwards() {
+        for x in numbers() {
+            for byte in 0..32 {
+                let mut extended = x.to_le_bytes::<32>();
+                let sign = if extended[byte] >= 0x80 { 0xff } else { 0 };
+                extended[byte + 1..].fill(sign);
+                assert_eq!(compute(signextend, [word(byte as u64), x]), U256::from_le_bytes(extended));
+            }
+            for byte in [word(32), word(1 << 32), word(1) << 64, word(1) << 255, ALL] {
+                assert_eq!(compute(signextend, [byte, x]), x);
+            }
+        }
+    }
+
+    #[test]
+    fn calldataload_reads_zero_beyond_the_input() {
+        const INPUT: &[u8] = b"an input that is a little longer than a word";
+        let padded = [INPUT, &[0; 64]].concat();
+        let end = INPUT.len();
+        let near = (0..=end + 32).map(|offset| (word(offset as u64), &padded[offset..][..32]));
+        let far = [word(u64::MAX), word(1) << 64, word(1) << 255, ALL].map(|offset| (offset, &padded[end..][..32]));
+        for (offset, expected) in near.chain(far) {
+            with_ctx(|ctx| {
+                ctx.input = INPUT;
+                let mut a = [offset];
+                calldataload(ctx, &mut a);
+                assert_eq!((a[0], ctx.status), (U256::from_be_slice(expected), Status::Running));
+            });
+        }
     }
 
     /// Calls a helper on the first `len` bytes of EVM memory.
