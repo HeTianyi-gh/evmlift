@@ -67,15 +67,35 @@ fn run<H>(ctx: &mut Ctx<H>, mut gas: u64, helper: impl FnOnce(&mut Ctx<H>, &mut 
     gas
 }
 
-/// Declares helpers that take gas and may end the contract, so that none of them lacks "C-unwind". `a: 2` stands for
-/// two operands.
+/// Declares what generated code calls, so that no helper lacks "C-unwind". `a: 2` stands for two operands. Only helpers
+/// that take `gas` may end the contract: generated code does not check the others.
 macro_rules! helpers {
-    ($($(#[$doc:meta])* fn $name:ident($ctx:pat, $gas:pat, $a:ident: $n:literal) $body:block)*) => {$(
+    ($($(#[$doc:meta])* fn $name:ident $params:tt $body:block)*) => {
+        $(helper! { $(#[$doc])* fn $name $params $body })*
+    };
+}
+
+macro_rules! helper {
+    ($(#[$doc:meta])* fn $name:ident($a:ident: $n:literal) $body:block) => {
+        $(#[$doc])*
+        pub extern "C-unwind" fn $name($a: &mut [U256; $n]) $body
+    };
+    ($(#[$doc:meta])* fn $name:ident($ctx:ident, $a:ident: $n:literal) $body:block) => {
+        $(#[$doc])*
+        pub extern "C-unwind" fn $name<H: Host>($ctx: &mut Ctx<H>, $a: &mut [U256; $n]) $body
+    };
+    ($(#[$doc:meta])* fn $name:ident($ctx:pat, $gas:pat, $a:ident: $n:literal) $body:block) => {
         $(#[$doc])*
         pub extern "C-unwind" fn $name<H: Host>(ctx: &mut Ctx<H>, gas: u64, $a: &mut [U256; $n]) -> u64 {
             run(ctx, gas, |$ctx, $gas| $body)
         }
-    )*};
+    };
+    ($(#[$doc:meta])* fn $name:ident($ctx:pat, $gas:pat, $number:ident: u64) $body:block) => {
+        $(#[$doc])*
+        pub extern "C-unwind" fn $name<H: Host>(ctx: &mut Ctx<H>, gas: u64, $number: u64) -> u64 {
+            run(ctx, gas, |$ctx, $gas| $body)
+        }
+    };
 }
 
 const WARM: u128 = 100;
@@ -314,12 +334,11 @@ fn create_with<H: Host>(ctx: &mut Ctx<H>, gas: &mut u64, a: [U256; 3], salt: Opt
     Ok(created.map_or(U256::ZERO, |address| U256::from_be_slice(&address)))
 }
 
-/// The only one that takes a number instead of operands.
-pub extern "C-unwind" fn grow_memory<H: Host>(ctx: &mut Ctx<H>, gas: u64, end: u64) -> u64 {
-    run(ctx, gas, |ctx, gas| grow(&mut ctx.memory, gas, end))
-}
-
 helpers! {
+    fn grow_memory(ctx, gas, end: u64) {
+        grow(&mut ctx.memory, gas, end)
+    }
+
     fn keccak256(ctx, gas, a: 2) {
         charge(gas, 6 * words(to_u64(a[1])?))?;
         let data = operand(&mut ctx.memory, gas, a[0], a[1])?;
@@ -496,54 +515,52 @@ helpers! {
         let creates = destroyed.had_value && !destroyed.target_exists;
         charge(gas, cold + if creates { NEW_ACCOUNT } else { 0 })
     }
-}
 
-// These cost no gas beyond the static cost, and always succeed. Dividing by zero gives zero; ruint's `add_mod` and
-// `mul_mod` already do that.
+    fn div(a: 2) {
+        a[0] = a[0].checked_div(a[1]).unwrap_or(U256::ZERO);
+    }
 
-pub extern "C-unwind" fn div(a: &mut [U256; 2]) {
-    a[0] = a[0].checked_div(a[1]).unwrap_or(U256::ZERO);
-}
+    /// `MOD`, which is a keyword in Rust.
+    fn rem(a: 2) {
+        a[0] = a[0].checked_rem(a[1]).unwrap_or(U256::ZERO);
+    }
 
-/// `MOD`, which is a keyword in Rust.
-pub extern "C-unwind" fn rem(a: &mut [U256; 2]) {
-    a[0] = a[0].checked_rem(a[1]).unwrap_or(U256::ZERO);
-}
+    fn sdiv(a: 2) {
+        let quotient = abs_i256(a[0]).checked_div(abs_i256(a[1])).unwrap_or(U256::ZERO);
+        a[0] = if is_negative_i256(a[0]) != is_negative_i256(a[1]) { quotient.wrapping_neg() } else { quotient };
+    }
 
-pub extern "C-unwind" fn sdiv(a: &mut [U256; 2]) {
-    let quotient = abs_i256(a[0]).checked_div(abs_i256(a[1])).unwrap_or(U256::ZERO);
-    a[0] = if is_negative_i256(a[0]) != is_negative_i256(a[1]) { quotient.wrapping_neg() } else { quotient };
-}
+    /// The result has the sign of the dividend.
+    fn smod(a: 2) {
+        let remainder = abs_i256(a[0]).checked_rem(abs_i256(a[1])).unwrap_or(U256::ZERO);
+        a[0] = if is_negative_i256(a[0]) { remainder.wrapping_neg() } else { remainder };
+    }
 
-/// The result has the sign of the dividend.
-pub extern "C-unwind" fn smod(a: &mut [U256; 2]) {
-    let remainder = abs_i256(a[0]).checked_rem(abs_i256(a[1])).unwrap_or(U256::ZERO);
-    a[0] = if is_negative_i256(a[0]) { remainder.wrapping_neg() } else { remainder };
-}
+    fn addmod(a: 3) {
+        // For a modulus of zero, ruint's `add_mod` and `mul_mod` give zero, like the EVM.
+        a[0] = a[0].add_mod(a[1], a[2]);
+    }
 
-pub extern "C-unwind" fn addmod(a: &mut [U256; 3]) {
-    a[0] = a[0].add_mod(a[1], a[2]);
-}
+    fn mulmod(a: 3) {
+        a[0] = a[0].mul_mod(a[1], a[2]);
+    }
 
-pub extern "C-unwind" fn mulmod(a: &mut [U256; 3]) {
-    a[0] = a[0].mul_mod(a[1], a[2]);
-}
+    /// `a`: index of the byte that holds the sign, counted from the lowest, then the number.
+    fn signextend(a: 2) {
+        a[0] = match u64::try_from(a[0]) {
+            Ok(byte @ 0..31) => {
+                let bits_above_sign = 8 * (31 - byte as usize);
+                (a[1] << bits_above_sign).arithmetic_shr(bits_above_sign)
+            }
+            _ => a[1],
+        };
+    }
 
-/// `a`: index of the byte that holds the sign, counted from the lowest, then the number.
-pub extern "C-unwind" fn signextend(a: &mut [U256; 2]) {
-    a[0] = match u64::try_from(a[0]) {
-        Ok(byte @ 0..31) => {
-            let bits_above_sign = 8 * (31 - byte as usize);
-            (a[1] << bits_above_sign).arithmetic_shr(bits_above_sign)
-        }
-        _ => a[1],
-    };
-}
-
-pub extern "C-unwind" fn calldataload<H: Host>(ctx: &mut Ctx<H>, a: &mut [U256; 1]) {
-    let mut word = [0; 32];
-    read(ctx.input, a[0], &mut word);
-    a[0] = U256::from_be_bytes(word);
+    fn calldataload(ctx, a: 1) {
+        let mut word = [0; 32];
+        read(ctx.input, a[0], &mut word);
+        a[0] = U256::from_be_bytes(word);
+    }
 }
 
 pub struct Helper {
