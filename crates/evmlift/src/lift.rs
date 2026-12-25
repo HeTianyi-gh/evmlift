@@ -254,8 +254,8 @@ pub fn lift(
     // The dispatcher goes first, so function `f` of `funcs` is `f + 1` in edges.
     let (mut fns, mut issues) = (Vec::new(), Issues::new());
     let mut slots_left = options.max_tracked_evm_stack_slots;
-    for me in std::iter::once(None).chain((0..funcs.info.len()).map(Some)) {
-        match Analysis::run(&code, &funcs, me, options.spec, &mut slots_left) {
+    for current_function in std::iter::once(None).chain((0..funcs.info.len()).map(Some)) {
+        match Analysis::run(&code, &funcs, current_function, options.spec, &mut slots_left) {
             Ok(f) => fns.push(f),
             Err(found) => found.into_iter().for_each(|(kind, details)| issues.entry(kind).or_default().extend(details)),
         }
@@ -311,7 +311,7 @@ struct Analysis<'a> {
     code: &'a Code,
     funcs: &'a Funcs,
     /// `None` for the dispatcher.
-    me: Option<usize>,
+    current_function: Option<usize>,
     spec: Spec,
     copies: Vec<Copy>,
     /// What is left of `Options::max_tracked_evm_stack_slots`.
@@ -329,14 +329,14 @@ impl<'a> Analysis<'a> {
     fn run(
         code: &'a Code,
         funcs: &'a Funcs,
-        me: Option<usize>,
+        current_function: Option<usize>,
         spec: Spec,
         slots_left: &'a mut usize,
     ) -> Result<LiftedFn, Issues> {
         let mut a = Analysis {
             code,
             funcs,
-            me,
+            current_function,
             spec,
             copies: Vec::new(),
             slots_left,
@@ -358,7 +358,7 @@ impl<'a> Analysis<'a> {
     }
 
     fn info(&self) -> Option<&FunctionInfo> {
-        self.me.map(|f| &self.funcs.info[f])
+        self.current_function.map(|f| &self.funcs.info[f])
     }
 
     fn issue(&mut self, kind: Issue, msg: String) {
@@ -432,7 +432,7 @@ impl<'a> Analysis<'a> {
         let start = self.info().map_or(0, |f| f.entry);
         if self.code.idx(start).is_some() {
             self.enter(start, &entry);
-        } else if self.me.is_some() {
+        } else if self.current_function.is_some() {
             self.issue(Issue::EntryNotInstruction, format!("entry={start}"));
         }
     }
@@ -525,7 +525,7 @@ impl<'a> Analysis<'a> {
                     }
                     let cont = st.len().checked_sub(p + 1).map(|base| (base, st[base]));
                     // A jump to our own entry with our return address where a call has the callee's is a loop.
-                    if !(callee == self.me && matches!(cont, Some((_, AV::Ret)))) {
+                    if !(callee == self.current_function && matches!(cont, Some((_, AV::Ret)))) {
                         let Some((base, cont)) = cont else {
                             self.issue(Issue::CallUnderflow, format!("pc={pc} callee={name}"));
                             return None;

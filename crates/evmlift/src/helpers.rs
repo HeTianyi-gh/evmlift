@@ -78,8 +78,6 @@ macro_rules! helpers {
     )*};
 }
 
-// Gas.
-
 const WARM: u128 = 100;
 const COLD_SLOT: u128 = 2100;
 const COLD_ACCOUNT: u128 = 2600;
@@ -140,8 +138,6 @@ fn all_but_one_64th(gas: u64) -> u64 {
     gas - gas / 64
 }
 
-// Operands.
-
 /// For offsets and lengths: no gas can pay for more than `u64`.
 fn to_u64(v: U256) -> Result<u64, Status> {
     u64::try_from(v).map_err(|_| Status::OutOfGas)
@@ -176,8 +172,6 @@ fn is_negative_i256(x: U256) -> bool {
 fn abs_i256(x: U256) -> U256 {
     if is_negative_i256(x) { x.wrapping_neg() } else { x }
 }
-
-// EVM memory.
 
 /// The contract's EVM memory. Takes only that part of `Ctx`, so that the host can be used meanwhile.
 fn bytes<'c>(memory: &'c mut CallMemory) -> &'c mut [u8] {
@@ -219,8 +213,6 @@ fn copy(memory: &mut CallMemory, gas: &mut u64, source: &[u8], [to, from, len]: 
     read(source, from, &mut bytes(memory)[to]);
     Ok(())
 }
-
-// Longer parts of helpers.
 
 pub fn keccak(bytes: &[u8]) -> [u8; 32] {
     let (mut hasher, mut hash) = (Keccak::v256(), [0; 32]);
@@ -321,8 +313,6 @@ fn create_with<H: Host>(ctx: &mut Ctx<H>, gas: &mut u64, a: [U256; 3], salt: Opt
     ctx.returndata = if created.is_some() { Vec::new() } else { result.output };
     Ok(created.map_or(U256::ZERO, |address| U256::from_be_slice(&address)))
 }
-
-// What generated code calls.
 
 /// The only one that takes a number instead of operands.
 pub extern "C-unwind" fn grow_memory<H: Host>(ctx: &mut Ctx<H>, gas: u64, end: u64) -> u64 {
@@ -596,8 +586,6 @@ pub(crate) mod tests {
     use crate::host::*;
     use ruint::aliases::U512;
 
-    // The mock host.
-
     #[derive(Clone, Debug, PartialEq)]
     pub(crate) enum Asked {
         Sload(Address, U256),
@@ -707,8 +695,6 @@ pub(crate) mod tests {
         }
     }
 
-    // Tools.
-
     const GAS: u64 = 1_000_000;
     /// Words in the region for EVM memory.
     const REGION: usize = 64;
@@ -787,8 +773,6 @@ pub(crate) mod tests {
             });
         }
     }
-
-    // EVM memory and computation.
 
     #[test]
     fn growing_costs_what_the_evm_charges() {
@@ -1076,8 +1060,6 @@ pub(crate) mod tests {
         }
     }
 
-    // Storage, logs, accounts and blocks.
-
     /// What reads one word: cost if warm and if cold, what the host is asked, and the result.
     fn all_reads() -> [(Call, u64, u64, Asked, U256); 8] {
         [
@@ -1283,8 +1265,6 @@ pub(crate) mod tests {
             }
         }
     }
-
-    // Calls and creation.
 
     #[test]
     fn calls_cost_what_the_target_and_the_value_ask_for() {
