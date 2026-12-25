@@ -13,7 +13,16 @@ use cranelift_frontend::FunctionBuilder;
 pub type Word = [Value; 4];
 type Builder<'a, 'b> = &'a mut FunctionBuilder<'b>;
 
-fn emit_u256_from_u64(b: Builder, low: Value) -> Word {
+pub fn emit_u256_constant(b: Builder, limbs: Limbs) -> Word {
+    limbs.map(|limb| b.ins().iconst(I64, limb as i64))
+}
+
+pub fn emit_u256_from_flag(b: Builder, flag: Value) -> Word {
+    let low = b.ins().uextend(I64, flag);
+    emit_u256_from_u64(b, low)
+}
+
+pub fn emit_u256_from_u64(b: Builder, low: Value) -> Word {
     let zero = b.ins().iconst(I64, 0);
     [low, zero, zero, zero]
 }
@@ -115,7 +124,7 @@ pub fn emit_u256_iszero(b: Builder, x: Word) -> Value {
 }
 
 /// Not zero if any bit of the four values is set.
-fn emit_any_bit(b: Builder, v: [Value; 4]) -> Value {
+pub fn emit_any_bit(b: Builder, v: [Value; 4]) -> Value {
     let (low, high) = (b.ins().bor(v[0], v[1]), b.ins().bor(v[2], v[3]));
     b.ins().bor(low, high)
 }
@@ -271,10 +280,6 @@ mod tests {
         result
     }
 
-    fn emit_u256_constant(b: Builder, x: U256) -> Word {
-        x.into_limbs().map(|limb| b.ins().iconst(I64, limb as i64))
-    }
-
     /// Every combination of these limbs, so that every carry and every borrow occurs, and some other numbers.
     fn numbers() -> Vec<U256> {
         let limbs = [0, 1, 1 << 63, u64::MAX];
@@ -321,27 +326,23 @@ mod tests {
 
     #[test]
     fn comparisons() {
-        fn flag(b: Builder, flag: Value) -> Word {
-            let flag = b.ins().uextend(I64, flag);
-            emit_u256_from_u64(b, flag)
-        }
         // A set sign bit makes a number lower.
         let signed = |x: U256| (!x.bit(255), x);
         let less = |b: Builder, [x, y]: [Word; 2]| {
             let less = emit_u256_lt(b, x, y);
-            flag(b, less)
+            emit_u256_from_flag(b, less)
         };
         let signed_less = |b: Builder, [x, y]: [Word; 2]| {
             let less = emit_u256_slt(b, x, y);
-            flag(b, less)
+            emit_u256_from_flag(b, less)
         };
         let equal = |b: Builder, [x, y]: [Word; 2]| {
             let equal = emit_u256_eq(b, x, y);
-            flag(b, equal)
+            emit_u256_from_flag(b, equal)
         };
         let zero = |b: Builder, [x]: [Word; 1]| {
             let zero = emit_u256_iszero(b, x);
-            flag(b, zero)
+            emit_u256_from_flag(b, zero)
         };
         check(less, |[x, y]| U256::from(x < y), pairs());
         check(signed_less, |[x, y]| U256::from(signed(x) < signed(y)), pairs());
@@ -365,7 +366,7 @@ mod tests {
             check(|b, [n, x]| op(b, n, x), expected, operands);
             for n in [0, 1, 63, 64, 65, 127, 128, 192, 255, 256].map(U256::from).into_iter().chain([U256::ONE << 64]) {
                 let with_constant = |b: Builder, [x]: [Word; 1]| {
-                    let n = emit_u256_constant(b, n);
+                    let n = emit_u256_constant(b, n.into_limbs());
                     op(b, n, x)
                 };
                 check(with_constant, |[x]| expected([n, x]), numbers().into_iter().map(|x| [x]));

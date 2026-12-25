@@ -494,10 +494,10 @@ impl<'a> Analysis<'a> {
             _ => {
                 if !inf.terminates {
                     for _ in st[top - inputs..].iter().filter(|v| **v == AV::Ret) {
-                        self.issue(Issue::ReturnAddressAsData, format!("pc={} op={}", ins.pc, inf.name));
+                        self.issue(Issue::ReturnAddressAsData, format!("pc={} op={:?}", ins.pc, inf.instruction));
                     }
                 } else if st[top - inputs..].contains(&AV::Ret) {
-                    self.issue(Issue::ReturnAddressInTerminator, format!("pc={} op={}", ins.pc, inf.name));
+                    self.issue(Issue::ReturnAddressInTerminator, format!("pc={} op={:?}", ins.pc, inf.instruction));
                 }
                 st.truncate(top - inputs);
                 st.resize(top - inputs + inf.outputs as usize, AV::V);

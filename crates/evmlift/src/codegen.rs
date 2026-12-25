@@ -1,0 +1,1073 @@
+//! Where a block starts, every EVM stack slot that holds data is a Cranelift variable, so only what is read from there
+//! on becomes a block parameter.
+
+use crate::Options;
+use crate::analysis::{CallGraph, EVM_STACK_LIMIT, GasSegment, gas_segments};
+use crate::clif::{self, Word};
+use crate::helpers::{self, Ctx, Helper, Status};
+use crate::host::Host;
+use crate::lift::{AV, Copy, Edge, Exit, Insn, Lifted, LiftedFn, Limbs};
+use crate::opcode::{self, Instruction};
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::{self, AbiParam, Block, InstBuilder, MemFlagsData, Signature, StackSlot, Value, types::*};
+use cranelift_codegen::isa::CallConv;
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{FuncId, Linkage, Module, ModuleError, default_libcall_names};
+use std::collections::HashMap;
+use std::mem::{ManuallyDrop, offset_of};
+
+pub struct NativeCode<H> {
+    entry: extern "C-unwind" fn(&mut Ctx<H>, u64) -> u64,
+    _module: OwnedModule,
+}
+
+impl<H> NativeCode<H> {
+    /// Runs the contract with `gas`. `ctx.status` must be `Running`, and then tells how it ended. Returns the gas left,
+    /// which means nothing after a halt. If the host panics, the process aborts.
+    ///
+    /// # Safety
+    /// The native stack has room for the contract's internal calls. Nothing checks this yet.
+    pub unsafe fn run(&self, ctx: &mut Ctx<H>, gas: u64) -> u64 {
+        (self.entry)(ctx, gas)
+    }
+}
+
+/// Dropping a `JITModule` does not free its code. Dropping this does.
+struct OwnedModule(ManuallyDrop<JITModule>);
+
+impl Drop for OwnedModule {
+    fn drop(&mut self) {
+        // SAFETY: `module` is not used again, and its code only runs while the `NativeCode` that owns it is borrowed.
+        unsafe { ManuallyDrop::take(&mut self.0).free_memory() }
+    }
+}
+
+pub fn compile<H: Host>(lifted: &Lifted, options: &Options) -> Result<NativeCode<H>, String> {
+    let mut flags = settings::builder();
+    flags.set("opt_level", &options.opt_level.to_string()).map_err(|e| e.to_string())?;
+    // Not an option: without frame pointers, Cranelift panics on tail calls on x86-64.
+    flags.set("preserve_frame_pointers", "true").map_err(|e| e.to_string())?;
+    let isa = cranelift_native::builder()?.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())?;
+    let mut jit = JITBuilder::with_isa(isa, default_libcall_names());
+    let helpers = helpers::table::<H>();
+    for h in &helpers {
+        jit.symbol(format!("{:?}", h.instruction), h.address);
+    }
+    let mut module = OwnedModule(ManuallyDrop::new(JITModule::new(jit)));
+    let dispatcher = define_functions(lifted, helpers, &mut module.0).map_err(|e| format!("{e:?}"))?;
+    let entry = module.0.get_finalized_function(dispatcher);
+    // SAFETY: this is the signature that `Interface` gives the dispatcher.
+    Ok(NativeCode { entry: unsafe { std::mem::transmute::<*const u8, _>(entry) }, _module: module })
+}
+
+fn define_functions(lifted: &Lifted, helpers: Vec<Helper>, module: &mut JITModule) -> Result<FuncId, ModuleError> {
+    let graph = CallGraph::new(lifted);
+    let c_convention = module.isa().default_call_conv();
+    let mut callees = Callees { functions: Vec::new(), helpers: HashMap::new() };
+    for h in helpers {
+        let id = module.declare_function(
+            &format!("{:?}", h.instruction),
+            Linkage::Import,
+            &helper_signature(&h, c_convention),
+        )?;
+        callees.helpers.insert(h.instruction, (id, h));
+    }
+    for (f, function) in lifted.fns.iter().enumerate() {
+        let is_dispatcher = f == lifted.dispatcher;
+        let interface = Interface::new(function, graph.needs_evm_stack_base[f] && !is_dispatcher);
+        // Rust calls the dispatcher, and Rust has no `Tail` convention.
+        let convention = if is_dispatcher { c_convention } else { CallConv::Tail };
+        let id = module.declare_function(&format!("f{f}"), Linkage::Local, &interface.signature(convention))?;
+        callees.functions.push((id, interface));
+    }
+    let mut context = module.make_context();
+    let mut builder = FunctionBuilderContext::new();
+    for f in (0..lifted.fns.len()).filter(|&f| graph.reachable[f]) {
+        let id = callees.functions[f].0;
+        context.func.signature = module.declarations().get_function_decl(id).signature.clone();
+        let b = FunctionBuilder::new(&mut context.func, &mut builder);
+        Generator::generate(lifted, &graph, &callees, f, module, b);
+        module.define_function(id, &mut context)?;
+        module.clear_context(&mut context);
+    }
+    module.finalize_definitions()?;
+    Ok(callees.functions[lifted.dispatcher].0)
+}
+
+struct Callees {
+    /// Indexed like `Lifted::fns`.
+    functions: Vec<(FuncId, Interface)>,
+    helpers: HashMap<Instruction, (FuncId, Helper)>,
+}
+
+fn helper_signature(helper: &Helper, convention: CallConv) -> Signature {
+    let mut signature = Signature::new(convention);
+    signature.params = vec![AbiParam::new(I64); if helper.takes_gas { 3 } else { 1 }];
+    signature.returns = vec![AbiParam::new(I64); helper.takes_gas as usize];
+    signature
+}
+
+/// A callee may have ended the contract, which `Ctx::status` tells. Then its results mean nothing, and the caller has
+/// to return as well.
+#[derive(Clone, std::marker::Copy)]
+struct Interface {
+    params: usize,
+    results: usize,
+    takes_evm_stack_base: bool,
+}
+
+impl Interface {
+    /// How many `I64` results the `Tail` convention has registers for. Cranelift does not export this number:
+    /// - x86-64 has 8: rax, rcx, rdx, rsi, rdi, r8, r9 and r10. See `get_intreg_for_retval` in
+    ///   <https://github.com/bytecodealliance/wasmtime/blob/v52.0.0/cranelift/codegen/src/isa/x64/abi.rs#L1127>.
+    /// - aarch64 has 6: x2 to x7, because `Tail` reserves x0 and x1. See `compute_arg_locs` in
+    ///   <https://github.com/bytecodealliance/wasmtime/blob/v52.0.0/cranelift/codegen/src/isa/aarch64/abi.rs#L178>.
+    ///
+    /// If a number were too high, Cranelift would fail with "Too many return values to fit in registers". If it were
+    /// too low, more results than necessary would go through memory.
+    const RESULT_REGISTERS: usize = if cfg!(target_arch = "aarch64") { 6 } else { 8 };
+
+    fn new(f: &LiftedFn, takes_evm_stack_base: bool) -> Interface {
+        let (params, results) = f.info.as_ref().map_or((0, 0), |i| (i.params as usize, i.rets as usize));
+        Interface { params, results, takes_evm_stack_base }
+    }
+
+    fn register_results(&self) -> usize {
+        self.results.min(Self::RESULT_REGISTERS / 4)
+    }
+
+    /// These do not fit in registers. They go to native stack that the caller provides.
+    fn memory_results(&self) -> usize {
+        self.results - self.register_results()
+    }
+
+    /// If the results need all registers, the gas left is returned in `Ctx::gas_left` instead.
+    fn returns_gas(&self) -> bool {
+        4 * self.register_results() < Self::RESULT_REGISTERS
+    }
+
+    /// Takes `Ctx`, the gas left, the EVM stack base, the address for `memory_results`, and the arguments.
+    fn signature(&self, convention: CallConv) -> Signature {
+        let params = 2 + self.takes_evm_stack_base as usize + (self.memory_results() > 0) as usize + 4 * self.params;
+        let mut signature = Signature::new(convention);
+        signature.params = vec![AbiParam::new(I64); params];
+        signature.returns = vec![AbiParam::new(I64); self.returns_gas() as usize + 4 * self.register_results()];
+        signature
+    }
+}
+
+#[derive(Clone, std::marker::Copy)]
+enum SlotValue {
+    Constant(Limbs),
+    Word(Word),
+    /// 0 or 1, as an `I8`.
+    Flag(Value),
+    /// What the slot with this index held where the block starts. Its variables are only read if the value is used.
+    AtEntry(usize),
+    ReturnAddress,
+}
+
+struct Generator<'a, 'b> {
+    lifted: &'a Lifted,
+    graph: &'a CallGraph,
+    callees: &'a Callees,
+    current_function: usize,
+    module: &'a mut JITModule,
+    b: FunctionBuilder<'b>,
+    ctx: Value,
+    gas: Variable,
+    /// EVM stack slots in use below our frame, if `CallGraph::needs_evm_stack_base`.
+    evm_stack_base: Option<Value>,
+    result_address: Option<Value>,
+    slots_at_entry: Vec<[Variable; 4]>,
+    /// Indexed like `LiftedFn::copies`.
+    blocks: Vec<Block>,
+    evm_stack: Vec<SlotValue>,
+    halts: Vec<(Status, Block)>,
+    /// Block that returns to our caller after a callee has ended the contract.
+    ended: Option<Block>,
+    scratch_slot: Option<StackSlot>,
+}
+
+impl<'a, 'b> Generator<'a, 'b> {
+    fn generate(
+        lifted: &'a Lifted,
+        graph: &'a CallGraph,
+        callees: &'a Callees,
+        current_function: usize,
+        module: &'a mut JITModule,
+        mut b: FunctionBuilder<'b>,
+    ) {
+        let copies = &lifted.fns[current_function].copies;
+        let interface = callees.functions[current_function].1;
+        let start = b.create_block();
+        b.append_block_params_for_function_params(start);
+        b.switch_to_block(start);
+        let mut params = b.block_params(start).to_vec().into_iter();
+        let mut param = || params.next().unwrap();
+
+        let ctx = param();
+        let gas = b.declare_var(I64);
+        b.def_var(gas, param());
+        let evm_stack_base = match graph.needs_evm_stack_base[current_function] {
+            true if interface.takes_evm_stack_base => Some(param()),
+            true => Some(b.ins().iconst(I64, 0)),
+            false => None,
+        };
+        let result_address = (interface.memory_results() > 0).then(&mut param);
+        let slots = copies.iter().map(|c| c.entry.len()).max().unwrap_or(0);
+        let slots_at_entry: Vec<[Variable; 4]> =
+            (0..slots).map(|_| std::array::from_fn(|_| b.declare_var(I64))).collect();
+        // Slot 0 is the return address.
+        for limb in slots_at_entry.iter().skip(1).take(interface.params).flatten() {
+            b.def_var(*limb, param());
+        }
+
+        let blocks: Vec<Block> = copies.iter().map(|_| b.create_block()).collect();
+        let mut g = Generator {
+            lifted,
+            graph,
+            callees,
+            current_function,
+            module,
+            b,
+            ctx,
+            gas,
+            evm_stack_base,
+            result_address,
+            slots_at_entry,
+            blocks,
+            evm_stack: Vec::new(),
+            halts: Vec::new(),
+            ended: None,
+            scratch_slot: None,
+        };
+        match g.blocks.first() {
+            Some(&first) => _ = g.b.ins().jump(first, &[]),
+            None => g.end_contract(Status::Success), // no code
+        }
+        for (i, copy) in copies.iter().enumerate() {
+            g.b.switch_to_block(g.blocks[i]);
+            g.block_copy(copy);
+        }
+        for (status, block) in std::mem::take(&mut g.halts) {
+            g.b.switch_to_block(block);
+            // The gas left means nothing now. A constant spares the block a parameter.
+            let zero = g.b.ins().iconst(I64, 0);
+            g.b.def_var(g.gas, zero);
+            g.end_contract(status);
+        }
+        if let Some(block) = g.ended {
+            g.b.switch_to_block(block);
+            g.return_without_results();
+        }
+        g.b.seal_all_blocks();
+        let config = g.module.target_config();
+        g.b.finalize(config);
+    }
+
+    fn block_copy(&mut self, copy: &Copy) {
+        self.evm_stack.clear();
+        self.evm_stack.extend(copy.entry.iter().enumerate().map(|(i, v)| match *v {
+            AV::Label(pc) => SlotValue::Constant([pc as u64, 0, 0, 0]),
+            AV::Const(c) => SlotValue::Constant(c),
+            AV::Ret => SlotValue::ReturnAddress,
+            AV::V => SlotValue::AtEntry(i),
+        }));
+        for GasSegment { insns, gas, max_evm_stack_height } in gas_segments(self.lifted, copy) {
+            self.charge(gas);
+            if self.graph.checks_evm_stack_limit[self.current_function] {
+                let highest_base = EVM_STACK_LIMIT as i64 - max_evm_stack_height as i64;
+                // Signed, because a base can be -1, see `Edge::Diverge`.
+                let base = self.evm_stack_base.unwrap();
+                let overflow = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, base, highest_base);
+                self.halt_if(overflow, Status::EvmStackOverflow);
+            }
+            for ins in &self.lifted.code.insns[insns] {
+                self.instruction(ins);
+            }
+        }
+        match copy.exit {
+            Exit::Halt => {} // the last instruction ended the contract
+            Exit::Jump(edge) => self.follow(edge),
+            Exit::Branch { taken, fall } => {
+                let condition = match self.pop() {
+                    SlotValue::Flag(flag) => flag,
+                    v => {
+                        let word = self.word(v);
+                        clif::emit_any_bit(&mut self.b, word)
+                    }
+                };
+                self.define_slots_at_entry(&[taken, fall]);
+                self.b.ins().brif(condition, self.blocks[taken], &[], self.blocks[fall], &[]);
+            }
+        }
+    }
+
+    fn follow(&mut self, edge: Edge) {
+        match edge {
+            Edge::Copy(copy) => self.jump(copy),
+            Edge::Call { callee, base, cont } => {
+                self.call(callee, base);
+                self.jump(cont);
+            }
+            Edge::TailCall { callee } => {
+                // Same results as ours, so the callee can write them for us.
+                let args = self.arguments(callee, 0, self.result_address);
+                let f = self.module.declare_func_in_func(self.callees.functions[callee].0, self.b.func);
+                self.b.ins().return_call(f, &args);
+            }
+            Edge::Diverge { callee, base } => {
+                self.call_function(callee, base);
+                let ended = self.ended_block();
+                self.b.ins().jump(ended, &[]);
+            }
+            Edge::Return => {
+                let results: Vec<Word> = self.evm_stack.clone().into_iter().map(|v| self.word(v)).collect();
+                let (registers, memory) =
+                    results.split_at(self.callees.functions[self.current_function].1.register_results());
+                if let Some(address) = self.result_address {
+                    self.store_words(address, memory);
+                }
+                self.return_(registers);
+            }
+        }
+    }
+
+    fn jump(&mut self, copy: usize) {
+        self.define_slots_at_entry(&[copy]);
+        self.b.ins().jump(self.blocks[copy], &[]);
+    }
+
+    fn define_slots_at_entry(&mut self, next: &[usize]) {
+        let copies = &self.lifted.fns[self.current_function].copies;
+        let mut words = Vec::new();
+        for (i, v) in self.evm_stack.clone().into_iter().enumerate() {
+            let is_variable = next.iter().any(|&copy| copies[copy].entry[i] == AV::V);
+            if is_variable && !matches!(v, SlotValue::AtEntry(j) if j == i) {
+                words.push((i, self.word(v)));
+            }
+        }
+        // Only now, because `word` reads these variables.
+        for (i, word) in words {
+            for (variable, limb) in self.slots_at_entry[i].into_iter().zip(word) {
+                self.b.def_var(variable, limb);
+            }
+        }
+    }
+
+    fn call(&mut self, callee: usize, base: usize) {
+        let (registers, address) = self.call_function(callee, base as isize);
+        self.return_if_ended();
+        self.evm_stack.truncate(base);
+        self.evm_stack.extend(registers.chunks(4).map(|word| SlotValue::Word(word.try_into().unwrap())));
+        for i in 0..self.callees.functions[callee].1.memory_results() {
+            let word = self.load_word(address.unwrap(), i);
+            self.evm_stack.push(SlotValue::Word(word));
+        }
+    }
+
+    fn call_function(&mut self, callee: usize, base: isize) -> (Vec<Value>, Option<Value>) {
+        let (id, interface) = self.callees.functions[callee];
+        let in_memory = interface.memory_results();
+        let address = (in_memory > 0).then(|| self.scratch(in_memory));
+        let args = self.arguments(callee, base, address);
+        let f = self.module.declare_func_in_func(id, self.b.func);
+        let call = self.b.ins().call(f, &args);
+        let mut registers = self.b.inst_results(call).to_vec();
+        let gas = match interface.returns_gas() {
+            true => registers.remove(0),
+            false => self.b.ins().load(I64, MemFlagsData::trusted(), self.ctx, GAS_LEFT),
+        };
+        self.b.def_var(self.gas, gas);
+        (registers, address)
+    }
+
+    /// `base` is the slot of the return address in our frame. The arguments are above it.
+    fn arguments(&mut self, callee: usize, base: isize, result_address: Option<Value>) -> Vec<Value> {
+        let mut args = vec![self.ctx, self.b.use_var(self.gas)];
+        if self.callees.functions[callee].1.takes_evm_stack_base {
+            args.push(self.b.ins().iadd_imm_s(self.evm_stack_base.unwrap(), base as i64));
+        }
+        args.extend(result_address);
+        for v in self.evm_stack[(base + 1) as usize..].to_vec() {
+            args.extend(self.word(v));
+        }
+        args
+    }
+
+    fn return_(&mut self, register_results: &[Word]) {
+        let gas = self.b.use_var(self.gas);
+        let mut values = Vec::new();
+        if self.callees.functions[self.current_function].1.returns_gas() {
+            values.push(gas);
+        } else {
+            self.b.ins().store(MemFlagsData::trusted(), gas, self.ctx, GAS_LEFT);
+        }
+        values.extend(register_results.as_flattened());
+        self.b.ins().return_(&values);
+    }
+
+    fn charge(&mut self, cost: u64) {
+        let gas = self.b.use_var(self.gas);
+        let cost = self.b.ins().iconst(I64, cost as i64);
+        let (left, is_short) = self.b.ins().usub_overflow(gas, cost);
+        self.halt_if(is_short, Status::OutOfGas);
+        self.b.def_var(self.gas, left);
+    }
+
+    fn halt(&mut self, status: Status) {
+        let halt = self.halt_block(status);
+        self.b.ins().jump(halt, &[]);
+    }
+
+    fn halt_if(&mut self, condition: Value, status: Status) {
+        let halt = self.halt_block(status);
+        let next = self.b.create_block();
+        self.b.ins().brif(condition, halt, &[], next, &[]);
+        self.b.switch_to_block(next);
+    }
+
+    fn halt_block(&mut self, status: Status) -> Block {
+        if let Some((_, block)) = self.halts.iter().find(|h| h.0 == status) {
+            return *block;
+        }
+        let block = self.b.create_block();
+        self.b.set_cold_block(block);
+        self.halts.push((status, block));
+        block
+    }
+
+    fn end_contract(&mut self, status: Status) {
+        let status = self.b.ins().iconst(I64, status as i64);
+        self.b.ins().store(MemFlagsData::trusted(), status, self.ctx, STATUS);
+        self.return_without_results();
+    }
+
+    fn return_without_results(&mut self) {
+        let zero = self.b.ins().iconst(I64, 0);
+        let results = vec![[zero; 4]; self.callees.functions[self.current_function].1.register_results()];
+        self.return_(&results);
+    }
+
+    fn return_if_ended(&mut self) {
+        const { assert!(Status::Running as u64 == 0) };
+        let status = self.b.ins().load(I64, MemFlagsData::trusted(), self.ctx, STATUS);
+        let ended = self.ended_block();
+        let next = self.b.create_block();
+        self.b.ins().brif(status, ended, &[], next, &[]);
+        self.b.switch_to_block(next);
+    }
+
+    fn ended_block(&mut self) -> Block {
+        *self.ended.get_or_insert_with(|| {
+            let block = self.b.create_block();
+            self.b.set_cold_block(block);
+            block
+        })
+    }
+
+    fn instruction(&mut self, ins: &Insn) {
+        let Some(info) = opcode::info(ins.op, self.lifted.spec) else {
+            return self.halt(Status::InvalidOpcode);
+        };
+        let result = match info.instruction {
+            Instruction::STOP => return self.end_contract(Status::Success),
+            Instruction::INVALID => return self.halt(Status::InvalidOpcode),
+            // The operands of a jump are not data: `Exit` has the target, and `block_copy` pops the condition.
+            Instruction::JUMP | Instruction::JUMPI | Instruction::POP => {
+                self.pop();
+                return;
+            }
+            Instruction::JUMPDEST => return,
+            Instruction::PUSH | Instruction::PUSH0 if ins.deploy_value.is_none() => SlotValue::Constant(ins.imm),
+            Instruction::DUP => self.evm_stack[self.evm_stack.len() - info.inputs as usize],
+            Instruction::SWAP => {
+                let top = self.evm_stack.len() - 1;
+                self.evm_stack.swap(top, top + 1 - info.inputs as usize);
+                return;
+            }
+
+            Instruction::ADD => self.binary(clif::emit_u256_add),
+            Instruction::MUL => self.binary(clif::emit_u256_mul),
+            Instruction::SUB => self.binary(clif::emit_u256_sub),
+            Instruction::AND => self.binary(clif::emit_u256_and),
+            Instruction::OR => self.binary(clif::emit_u256_or),
+            Instruction::XOR => self.binary(clif::emit_u256_xor),
+            Instruction::BYTE => self.binary(clif::emit_u256_byte),
+            Instruction::SHL => self.binary(clif::emit_u256_shl),
+            Instruction::SHR => self.binary(clif::emit_u256_shr),
+            Instruction::SAR => self.binary(clif::emit_u256_sar),
+            Instruction::NOT => {
+                let x = self.pop_word();
+                SlotValue::Word(clif::emit_u256_not(&mut self.b, x))
+            }
+            Instruction::CLZ => {
+                let x = self.pop_word();
+                SlotValue::Word(clif::emit_u256_clz(&mut self.b, x))
+            }
+            Instruction::LT => self.comparison(clif::emit_u256_lt),
+            Instruction::GT => self.comparison(|b, x, y| clif::emit_u256_lt(b, y, x)),
+            Instruction::SLT => self.comparison(clif::emit_u256_slt),
+            Instruction::SGT => self.comparison(|b, x, y| clif::emit_u256_slt(b, y, x)),
+            Instruction::EQ => self.comparison(clif::emit_u256_eq),
+            Instruction::ISZERO => match self.pop() {
+                SlotValue::Flag(flag) => SlotValue::Flag(self.b.ins().bxor_imm_u(flag, 1)),
+                v => {
+                    let x = self.word(v);
+                    SlotValue::Flag(clif::emit_u256_iszero(&mut self.b, x))
+                }
+            },
+            Instruction::SIGNEXTEND if let Some(&SlotValue::Constant(index)) = self.evm_stack.last() => {
+                self.pop();
+                let x = self.pop_word();
+                SlotValue::Word(clif::emit_u256_signextend(&mut self.b, index, x))
+            }
+
+            Instruction::PC => SlotValue::Constant([ins.pc as u64, 0, 0, 0]),
+            Instruction::GAS => {
+                let gas = self.b.use_var(self.gas);
+                SlotValue::Word(clif::emit_u256_from_u64(&mut self.b, gas))
+            }
+            Instruction::DIV
+            | Instruction::SDIV
+            | Instruction::MOD
+            | Instruction::SMOD
+            | Instruction::ADDMOD
+            | Instruction::MULMOD
+            | Instruction::SIGNEXTEND
+            | Instruction::EXP
+            | Instruction::SLOAD
+            | Instruction::SSTORE => {
+                let (id, helper) = &self.callees.helpers[&info.instruction];
+                assert_eq!(helper.operands, info.inputs as usize);
+                let result = self.call_helper(*id, helper);
+                if info.outputs == 0 {
+                    return;
+                }
+                SlotValue::Word(self.load_word(result, 0))
+            }
+            // No `_`: a new instruction must not compile until this function handles it.
+            Instruction::PUSH
+            | Instruction::PUSH0
+            | Instruction::KECCAK256
+            | Instruction::ADDRESS
+            | Instruction::BALANCE
+            | Instruction::ORIGIN
+            | Instruction::CALLER
+            | Instruction::CALLVALUE
+            | Instruction::CALLDATALOAD
+            | Instruction::CALLDATASIZE
+            | Instruction::CALLDATACOPY
+            | Instruction::CODESIZE
+            | Instruction::CODECOPY
+            | Instruction::GASPRICE
+            | Instruction::EXTCODESIZE
+            | Instruction::EXTCODECOPY
+            | Instruction::RETURNDATASIZE
+            | Instruction::RETURNDATACOPY
+            | Instruction::EXTCODEHASH
+            | Instruction::BLOCKHASH
+            | Instruction::COINBASE
+            | Instruction::TIMESTAMP
+            | Instruction::NUMBER
+            | Instruction::PREVRANDAO
+            | Instruction::GASLIMIT
+            | Instruction::CHAINID
+            | Instruction::SELFBALANCE
+            | Instruction::BASEFEE
+            | Instruction::BLOBHASH
+            | Instruction::BLOBBASEFEE
+            | Instruction::MLOAD
+            | Instruction::MSTORE
+            | Instruction::MSTORE8
+            | Instruction::MSIZE
+            | Instruction::TLOAD
+            | Instruction::TSTORE
+            | Instruction::MCOPY
+            | Instruction::LOG0
+            | Instruction::LOG1
+            | Instruction::LOG2
+            | Instruction::LOG3
+            | Instruction::LOG4
+            | Instruction::CREATE
+            | Instruction::CALL
+            | Instruction::CALLCODE
+            | Instruction::RETURN
+            | Instruction::DELEGATECALL
+            | Instruction::CREATE2
+            | Instruction::STATICCALL
+            | Instruction::REVERT
+            | Instruction::SELFDESTRUCT => {
+                todo!("{:?}", info.instruction)
+            }
+        };
+        self.evm_stack.push(result);
+    }
+
+    fn binary(&mut self, emit: impl FnOnce(&mut FunctionBuilder<'b>, Word, Word) -> Word) -> SlotValue {
+        let (x, y) = (self.pop_word(), self.pop_word());
+        SlotValue::Word(emit(&mut self.b, x, y))
+    }
+
+    fn comparison(&mut self, emit: impl FnOnce(&mut FunctionBuilder<'b>, Word, Word) -> Value) -> SlotValue {
+        let (x, y) = (self.pop_word(), self.pop_word());
+        SlotValue::Flag(emit(&mut self.b, x, y))
+    }
+
+    fn call_helper(&mut self, id: FuncId, helper: &Helper) -> Value {
+        let operands: Vec<Word> = (0..helper.operands).map(|_| self.pop_word()).collect();
+        let address = self.scratch(helper.operands);
+        self.store_words(address, &operands);
+        let f = self.module.declare_func_in_func(id, self.b.func);
+        if helper.takes_gas {
+            let gas = self.b.use_var(self.gas);
+            let call = self.b.ins().call(f, &[self.ctx, gas, address]);
+            let left = self.b.inst_results(call)[0];
+            self.b.def_var(self.gas, left);
+            self.return_if_ended();
+        } else {
+            self.b.ins().call(f, &[address]);
+        }
+        address
+    }
+
+    fn pop(&mut self) -> SlotValue {
+        self.evm_stack.pop().expect("the lifter refuses underflow")
+    }
+
+    fn pop_word(&mut self) -> Word {
+        let v = self.pop();
+        self.word(v)
+    }
+
+    fn word(&mut self, v: SlotValue) -> Word {
+        match v {
+            SlotValue::Constant(c) => clif::emit_u256_constant(&mut self.b, c),
+            SlotValue::Word(word) => word,
+            SlotValue::Flag(flag) => clif::emit_u256_from_flag(&mut self.b, flag),
+            SlotValue::AtEntry(i) => self.slots_at_entry[i].map(|limb| self.b.use_var(limb)),
+            SlotValue::ReturnAddress => unreachable!("the lifter refuses return addresses as data"),
+        }
+    }
+
+    /// Only valid until the next call of this function, because all callers share one native stack slot.
+    fn scratch(&mut self, words: usize) -> Value {
+        let new = || ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 0, 3);
+        let slot = *self.scratch_slot.get_or_insert_with(|| self.b.create_sized_stack_slot(new()));
+        let size = &mut self.b.func.sized_stack_slots[slot].size;
+        *size = (*size).max(32 * words as u32);
+        self.b.ins().stack_addr(I64, slot, 0)
+    }
+
+    fn store_words(&mut self, address: Value, words: &[Word]) {
+        for (i, limb) in words.as_flattened().iter().enumerate() {
+            self.b.ins().store(MemFlagsData::trusted(), *limb, address, 8 * i as i32);
+        }
+    }
+
+    fn load_word(&mut self, address: Value, index: usize) -> Word {
+        let offset = |limb| (32 * index + 8 * limb) as i32;
+        std::array::from_fn(|limb| self.b.ins().load(I64, MemFlagsData::trusted(), address, offset(limb)))
+    }
+}
+
+// `Ctx` is laid out the same for every host.
+const STATUS: i32 = offset_of!(Ctx<()>, status) as i32;
+const GAS_LEFT: i32 = offset_of!(Ctx<()>, gas_left) as i32;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asm::{asm, function};
+    use crate::helpers::tests::{ADDRESS, ANSWER, Asked, Mock, with_ctx};
+    use crate::lift::lift;
+    use ruint::aliases::U256;
+
+    // Contracts report values with SSTORE, which the mock host records. It says that every slot is warm and zero.
+
+    const GAS: u64 = 1_000_000;
+
+    /// Name, arguments and results.
+    type Function = (&'static str, u16, u16);
+
+    #[derive(Debug, PartialEq)]
+    struct End {
+        status: Status,
+        /// 0 after a halt, whatever `run` returned.
+        gas_left: u64,
+        stored: Vec<(u64, U256)>,
+    }
+
+    fn compile_bytes(code: &[u8], functions: &[crate::FunctionInfo]) -> NativeCode<Mock> {
+        let options = &Options::default();
+        compile(&lift(code, functions, &[], options).unwrap(), options).unwrap()
+    }
+
+    fn compile_asm(src: &str, functions: &[Function]) -> NativeCode<Mock> {
+        let (code, labels) = asm(src);
+        let functions: Vec<_> = functions.iter().map(|&(name, p, r)| function(&labels, name, p, r)).collect();
+        compile_bytes(&code, &functions)
+    }
+
+    fn run(contract: &NativeCode<Mock>, gas: u64) -> End {
+        let mut end = None;
+        with_ctx(|ctx| {
+            // SAFETY: the tests need far less than a thread's native stack.
+            let gas_left = unsafe { contract.run(ctx, gas) };
+            let gas_left = if ctx.status == Status::Success { gas_left } else { 0 };
+            let stored = ctx.host.asked.iter().filter_map(|asked| match asked {
+                Asked::Sstore(address, key, value) => {
+                    assert_eq!(*address, ADDRESS);
+                    Some((key.to(), *value))
+                }
+                _ => None,
+            });
+            end = Some(End { status: ctx.status, gas_left, stored: stored.collect() });
+        });
+        end.unwrap()
+    }
+
+    fn stored(src: &str, functions: &[Function]) -> Vec<(u64, U256)> {
+        let end = run(&compile_asm(src, functions), GAS);
+        assert_eq!(end.status, Status::Success, "{src}");
+        end.stored
+    }
+
+    fn check_cost(src: &str, functions: &[Function], cost: u64) {
+        let contract = compile_asm(src, functions);
+        for left in [0, 1, GAS] {
+            assert_eq!(run(&contract, cost + left), End { status: Status::Success, gas_left: left, stored: vec![] });
+        }
+        for gas in 0..cost {
+            assert_eq!(run(&contract, gas), End { status: Status::OutOfGas, gas_left: 0, stored: vec![] }, "{gas}");
+        }
+    }
+
+    fn word(n: u64) -> U256 {
+        U256::from(n)
+    }
+
+    /// A word with four different limbs, so that a test notices if they change places.
+    fn wide(n: u64) -> U256 {
+        U256::from_limbs([n, n + 1, n + 2, n + 3])
+    }
+
+    #[test]
+    fn every_opt_level() {
+        let (code, labels) = asm("@back 0x5 @f JUMP back: 0x0 SSTORE STOP f: 0x3 MUL 0x1 SHL SWAP1 JUMP");
+        let functions = [function(&labels, "f", 1, 1)];
+        for &opt_level in crate::OptLevel::all() {
+            let options = Options { opt_level, ..Options::default() };
+            let contract = compile(&lift(&code, &functions, &[], &options).unwrap(), &options).unwrap();
+            assert_eq!(run(&contract, GAS).stored, [(0, word(30))], "{opt_level}");
+        }
+    }
+
+    #[test]
+    fn arithmetic() {
+        let high = U256::ONE << 200;
+        let minus = |n: u64| word(n).wrapping_neg();
+        let expected: [(&str, &[U256], U256); 28] = [
+            ("ADD", &[high, word(3)], high + word(3)),
+            ("MUL", &[high, word(3)], high * word(3)),
+            ("SUB", &[word(3), high], word(3).wrapping_sub(high)),
+            ("DIV", &[high, word(4)], high >> 2),
+            ("SDIV", &[minus(9), word(2)], minus(4)),
+            ("MOD", &[word(17), word(10)], word(7)),
+            ("SMOD", &[minus(17), word(10)], minus(7)),
+            ("ADDMOD", &[word(17), word(5), word(10)], word(2)),
+            ("MULMOD", &[word(17), word(5), word(10)], word(5)),
+            ("EXP", &[word(2), word(200)], high),
+            ("SIGNEXTEND", &[word(1), word(0x18000)], minus(0x8000)),
+            ("LT", &[word(3), high], word(1)),
+            ("GT", &[word(3), high], word(0)),
+            ("SLT", &[minus(3), high], word(1)),
+            ("SGT", &[minus(3), high], word(0)),
+            ("EQ", &[high, high], word(1)),
+            ("ISZERO", &[high], word(0)),
+            ("AND", &[high | word(6), high | word(3)], high | word(2)),
+            ("OR", &[high | word(6), word(3)], high | word(7)),
+            ("XOR", &[high | word(6), high | word(3)], word(5)),
+            ("NOT", &[word(5)], minus(6)),
+            ("BYTE", &[word(30), word(0x1234)], word(0x12)),
+            ("SHL", &[word(200), word(1)], high),
+            ("SHR", &[word(254), minus(1)], word(3)),
+            ("SAR", &[word(2), minus(16)], minus(4)),
+            ("CLZ", &[high], word(55)),
+            ("DUP2", &[word(7), word(9)], word(9)),
+            ("PUSH0", &[], word(0)),
+        ];
+        for (name, operands, expected) in expected {
+            let pushes: String = operands.iter().rev().map(|x| format!("0x{x:x} ")).collect();
+            let constant = format!("{pushes} {name} 0x0 SSTORE STOP");
+            assert_eq!(stored(&constant, &[]), [(0, expected)], "{name}");
+            if name.starts_with("DUP") {
+                continue;
+            }
+            // As arguments of a function, the operands are only known at run time.
+            let src = format!("@back {pushes} @f JUMP back: 0x0 SSTORE STOP f: {name} SWAP1 JUMP");
+            assert_eq!(stored(&src, &[("f", operands.len() as u16, 1)]), [(0, expected)], "{name} at run time");
+        }
+    }
+
+    #[test]
+    fn evm_stack_instructions() {
+        let src = "0x1 0x2 0x3 0x4 SWAP2 DUP4 POP SWAP3 0x0 SSTORE 0x1 SSTORE 0x2 SSTORE 0x3 SSTORE PC 0x4 SSTORE STOP";
+        assert_eq!(stored(src, &[]), [(0, word(1)), (1, word(3)), (2, word(4)), (3, word(2)), (4, word(24))]);
+    }
+
+    #[test]
+    fn state_goes_through_the_host() {
+        let contract = compile_asm("0x5 SLOAD 0x6 SSTORE STOP", &[]);
+        with_ctx(|ctx| {
+            // SAFETY: the contract makes no internal calls.
+            unsafe { contract.run(ctx, GAS) };
+            assert_eq!(ctx.host.asked, [Asked::Sload(ADDRESS, word(5)), Asked::Sstore(ADDRESS, word(6), ANSWER)]);
+        });
+    }
+
+    #[test]
+    fn iszero_of_a_flag() {
+        let src = "0x2 0x1 LT ISZERO 0x0 SSTORE 0x1 0x2 LT ISZERO 0x1 SSTORE STOP";
+        assert_eq!(stored(src, &[]), [(0, word(0)), (1, word(1))]);
+    }
+
+    #[test]
+    fn ways_to_end() {
+        let end = |code: &[u8]| run(&compile_bytes(code, &[]), 100);
+        let halt = |status| End { status, gas_left: 0, stored: vec![] };
+        assert_eq!(end(&[]), End { status: Status::Success, gas_left: 100, stored: vec![] });
+        assert_eq!(end(&asm("0x1 STOP").0), End { status: Status::Success, gas_left: 97, stored: vec![] });
+        assert_eq!(end(&asm("0x1 INVALID").0), halt(Status::InvalidOpcode));
+        assert_eq!(end(&[opcode::PUSH0, 0x0c]), halt(Status::InvalidOpcode));
+        // The helper runs out of gas.
+        let store_twice = compile_asm("0x1 0x0 SSTORE 0x1 0x1 SSTORE STOP", &[]);
+        let both = vec![(0, word(1)), (1, word(1))];
+        assert_eq!(run(&store_twice, 40_012), End { status: Status::Success, gas_left: 0, stored: both.clone() });
+        assert_eq!(run(&store_twice, 40_011), End { status: Status::OutOfGas, gas_left: 0, stored: both });
+    }
+
+    #[test]
+    fn branches() {
+        let src = |condition: &str| {
+            format!(
+                "@back {condition} @f JUMP back: 0x0 SSTORE STOP
+                 f: @one JUMPI 0x2 SWAP1 JUMP one: 0x1 SWAP1 JUMP"
+            )
+        };
+        assert_eq!(stored(&src("0x0"), &[("f", 1, 1)]), [(0, word(2))]);
+        for bit in [0, 8, 64, 128, 192, 255] {
+            let condition = format!("0x{:x}", U256::ONE << bit);
+            assert_eq!(stored(&src(&condition), &[("f", 1, 1)]), [(0, word(1))], "{condition}");
+        }
+        for (comparison, expected) in [("0x2 0x1 LT", 1), ("0x1 0x2 LT", 2), ("0x2 0x1 LT ISZERO", 2)] {
+            let src = format!("{comparison} @one JUMPI 0x2 0x0 SSTORE STOP one: 0x1 0x0 SSTORE STOP");
+            assert_eq!(stored(&src, &[]), [(0, word(expected))], "{comparison}");
+        }
+    }
+
+    #[test]
+    fn a_loop_can_swap_slots() {
+        // The two lowest slots change places in each of the rounds, so each needs the other's old value.
+        let (a, b) = (wide(10), wide(20));
+        for (rounds, expected) in [(1, [a, b]), (2, [b, a]), (3, [a, b])] {
+            let src = format!(
+                "0x{a:x} 0x{b:x} 0x{rounds} loop: SWAP2 SWAP1 SWAP2 0x1 SWAP1 SUB DUP1 @loop JUMPI
+                 POP 0x0 SSTORE 0x1 SSTORE STOP"
+            );
+            assert_eq!(stored(&src, &[]), [(0, expected[0]), (1, expected[1])], "{rounds}");
+        }
+    }
+
+    #[test]
+    fn slots_that_differ_between_the_ways_to_a_block() {
+        // 7 or a flag, depending on the argument. The constant 5 below is the same on both ways.
+        let src = |n| {
+            format!(
+                "@back 0x{n} @f JUMP back: 0x0 SSTORE 0x1 SSTORE STOP
+                 f: 0x5 SWAP2 SWAP1 @other JUMPI 0x7 @join JUMP other: 0x2 0x1 LT join: SWAP1 JUMP"
+            )
+        };
+        for (n, expected) in [(0, 7), (1, 1)] {
+            assert_eq!(stored(&src(n), &[("f", 1, 2)]), [(0, word(expected)), (1, word(5))]);
+        }
+    }
+
+    #[test]
+    fn slots_that_only_one_side_of_a_branch_needs() {
+        // `both` is reached with 5 and with 6, and the other side of the branch in `first` only with 5.
+        for (sides, expected) in [
+            ("@both JUMPI 0x10 ADD SWAP1 JUMP both: 0x20 ADD SWAP1 JUMP", [0x15, 0x25]),
+            ("@five JUMPI both: 0x20 ADD SWAP1 JUMP five: 0x10 ADD SWAP1 JUMP", [0x25, 0x15]),
+        ] {
+            for (goes_to_first, condition, expected) in [(1, 0, expected[0]), (1, 1, expected[1]), (0, 0, 0x26)] {
+                let src = format!(
+                    "@back 0x{condition} 0x{goes_to_first} @f JUMP back: 0x0 SSTORE STOP
+                     f: @first JUMPI POP 0x6 @both JUMP first: 0x5 SWAP1 {sides}"
+                );
+                assert_eq!(stored(&src, &[("f", 2, 1)]), [(0, word(expected))]);
+            }
+        }
+    }
+
+    #[test]
+    fn positions_as_data() {
+        // The PUSH2 is at 0, so `next` is at 3.
+        assert_eq!(stored("@next next: 0x0 SSTORE STOP", &[]), [(0, word(3))]);
+    }
+
+    #[test]
+    fn arguments_and_results() {
+        // f(x, y) returns x, y, and then 0x10, 0x11 and so on.
+        let (x, y) = (wide(10), wide(20));
+        for results in 0..=6u16 {
+            let more: String = (2..results).map(|i| format!("0x1{} SWAP1 ", i - 2)).collect();
+            let body = match results {
+                0 => "POP POP".to_string(),
+                1 => "SWAP2 SWAP1 POP".to_string(),
+                _ => format!("SWAP2 {more}"),
+            };
+            let stores: String = (0..results).map(|i| format!("0x{i} SSTORE ")).collect();
+            let src = format!("0x99 @back 0x{y:x} 0x{x:x} @f JUMP back: {stores} 0x9 SSTORE STOP f: {body} JUMP");
+            let returned = [vec![x, y], (0x10..0x14).map(word).collect()].concat();
+            let from_the_top = returned[..results as usize].iter().rev();
+            let mut expected: Vec<_> = from_the_top.enumerate().map(|(i, x)| (i as u64, *x)).collect();
+            expected.push((9, word(0x99)));
+            assert_eq!(stored(&src, &[("f", 2, results)]), expected, "{results}");
+        }
+    }
+
+    #[test]
+    fn functions_end_the_contract() {
+        for results in 0..=4 {
+            let pushes = "0x1 SWAP1 ".repeat(results);
+            let pops = "POP ".repeat(results);
+            for (end, status) in [("STOP", Status::Success), ("INVALID", Status::InvalidOpcode)] {
+                // g ends the contract if its argument is not 0, two calls deep.
+                let src = format!(
+                    "@back 0x1 @f JUMP back: {pops} 0x1 0x0 SSTORE STOP
+                     f: @back2 SWAP1 @g JUMP back2: {pops} {pushes} JUMP
+                     g: @end JUMPI {pushes} JUMP end: {end}"
+                );
+                let end = run(&compile_asm(&src, &[("f", 1, results as u16), ("g", 1, results as u16)]), 100);
+                // 17 to call f, 18 there, 14 in g and 1 for the last JUMPDEST.
+                let gas_left = if status == Status::Success { 100 - 50 } else { 0 };
+                assert_eq!(end, End { status, gas_left, stored: vec![] }, "{results}");
+            }
+        }
+    }
+
+    #[test]
+    fn tail_calls() {
+        for results in 1..=4u16 {
+            let more: String = (1..results).map(|i| format!("0x{i} SWAP1 ")).collect();
+            let stores: String = (0..results).map(|i| format!("0x{i} SSTORE ")).collect();
+            let src = format!(
+                "@back 0x7 @f JUMP back: {stores} STOP
+                 f: 0x1 ADD @g JUMP
+                 g: SWAP1 {more} JUMP"
+            );
+            let mut expected: Vec<_> = (1..results as u64).rev().map(word).chain([word(8)]).collect();
+            let expected: Vec<_> = expected.drain(..).enumerate().map(|(i, x)| (i as u64, x)).collect();
+            assert_eq!(stored(&src, &[("f", 1, results), ("g", 1, results)]), expected, "{results}");
+        }
+    }
+
+    #[test]
+    fn functions_that_never_return() {
+        // The first call gives no return address, the second does.
+        for call in ["0x7 @f JUMP", "0x5 @back 0x7 @f JUMP back: STOP"] {
+            for results in [0, 1, 4] {
+                assert_eq!(stored(&format!("{call} f: 0x0 SSTORE STOP"), &[("f", 1, results)]), [(0, word(7))]);
+            }
+        }
+    }
+
+    #[test]
+    fn recursion() {
+        let src = "@back 0x5 @f JUMP back: 0x0 SSTORE STOP
+                   f: DUP1 @more JUMPI POP 0x1 SWAP1 JUMP
+                   more: @back2 0x1 DUP3 SUB @f JUMP back2: MUL SWAP1 JUMP";
+        assert_eq!(stored(src, &[("f", 1, 1)]), [(0, word(120))]);
+    }
+
+    #[test]
+    fn costs() {
+        check_cost("STOP", &[], 0);
+        check_cost("0x1 0x2 MUL POP STOP", &[], 13);
+        check_cost("0x5 loop: 0x1 SWAP1 SUB DUP1 @loop JUMPI STOP", &[], 3 + 5 * 26);
+        // 10 and 50 for each byte of the exponent, which the helper charges.
+        check_cost("0x100 0x2 EXP POP STOP", &[], 6 + 10 + 2 * 50 + 2);
+        // The caller pays 14 and then 1, f 15 for itself and g 9.
+        check_cost(
+            "@back @f JUMP back: STOP f: @back2 @g JUMP back2: JUMP g: JUMP",
+            &[("f", 0, 0), ("g", 0, 0)],
+            14 + 1 + 15 + 9 + 9,
+        );
+        // A tail call: f pays 12.
+        check_cost("@back @f JUMP back: STOP f: @g JUMP g: JUMP", &[("f", 0, 0), ("g", 0, 0)], 14 + 1 + 12 + 9);
+        // The function never returns.
+        check_cost("0x7 @f JUMP f: POP STOP", &[("f", 1, 0)], 14 + 3);
+    }
+
+    #[test]
+    fn gas_instruction() {
+        assert_eq!(stored("GAS 0x7 POP GAS 0x0 SSTORE 0x1 SSTORE STOP", &[]), [(0, word(GAS - 9)), (1, word(GAS - 2))]);
+        // In a function, and after it has returned. `results` decides where the gas left is returned.
+        for results in 0..=3 {
+            let pops = "POP ".repeat(results);
+            let pushes = "0x1 SWAP1 ".repeat(results);
+            let src = format!(
+                "@back @f JUMP back: GAS 0x0 SSTORE {pops} STOP
+                 f: GAS 0x1 SSTORE {pushes} JUMP"
+            );
+            let inside = GAS - 14 - 3;
+            let after = inside - 3 - 20_000 - 6 * results as u64 - 8 - 3;
+            assert_eq!(stored(&src, &[("f", 0, results as u16)]), [(1, word(inside)), (0, word(after))], "{results}");
+        }
+    }
+
+    #[test]
+    fn evm_stack_limit_without_recursion() {
+        for (pushes, status) in [(1023, Status::Success), (1024, Status::EvmStackOverflow)] {
+            // GAS ends a gas segment, and each of them checks the limit.
+            for src in ["GAS ".to_string() + &"PUSH0 ".repeat(pushes), "PUSH0 ".repeat(pushes) + "GAS "] {
+                assert_eq!(run(&compile_asm(&(src + "STOP"), &[]), GAS).status, status);
+            }
+        }
+    }
+
+    #[test]
+    fn evm_stack_limit_without_a_return_address() {
+        // f never returns and gets no return address, so its argument is the lowest slot.
+        for (pushes, status) in [(1023, Status::Success), (1024, Status::EvmStackOverflow)] {
+            let pushes = "PUSH0 ".repeat(pushes);
+            let src = format!("0x2 @f JUMP f: DUP1 ISZERO @done JUMPI 0x1 SWAP1 SUB @f JUMP done: {pushes} STOP");
+            assert_eq!(run(&compile_asm(&src, &[("f", 1, 0)]), GAS).status, status);
+        }
+    }
+
+    #[test]
+    fn evm_stack_limit_in_recursion() {
+        // f(n) calls f(n - 1). Each level adds two slots, and the innermost uses four.
+        let f = "f: DUP1 ISZERO @done JUMPI @back2 0x1 DUP3 SUB @f JUMP back2: done: POP JUMP";
+        let status = |src: String| run(&compile_asm(&src, &[("f", 1, 0), ("g", 1, 0)]), GAS).status;
+        for (n, below, expected) in [
+            (510, 0, Status::Success),
+            (511, 0, Status::EvmStackOverflow),
+            (509, 2, Status::Success),
+            (509, 3, Status::EvmStackOverflow),
+        ] {
+            let push = "PUSH0 ".repeat(below);
+            let pop = "POP ".repeat(below);
+            assert_eq!(status(format!("{push} @back 0x{n:x} @f JUMP back: {pop} STOP {f} g: POP JUMP")), expected);
+            // The slots in use below f are its caller's.
+            let g = format!("g: {push} @back3 DUP{} @f JUMP back3: {pop} POP JUMP", below + 2);
+            let expected = if n + below as u64 / 2 >= 510 { Status::EvmStackOverflow } else { expected };
+            assert_eq!(status(format!("@back 0x{n:x} @g JUMP back: STOP {f} {g}")), expected);
+        }
+    }
+}

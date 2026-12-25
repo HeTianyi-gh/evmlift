@@ -12,9 +12,22 @@ pub enum Spec {
     Osaka,
 }
 
+/// `PUSH` is PUSH1 to PUSH32, `DUP` is DUP1 to DUP16, and `SWAP` is SWAP1 to SWAP16.
+#[rustfmt::skip]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Instruction {
+    STOP, ADD, MUL, SUB, DIV, SDIV, MOD, SMOD, ADDMOD, MULMOD, EXP, SIGNEXTEND, LT, GT, SLT, SGT, EQ, ISZERO, AND, OR,
+    XOR, NOT, BYTE, SHL, SHR, SAR, CLZ, KECCAK256, ADDRESS, BALANCE, ORIGIN, CALLER, CALLVALUE, CALLDATALOAD,
+    CALLDATASIZE, CALLDATACOPY, CODESIZE, CODECOPY, GASPRICE, EXTCODESIZE, EXTCODECOPY, RETURNDATASIZE,
+    RETURNDATACOPY, EXTCODEHASH, BLOCKHASH, COINBASE, TIMESTAMP, NUMBER, PREVRANDAO, GASLIMIT, CHAINID, SELFBALANCE,
+    BASEFEE, BLOBHASH, BLOBBASEFEE, POP, MLOAD, MSTORE, MSTORE8, SLOAD, SSTORE, JUMP, JUMPI, PC, MSIZE, GAS, JUMPDEST,
+    TLOAD, TSTORE, MCOPY, PUSH0, PUSH, DUP, SWAP, LOG0, LOG1, LOG2, LOG3, LOG4, CREATE, CALL, CALLCODE, RETURN,
+    DELEGATECALL, CREATE2, STATICCALL, REVERT, INVALID, SELFDESTRUCT,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct OpInfo {
-    pub name: &'static str,
+    pub instruction: Instruction,
     pub inputs: u8,
     pub outputs: u8,
     pub static_gas: u32,
@@ -24,14 +37,14 @@ pub struct OpInfo {
     pub observes_gas: bool,
 }
 
-const fn op(name: &'static str, inputs: u8, outputs: u8, static_gas: u32) -> Option<OpInfo> {
-    Some(OpInfo { name, inputs, outputs, static_gas, terminates: false, observes_gas: false })
+const fn op(instruction: Instruction, inputs: u8, outputs: u8, static_gas: u32) -> Option<OpInfo> {
+    Some(OpInfo { instruction, inputs, outputs, static_gas, terminates: false, observes_gas: false })
 }
-const fn term(name: &'static str, inputs: u8) -> Option<OpInfo> {
-    Some(OpInfo { name, inputs, outputs: 0, static_gas: 0, terminates: true, observes_gas: false })
+const fn term(instruction: Instruction, inputs: u8) -> Option<OpInfo> {
+    Some(OpInfo { instruction, inputs, outputs: 0, static_gas: 0, terminates: true, observes_gas: false })
 }
-const fn obs(name: &'static str, inputs: u8, outputs: u8, static_gas: u32) -> Option<OpInfo> {
-    Some(OpInfo { name, inputs, outputs, static_gas, terminates: false, observes_gas: true })
+const fn obs(instruction: Instruction, inputs: u8, outputs: u8, static_gas: u32) -> Option<OpInfo> {
+    Some(OpInfo { instruction, inputs, outputs, static_gas, terminates: false, observes_gas: true })
 }
 
 pub const STOP: u8 = 0x00;
@@ -50,110 +63,118 @@ pub const POP: u8 = 0x50;
 static TABLE: [Option<OpInfo>; 256] = build();
 
 const fn build() -> [Option<OpInfo>; 256] {
+    use Instruction::*;
     let mut t: [Option<OpInfo>; 256] = [None; 256];
-    t[0x00] = term("STOP", 0);
-    t[0x01] = op("ADD", 2, 1, 3);
-    t[0x02] = op("MUL", 2, 1, 5);
-    t[0x03] = op("SUB", 2, 1, 3);
-    t[0x04] = op("DIV", 2, 1, 5);
-    t[0x05] = op("SDIV", 2, 1, 5);
-    t[0x06] = op("MOD", 2, 1, 5);
-    t[0x07] = op("SMOD", 2, 1, 5);
-    t[0x08] = op("ADDMOD", 3, 1, 8);
-    t[0x09] = op("MULMOD", 3, 1, 8);
-    t[0x0a] = op("EXP", 2, 1, 10);
-    t[0x0b] = op("SIGNEXTEND", 2, 1, 5);
-    t[0x10] = op("LT", 2, 1, 3);
-    t[0x11] = op("GT", 2, 1, 3);
-    t[0x12] = op("SLT", 2, 1, 3);
-    t[0x13] = op("SGT", 2, 1, 3);
-    t[0x14] = op("EQ", 2, 1, 3);
-    t[0x15] = op("ISZERO", 1, 1, 3);
-    t[0x16] = op("AND", 2, 1, 3);
-    t[0x17] = op("OR", 2, 1, 3);
-    t[0x18] = op("XOR", 2, 1, 3);
-    t[0x19] = op("NOT", 1, 1, 3);
-    t[0x1a] = op("BYTE", 2, 1, 3);
-    t[0x1b] = op("SHL", 2, 1, 3);
-    t[0x1c] = op("SHR", 2, 1, 3);
-    t[0x1d] = op("SAR", 2, 1, 3);
-    t[0x1e] = op("CLZ", 1, 1, 5); // Osaka (EIP-7939); rejected for earlier specs
-    t[0x20] = op("KECCAK256", 2, 1, 30);
-    t[0x30] = op("ADDRESS", 0, 1, 2);
-    t[0x31] = op("BALANCE", 1, 1, 0);
-    t[0x32] = op("ORIGIN", 0, 1, 2);
-    t[0x33] = op("CALLER", 0, 1, 2);
-    t[0x34] = op("CALLVALUE", 0, 1, 2);
-    t[0x35] = op("CALLDATALOAD", 1, 1, 3);
-    t[0x36] = op("CALLDATASIZE", 0, 1, 2);
-    t[0x37] = op("CALLDATACOPY", 3, 0, 3);
-    t[0x38] = op("CODESIZE", 0, 1, 2);
-    t[0x39] = op("CODECOPY", 3, 0, 3);
-    t[0x3a] = op("GASPRICE", 0, 1, 2);
-    t[0x3b] = op("EXTCODESIZE", 1, 1, 0);
-    t[0x3c] = op("EXTCODECOPY", 4, 0, 0);
-    t[0x3d] = op("RETURNDATASIZE", 0, 1, 2);
-    t[0x3e] = op("RETURNDATACOPY", 3, 0, 3);
-    t[0x3f] = op("EXTCODEHASH", 1, 1, 0);
-    t[0x40] = op("BLOCKHASH", 1, 1, 20);
-    t[0x41] = op("COINBASE", 0, 1, 2);
-    t[0x42] = op("TIMESTAMP", 0, 1, 2);
-    t[0x43] = op("NUMBER", 0, 1, 2);
-    t[0x44] = op("PREVRANDAO", 0, 1, 2);
-    t[0x45] = op("GASLIMIT", 0, 1, 2);
-    t[0x46] = op("CHAINID", 0, 1, 2);
-    t[0x47] = op("SELFBALANCE", 0, 1, 5);
-    t[0x48] = op("BASEFEE", 0, 1, 2);
-    t[0x49] = op("BLOBHASH", 1, 1, 3);
-    t[0x4a] = op("BLOBBASEFEE", 0, 1, 2);
-    t[0x50] = op("POP", 1, 0, 2);
-    t[0x51] = op("MLOAD", 1, 1, 3);
-    t[0x52] = op("MSTORE", 2, 0, 3);
-    t[0x53] = op("MSTORE8", 2, 0, 3);
-    t[0x54] = op("SLOAD", 1, 1, 0);
-    t[0x55] = obs("SSTORE", 2, 0, 0); // EIP-2200 sentry reads gasleft
-    t[0x56] = op("JUMP", 1, 0, 8);
-    t[0x57] = op("JUMPI", 2, 0, 10);
-    t[0x58] = op("PC", 0, 1, 2);
-    t[0x59] = op("MSIZE", 0, 1, 2);
-    t[0x5a] = obs("GAS", 0, 1, 2);
-    t[0x5b] = op("JUMPDEST", 0, 0, 1);
-    t[0x5c] = op("TLOAD", 1, 1, 100);
-    t[0x5d] = op("TSTORE", 2, 0, 100);
-    t[0x5e] = op("MCOPY", 3, 0, 3);
-    t[0x5f] = op("PUSH0", 0, 1, 2);
+    t[0x00] = term(STOP, 0);
+    t[0x01] = op(ADD, 2, 1, 3);
+    t[0x02] = op(MUL, 2, 1, 5);
+    t[0x03] = op(SUB, 2, 1, 3);
+    t[0x04] = op(DIV, 2, 1, 5);
+    t[0x05] = op(SDIV, 2, 1, 5);
+    t[0x06] = op(MOD, 2, 1, 5);
+    t[0x07] = op(SMOD, 2, 1, 5);
+    t[0x08] = op(ADDMOD, 3, 1, 8);
+    t[0x09] = op(MULMOD, 3, 1, 8);
+    t[0x0a] = op(EXP, 2, 1, 10);
+    t[0x0b] = op(SIGNEXTEND, 2, 1, 5);
+    t[0x10] = op(LT, 2, 1, 3);
+    t[0x11] = op(GT, 2, 1, 3);
+    t[0x12] = op(SLT, 2, 1, 3);
+    t[0x13] = op(SGT, 2, 1, 3);
+    t[0x14] = op(EQ, 2, 1, 3);
+    t[0x15] = op(ISZERO, 1, 1, 3);
+    t[0x16] = op(AND, 2, 1, 3);
+    t[0x17] = op(OR, 2, 1, 3);
+    t[0x18] = op(XOR, 2, 1, 3);
+    t[0x19] = op(NOT, 1, 1, 3);
+    t[0x1a] = op(BYTE, 2, 1, 3);
+    t[0x1b] = op(SHL, 2, 1, 3);
+    t[0x1c] = op(SHR, 2, 1, 3);
+    t[0x1d] = op(SAR, 2, 1, 3);
+    t[0x1e] = op(CLZ, 1, 1, 5); // Osaka (EIP-7939); rejected for earlier specs
+    t[0x20] = op(KECCAK256, 2, 1, 30);
+    t[0x30] = op(ADDRESS, 0, 1, 2);
+    t[0x31] = op(BALANCE, 1, 1, 0);
+    t[0x32] = op(ORIGIN, 0, 1, 2);
+    t[0x33] = op(CALLER, 0, 1, 2);
+    t[0x34] = op(CALLVALUE, 0, 1, 2);
+    t[0x35] = op(CALLDATALOAD, 1, 1, 3);
+    t[0x36] = op(CALLDATASIZE, 0, 1, 2);
+    t[0x37] = op(CALLDATACOPY, 3, 0, 3);
+    t[0x38] = op(CODESIZE, 0, 1, 2);
+    t[0x39] = op(CODECOPY, 3, 0, 3);
+    t[0x3a] = op(GASPRICE, 0, 1, 2);
+    t[0x3b] = op(EXTCODESIZE, 1, 1, 0);
+    t[0x3c] = op(EXTCODECOPY, 4, 0, 0);
+    t[0x3d] = op(RETURNDATASIZE, 0, 1, 2);
+    t[0x3e] = op(RETURNDATACOPY, 3, 0, 3);
+    t[0x3f] = op(EXTCODEHASH, 1, 1, 0);
+    t[0x40] = op(BLOCKHASH, 1, 1, 20);
+    t[0x41] = op(COINBASE, 0, 1, 2);
+    t[0x42] = op(TIMESTAMP, 0, 1, 2);
+    t[0x43] = op(NUMBER, 0, 1, 2);
+    t[0x44] = op(PREVRANDAO, 0, 1, 2);
+    t[0x45] = op(GASLIMIT, 0, 1, 2);
+    t[0x46] = op(CHAINID, 0, 1, 2);
+    t[0x47] = op(SELFBALANCE, 0, 1, 5);
+    t[0x48] = op(BASEFEE, 0, 1, 2);
+    t[0x49] = op(BLOBHASH, 1, 1, 3);
+    t[0x4a] = op(BLOBBASEFEE, 0, 1, 2);
+    t[0x50] = op(POP, 1, 0, 2);
+    t[0x51] = op(MLOAD, 1, 1, 3);
+    t[0x52] = op(MSTORE, 2, 0, 3);
+    t[0x53] = op(MSTORE8, 2, 0, 3);
+    t[0x54] = op(SLOAD, 1, 1, 0);
+    t[0x55] = obs(SSTORE, 2, 0, 0); // EIP-2200 sentry reads gasleft
+    t[0x56] = op(JUMP, 1, 0, 8);
+    t[0x57] = op(JUMPI, 2, 0, 10);
+    t[0x58] = op(PC, 0, 1, 2);
+    t[0x59] = op(MSIZE, 0, 1, 2);
+    t[0x5a] = obs(GAS, 0, 1, 2);
+    t[0x5b] = op(JUMPDEST, 0, 0, 1);
+    t[0x5c] = op(TLOAD, 1, 1, 100);
+    t[0x5d] = op(TSTORE, 2, 0, 100);
+    t[0x5e] = op(MCOPY, 3, 0, 3);
+    t[0x5f] = op(PUSH0, 0, 1, 2);
     let mut i = 0x60;
     while i <= 0x7f {
-        t[i] = op("PUSH", 0, 1, 3);
+        t[i] = op(PUSH, 0, 1, 3);
         i += 1;
     }
     let mut i = 0x80;
     while i <= 0x8f {
         let n = (i - 0x7f) as u8;
-        t[i] = op("DUP", n, n + 1, 3);
+        t[i] = op(DUP, n, n + 1, 3);
         i += 1;
     }
     let mut i = 0x90;
     while i <= 0x9f {
         let n = (i - 0x8f) as u8;
-        t[i] = op("SWAP", n + 1, n + 1, 3);
+        t[i] = op(SWAP, n + 1, n + 1, 3);
         i += 1;
     }
-    t[0xa0] = op("LOG0", 2, 0, 375);
-    t[0xa1] = op("LOG1", 3, 0, 750);
-    t[0xa2] = op("LOG2", 4, 0, 1125);
-    t[0xa3] = op("LOG3", 5, 0, 1500);
-    t[0xa4] = op("LOG4", 6, 0, 1875);
-    t[0xf0] = obs("CREATE", 3, 1, 32000);
-    t[0xf1] = obs("CALL", 7, 1, 0);
-    t[0xf2] = obs("CALLCODE", 7, 1, 0);
-    t[0xf3] = term("RETURN", 2);
-    t[0xf4] = obs("DELEGATECALL", 6, 1, 0);
-    t[0xf5] = obs("CREATE2", 4, 1, 32000);
-    t[0xfa] = obs("STATICCALL", 6, 1, 0);
-    t[0xfd] = term("REVERT", 2);
-    t[0xfe] = term("INVALID", 0);
-    t[0xff] = Some(OpInfo { name: "SELFDESTRUCT", inputs: 1, outputs: 0, static_gas: 5000, terminates: true, observes_gas: false });
+    t[0xa0] = op(LOG0, 2, 0, 375);
+    t[0xa1] = op(LOG1, 3, 0, 750);
+    t[0xa2] = op(LOG2, 4, 0, 1125);
+    t[0xa3] = op(LOG3, 5, 0, 1500);
+    t[0xa4] = op(LOG4, 6, 0, 1875);
+    t[0xf0] = obs(CREATE, 3, 1, 32000);
+    t[0xf1] = obs(CALL, 7, 1, 0);
+    t[0xf2] = obs(CALLCODE, 7, 1, 0);
+    t[0xf3] = term(RETURN, 2);
+    t[0xf4] = obs(DELEGATECALL, 6, 1, 0);
+    t[0xf5] = obs(CREATE2, 4, 1, 32000);
+    t[0xfa] = obs(STATICCALL, 6, 1, 0);
+    t[0xfd] = term(REVERT, 2);
+    t[0xfe] = term(INVALID, 0);
+    t[0xff] = Some(OpInfo {
+        instruction: SELFDESTRUCT,
+        inputs: 1,
+        outputs: 0,
+        static_gas: 5000,
+        terminates: true,
+        observes_gas: false,
+    });
     t
 }
 

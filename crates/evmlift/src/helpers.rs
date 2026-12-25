@@ -8,16 +8,19 @@
 
 use crate::host::{Address, CallKind, CallRequest, CallResult, CreateRequest, Host, Outcome, Stored};
 use crate::memory::CallMemory;
+use crate::opcode::Instruction;
 use ruint::aliases::U256;
 use std::ops::Range;
 use tiny_keccak::{Hasher, Keccak};
 
-/// Whether a contract goes on, or why it ends other than by its own choice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
 pub enum Status {
     Running,
+    Success,
     OutOfGas,
+    EvmStackOverflow,
+    InvalidOpcode,
     /// A change of state in a static call.
     StaticViolation,
     /// `RETURNDATACOPY` beyond the end.
@@ -29,8 +32,11 @@ pub enum Status {
 }
 
 /// What a running contract call consists of, besides the values that generated code holds itself.
+#[repr(C)] // so that the host's type does not change the layout
 pub struct Ctx<'a, H> {
     pub status: Status,
+    /// Where a lifted function returns the gas left if its results take all registers.
+    pub gas_left: u64,
     pub host: &'a mut H,
     pub memory: CallMemory<'a>,
     /// Whose storage and balance the contract uses.
@@ -550,8 +556,41 @@ pub extern "C-unwind" fn calldataload<H: Host>(ctx: &mut Ctx<H>, a: &mut [U256; 
     a[0] = U256::from_be_bytes(word);
 }
 
+pub struct Helper {
+    pub instruction: Instruction,
+    pub address: *const u8,
+    pub operands: usize,
+    /// Takes `Ctx` and the gas left, and returns the gas left. It may end the contract.
+    pub takes_gas: bool,
+}
+
+pub fn table<H: Host>() -> Vec<Helper> {
+    // The types make sure that `operands` and `takes_gas` are those of the helper.
+    fn pure<const N: usize>(instruction: Instruction, f: extern "C-unwind" fn(&mut [U256; N])) -> Helper {
+        Helper { instruction, address: f as *const u8, operands: N, takes_gas: false }
+    }
+    fn with_gas<H, const N: usize>(
+        instruction: Instruction,
+        f: extern "C-unwind" fn(&mut Ctx<H>, u64, &mut [U256; N]) -> u64,
+    ) -> Helper {
+        Helper { instruction, address: f as *const u8, operands: N, takes_gas: true }
+    }
+    vec![
+        pure(Instruction::DIV, div),
+        pure(Instruction::SDIV, sdiv),
+        pure(Instruction::MOD, rem),
+        pure(Instruction::SMOD, smod),
+        pure(Instruction::ADDMOD, addmod),
+        pure(Instruction::MULMOD, mulmod),
+        pure(Instruction::SIGNEXTEND, signextend),
+        with_gas(Instruction::EXP, exp::<H>),
+        with_gas(Instruction::SLOAD, sload::<H>),
+        with_gas(Instruction::SSTORE, sstore::<H>),
+    ]
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::EvmMemory;
     use crate::host::*;
@@ -560,7 +599,7 @@ mod tests {
     // The mock host.
 
     #[derive(Clone, Debug, PartialEq)]
-    enum Asked {
+    pub(crate) enum Asked {
         Sload(Address, U256),
         Sstore(Address, U256, U256),
         Tload(Address, U256),
@@ -582,7 +621,7 @@ mod tests {
     }
 
     /// Gives the answers it was set up with, and records what it was asked.
-    struct Mock {
+    pub(crate) struct Mock {
         is_cold: bool,
         /// `had_value` and `target_exists` of `Destroyed`.
         destroyed: (bool, bool),
@@ -595,11 +634,11 @@ mod tests {
         created: Option<Address>,
         /// Index of the question that the host fails to answer.
         fails_at: Option<usize>,
-        asked: Vec<Asked>,
+        pub(crate) asked: Vec<Asked>,
     }
 
     /// The value of everything that is read, except code sizes and code.
-    const ANSWER: U256 = U256::from_limbs([1, 2, 3, 4]);
+    pub(crate) const ANSWER: U256 = U256::from_limbs([1, 2, 3, 4]);
     const CODE_SIZE: u64 = 0xc0de;
     const CODE_BYTE: u8 = 0xc0;
 
@@ -673,7 +712,7 @@ mod tests {
     const GAS: u64 = 1_000_000;
     /// Words in the region for EVM memory.
     const REGION: usize = 64;
-    const ADDRESS: Address = [0xad; 20];
+    pub(crate) const ADDRESS: Address = [0xad; 20];
     const CALLER: Address = [0xca; 20];
 
     const NONE: U256 = U256::ZERO;
@@ -691,7 +730,7 @@ mod tests {
         U256::from(n)
     }
 
-    fn with_ctx(f: impl FnOnce(&mut Ctx<Mock>)) {
+    pub(crate) fn with_ctx(f: impl FnOnce(&mut Ctx<Mock>)) {
         let mut region = vec![0xff; 32 * (REGION + 1)];
         let aligned = region.as_ptr().align_offset(32);
         let memory = EvmMemory::new(&mut region[aligned..][..32 * REGION]);
@@ -707,6 +746,7 @@ mod tests {
         };
         f(&mut Ctx {
             status: Status::Running,
+            gas_left: 0,
             host,
             memory: memory.start_call(),
             address: ADDRESS,

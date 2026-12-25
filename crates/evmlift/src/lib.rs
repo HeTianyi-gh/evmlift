@@ -14,6 +14,8 @@ pub mod analysis;
 #[doc(hidden)]
 pub mod clif;
 #[doc(hidden)]
+pub mod codegen;
+#[doc(hidden)]
 pub mod helpers;
 pub mod host;
 #[doc(hidden)]
@@ -27,6 +29,7 @@ pub mod opcode;
 #[doc(hidden)]
 pub mod solc;
 
+pub use cranelift_codegen::settings::OptLevel;
 pub use lift::{DeployValue, FunctionInfo, Issue, Issues};
 pub use memory::EvmMemory;
 pub use opcode::Spec;
@@ -37,10 +40,11 @@ pub struct Options {
     /// EVM stack slots tracked per contract, summed over the entries of all block copies, plus one for each copy. A
     /// contract that needs more is refused, which bounds the compiler's time and memory on hostile code.
     pub max_tracked_evm_stack_slots: usize,
+    pub opt_level: OptLevel,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { spec: Spec::Osaka, max_tracked_evm_stack_slots: 65536 }
+        Options { spec: Spec::Osaka, max_tracked_evm_stack_slots: 65536, opt_level: OptLevel::Speed }
     }
 }

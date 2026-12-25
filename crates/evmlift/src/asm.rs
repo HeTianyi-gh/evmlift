@@ -36,7 +36,7 @@ fn op(name: &str) -> u8 {
             return first + n.parse::<u8>().unwrap() - 1;
         }
     }
-    let is = |&op: &u8| opcode::info(op, Spec::Osaka).is_some_and(|i| i.name == name);
+    let is = |&op: &u8| opcode::info(op, Spec::Osaka).is_some_and(|i| format!("{:?}", i.instruction) == name);
     (0..=255).find(is).unwrap_or_else(|| panic!("unknown opcode {name}"))
 }
 

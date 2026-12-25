@@ -50,8 +50,8 @@ program.call(&mut host, &memory, &frame);
 ```
 
 `compile` runs solc, verifies, lifts and generates code. It requires `viaIR` in the compiler settings, and fails with
-*not liftable* if the verifier rejects the contract; the embedder then uses its interpreter. `options` holds the fork
-and the resource limits.
+*not liftable* if the verifier rejects the contract; the embedder then uses its interpreter. `options` holds the fork,
+the resource limits and the optimization level.
 
 **Deploy-time values** are immutables and library addresses. solc leaves placeholders for them in the bytecode, filled
 in at or before deployment, and reports their positions. They are inputs to the native code, so one artifact serves
