@@ -12,6 +12,8 @@ mod asm;
 #[doc(hidden)]
 pub mod analysis;
 #[doc(hidden)]
+pub mod clif;
+#[doc(hidden)]
 pub mod helpers;
 pub mod host;
 #[doc(hidden)]
