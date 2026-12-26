@@ -4,10 +4,11 @@
 //! `Ctx::status`, which the caller checks, and the gas it returns means nothing. Operands, topmost first, are passed in
 //! an array, where the result replaces the first.
 //!
-//! The host may panic: "C-unwind" lets a panic pass through where generated code supports that.
+//! The host may panic: "C-unwind" lets a panic pass through.
 
 use crate::host::{Address, CallKind, CallRequest, CallResult, CreateRequest, Env, Host, Outcome, Stored};
 use crate::memory::CallMemory;
+use crate::native_stack::native_stack_left;
 use crate::opcode::Instruction;
 use ruint::aliases::U256;
 use std::marker::PhantomData;
@@ -80,6 +81,8 @@ pub struct Ctx<'a, H> {
     pub returndata: Vec<u8>,
     /// Where `RETURN` or `REVERT` found the output in EVM memory.
     pub output: Range<usize>,
+    /// How much native stack must be free when a function checks it. `NativeCode::run` sets it.
+    pub required_native_stack: usize,
 }
 
 impl<H> Ctx<'_, H> {
@@ -367,6 +370,11 @@ helpers! {
         grow(&mut ctx.memory, gas, end)
     }
 
+    /// Ends the contract if less than `required` bytes of native stack are left.
+    fn check_native_stack(_, _, required: u64) {
+        if native_stack_left() < required as usize { Err(Status::InternalError) } else { Ok(()) }
+    }
+
     fn keccak256(ctx, gas, a: 2) {
         charge(gas, 6 * words(to_u64(a[1])?))?;
         let data = operand(&mut ctx.memory, gas, a[0], a[1])?;
@@ -595,8 +603,21 @@ helpers! {
     }
 }
 
+/// What generated code calls a helper for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Purpose {
+    Instruction(Instruction),
+    NativeStackCheck,
+}
+
+impl From<Instruction> for Purpose {
+    fn from(instruction: Instruction) -> Purpose {
+        Purpose::Instruction(instruction)
+    }
+}
+
 pub struct Helper {
-    pub instruction: Instruction,
+    pub purpose: Purpose,
     pub address: *const u8,
     /// Words that the last argument points to: the operands, or one for the result if there are none. Zero if the last
     /// argument is a number.
@@ -606,29 +627,28 @@ pub struct Helper {
     pub takes_gas: bool,
 }
 
-/// The helper that each instruction uses.
 pub fn table<H: Host>() -> Vec<Helper> {
     // The types make sure that a `Helper` describes its function.
     fn pure<const N: usize>(instruction: Instruction, f: extern "C-unwind" fn(&mut [U256; N])) -> Helper {
-        Helper { instruction, address: f as *const u8, words: N, takes_ctx: false, takes_gas: false }
+        Helper { purpose: instruction.into(), address: f as *const u8, words: N, takes_ctx: false, takes_gas: false }
     }
     fn with_ctx<H, const N: usize>(
         instruction: Instruction,
         f: extern "C-unwind" fn(&mut Ctx<H>, &mut [U256; N]),
     ) -> Helper {
-        Helper { instruction, address: f as *const u8, words: N, takes_ctx: true, takes_gas: false }
+        Helper { purpose: instruction.into(), address: f as *const u8, words: N, takes_ctx: true, takes_gas: false }
     }
     fn with_gas<H, const N: usize>(
         instruction: Instruction,
         f: extern "C-unwind" fn(&mut Ctx<H>, u64, &mut [U256; N]) -> u64,
     ) -> Helper {
-        Helper { instruction, address: f as *const u8, words: N, takes_ctx: true, takes_gas: true }
+        Helper { purpose: instruction.into(), address: f as *const u8, words: N, takes_ctx: true, takes_gas: true }
     }
     fn with_gas_and_number<H>(
-        instruction: Instruction,
+        purpose: impl Into<Purpose>,
         f: extern "C-unwind" fn(&mut Ctx<H>, u64, u64) -> u64,
     ) -> Helper {
-        Helper { instruction, address: f as *const u8, words: 0, takes_ctx: true, takes_gas: true }
+        Helper { purpose: purpose.into(), address: f as *const u8, words: 0, takes_ctx: true, takes_gas: true }
     }
     vec![
         pure(Instruction::DIV, div),
@@ -643,6 +663,7 @@ pub fn table<H: Host>() -> Vec<Helper> {
         with_gas_and_number(Instruction::MLOAD, grow_memory::<H>),
         with_gas_and_number(Instruction::MSTORE, grow_memory::<H>),
         with_gas_and_number(Instruction::MSTORE8, grow_memory::<H>),
+        with_gas_and_number(Purpose::NativeStackCheck, check_native_stack::<H>),
         with_gas(Instruction::EXP, exp::<H>),
         with_gas(Instruction::SLOAD, sload::<H>),
         with_gas(Instruction::SSTORE, sstore::<H>),
@@ -720,6 +741,10 @@ pub(crate) mod tests {
         pub(crate) created: Option<Address>,
         /// Index of the question that the host fails to answer.
         pub(crate) fails_at: Option<usize>,
+        /// Then it panics instead.
+        pub(crate) panics: bool,
+        /// Least native stack left when asked.
+        pub(crate) native_stack: usize,
         pub(crate) asked: Vec<Asked>,
     }
 
@@ -731,7 +756,14 @@ pub(crate) mod tests {
     impl Mock {
         fn answer<T>(&mut self, asked: Asked, answer: T) -> Option<T> {
             self.asked.push(asked);
-            (self.fails_at != Some(self.asked.len() - 1)).then_some(answer)
+            self.native_stack = self.native_stack.min(native_stack_left());
+            if self.fails_at != Some(self.asked.len() - 1) {
+                return Some(answer);
+            }
+            if self.panics {
+                std::panic::resume_unwind(Box::new("the host panics")); // prints nothing, unlike `panic!`
+            }
+            None
         }
     }
 
@@ -826,6 +858,8 @@ pub(crate) mod tests {
             result: CallResult { outcome: Outcome::Success, gas_left: 0, refund: 0, output: Vec::new() },
             created: None,
             fails_at: None,
+            panics: false,
+            native_stack: usize::MAX,
             asked: Vec::new(),
         };
         f(&mut Ctx {
@@ -844,6 +878,7 @@ pub(crate) mod tests {
             deploy_values: [][..].into(),
             returndata: Vec::new(),
             output: 0..0,
+            required_native_stack: 0,
         });
     }
 

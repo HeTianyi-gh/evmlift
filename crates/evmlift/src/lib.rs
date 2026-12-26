@@ -29,6 +29,7 @@ pub mod native_stack;
 pub mod opcode;
 #[doc(hidden)]
 pub mod solc;
+mod unwind;
 
 pub use cranelift_codegen::settings::OptLevel;
 pub use lift::{DeployValue, FunctionInfo, Issue, Issues};
@@ -42,10 +43,19 @@ pub struct Options {
     /// contract that needs more is refused, which bounds the compiler's time and memory on hostile code.
     pub max_tracked_evm_stack_slots: usize,
     pub opt_level: OptLevel,
+    /// Bytes of native stack that are left whenever native code calls one of our helpers, and through it the host. The
+    /// helpers need up to 40 KiB in a debug build, and 3 KiB when optimized. An execution without that much ends with
+    /// `InternalError`.
+    pub host_native_stack: usize,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { spec: Spec::Osaka, max_tracked_evm_stack_slots: 65536, opt_level: OptLevel::Speed }
+        Options {
+            spec: Spec::Osaka,
+            max_tracked_evm_stack_slots: 65536,
+            opt_level: OptLevel::Speed,
+            host_native_stack: 256 << 10,
+        }
     }
 }

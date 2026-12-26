@@ -761,7 +761,7 @@ fn compare_random_programs(seed: u64, programs: u64) {
         let spec = random.pick(&[Spec::Cancun, Spec::Prague, Spec::Osaka]);
         let opt_level = random.pick(OptLevel::all());
         // Programs with `unused` slots have many blocks at more than a thousand.
-        let options = Options { spec, opt_level, max_tracked_evm_stack_slots: 1 << 24 };
+        let options = Options { spec, opt_level, max_tracked_evm_stack_slots: 1 << 24, ..Options::default() };
         let assemble = |(src, functions): &(String, Vec<(usize, usize)>)| -> (Vec<u8>, Vec<FunctionInfo>) {
             let (code, labels) = asm(src);
             let signature = |(f, &(params, results)): (usize, &(usize, usize))| {
@@ -820,9 +820,9 @@ fn compare_random_programs(seed: u64, programs: u64) {
                 deploy_values: values[..].into(),
                 returndata: Vec::new(),
                 output: 0..0,
+                required_native_stack: 0,
             };
-            // SAFETY: the thread has plenty of native stack, and `values` has all ids.
-            let gas_left = unsafe { native.run(&mut ctx, gas) };
+            let gas_left = native.run(&mut ctx, gas);
             // SAFETY: the contract has ended.
             let output = unsafe { ctx.memory.bytes() }[ctx.output.clone()].to_vec();
             let (status, refund) = (ctx.status, ctx.refund);

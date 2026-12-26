@@ -230,8 +230,9 @@ crash, hang or exhaust the host.
 - **Native stack:** the limit is the stack of the thread, which the embedder chooses. On the main thread of a Linux
   process the limit is an estimate, so a firm guarantee needs a spawned thread. The call graph and Cranelift's frame
   sizes, spills included, give the most that calls can use without recursion, and that much must be free when a
-  contract starts. In every recursive cycle, a function checks it again on entry. Without enough, the execution aborts
-  with `InternalError`.
+  contract starts, plus what the embedder reserves for the helpers and its host. In every recursive cycle, a function
+  checks it again on entry. Without enough, the execution aborts with `InternalError`.
+- **Host panics** pass through native code as through Rust code. The compiled contract stays usable.
 - **Termination:** every loop costs gas.
 - **Isolation:** code pages are never writable and executable at once, and generated code has no global state.
 

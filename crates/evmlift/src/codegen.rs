@@ -4,10 +4,13 @@
 use crate::Options;
 use crate::analysis::{CallGraph, EVM_STACK_LIMIT, GasSegment, gas_segments};
 use crate::clif::{self, Word};
-use crate::helpers::{self, Ctx, Helper, Status};
+use crate::helpers::{self, Ctx, Helper, Purpose, Status};
 use crate::host::{Env, Host};
 use crate::lift::{AV, Copy, Edge, Exit, Insn, Lifted, LiftedFn, Limbs};
+use crate::native_stack::native_stack_left;
 use crate::opcode::{self, Instruction, OpInfo};
+use crate::unwind::{self, UnwindTable};
+use cranelift_codegen::CompiledCode;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{self, AbiParam, Block, InstBuilder, MemFlagsData, Signature, StackSlot, Value, types::*};
 use cranelift_codegen::isa::CallConv;
@@ -20,17 +23,26 @@ use std::mem::{ManuallyDrop, offset_of};
 
 pub struct NativeCode<H> {
     entry: extern "C-unwind" fn(&mut Ctx<H>, u64) -> u64,
+    required_native_stack: usize,
+    deploy_values: usize,
+    // Dropped in this order: the tables describe the module's code.
+    _unwind_tables: Vec<UnwindTable>,
     _module: OwnedModule,
 }
 
 impl<H> NativeCode<H> {
     /// Runs the contract with `gas`. `ctx.status` must be `Running`, and then tells how it ended. Returns the gas left,
-    /// which means nothing after a halt. If the host panics, the process aborts.
+    /// which means nothing after a halt. A panic of the host passes through.
     ///
-    /// # Safety
-    /// The native stack has room for the contract's internal calls. Nothing checks this yet. `ctx.deploy_values` has a
-    /// value for every `DeployValue::id` that the contract was lifted with.
-    pub unsafe fn run(&self, ctx: &mut Ctx<H>, gas: u64) -> u64 {
+    /// # Panics
+    /// If `ctx.deploy_values` lacks a value for a `DeployValue::id` that the contract was lifted with.
+    pub fn run(&self, ctx: &mut Ctx<H>, gas: u64) -> u64 {
+        assert!(ctx.deploy_values.len() >= self.deploy_values, "a deploy-time value is missing");
+        ctx.required_native_stack = self.required_native_stack;
+        if native_stack_left() < self.required_native_stack {
+            ctx.status = Status::InternalError;
+            return 0;
+        }
         (self.entry)(ctx, gas)
     }
 }
@@ -59,17 +71,38 @@ pub fn compile_and_inspect<H: Host>(
     flags.set("opt_level", &options.opt_level.to_string()).map_err(|e| e.to_string())?;
     // Not an option: without frame pointers, Cranelift panics on tail calls on x86-64.
     flags.set("preserve_frame_pointers", "true").map_err(|e| e.to_string())?;
+    if cfg!(windows) {
+        // The system adds pages to a native stack one by one, so a large frame has to touch each of its pages.
+        flags.set("enable_probestack", "true").map_err(|e| e.to_string())?;
+        flags.set("probestack_strategy", "inline").map_err(|e| e.to_string())?;
+    }
     let isa = cranelift_native::builder()?.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())?;
     let mut jit = JITBuilder::with_isa(isa, default_libcall_names());
     let helpers = helpers::table::<H>();
     for h in &helpers {
-        jit.symbol(format!("{:?}", h.instruction), h.address);
+        jit.symbol(format!("{:?}", h.purpose), h.address);
     }
     let mut module = OwnedModule(ManuallyDrop::new(JITModule::new(jit)));
-    let dispatcher = define_functions(lifted, helpers, &mut module.0, inspect).map_err(|e| format!("{e:?}"))?;
-    let entry = module.0.get_finalized_function(dispatcher);
-    // SAFETY: this is the signature that `Interface` gives the dispatcher.
-    Ok(NativeCode { entry: unsafe { std::mem::transmute::<*const u8, _>(entry) }, _module: module })
+    let defined = define_functions(lifted, helpers, &mut module.0, inspect).map_err(|e| format!("{e:?}"))?;
+    // SAFETY: `NativeCode` drops the tables before the module.
+    let unwind_tables = defined.unwinding.into_iter().map(|d| unsafe { UnwindTable::register(&module.0, d) });
+    let unwind_tables = unwind_tables.collect::<Result<_, _>>().map_err(|e| format!("{e:?}"))?;
+    let entry = module.0.get_finalized_function(defined.dispatcher);
+    Ok(NativeCode {
+        // SAFETY: this is the signature that `Interface` gives the dispatcher.
+        entry: unsafe { std::mem::transmute::<*const u8, _>(entry) },
+        required_native_stack: options.host_native_stack.saturating_add(defined.native_stack),
+        deploy_values: lifted.code.insns.iter().filter_map(|i| i.deploy_value).max().map_or(0, |id| id as usize + 1),
+        _unwind_tables: unwind_tables,
+        _module: module,
+    })
+}
+
+struct Defined {
+    dispatcher: FuncId,
+    unwinding: Vec<unwind::Definition>,
+    /// See `CallGraph::native_stack_before_check`.
+    native_stack: usize,
 }
 
 fn define_functions(
@@ -77,17 +110,17 @@ fn define_functions(
     helpers: Vec<Helper>,
     module: &mut JITModule,
     mut inspect: impl FnMut(&ir::Function),
-) -> Result<FuncId, ModuleError> {
+) -> Result<Defined, ModuleError> {
     let graph = CallGraph::new(lifted);
     let c_convention = module.isa().default_call_conv();
     let mut callees = Callees { functions: Vec::new(), helpers: HashMap::new() };
     for h in helpers {
         let id = module.declare_function(
-            &format!("{:?}", h.instruction),
+            &format!("{:?}", h.purpose),
             Linkage::Import,
             &helper_signature(&h, c_convention),
         )?;
-        callees.helpers.insert(h.instruction, (id, h));
+        callees.helpers.insert(h.purpose, (id, h));
     }
     for (f, function) in lifted.fns.iter().enumerate() {
         let is_dispatcher = f == lifted.dispatcher;
@@ -99,6 +132,8 @@ fn define_functions(
     }
     let mut context = module.make_context();
     let mut builder = FunctionBuilderContext::new();
+    let mut unwinding = Vec::new();
+    let mut native_frames = vec![0; lifted.fns.len()];
     for f in (0..lifted.fns.len()).filter(|&f| graph.reachable[f]) {
         let id = callees.functions[f].0;
         context.func.signature = module.declarations().get_function_decl(id).signature.clone();
@@ -106,16 +141,29 @@ fn define_functions(
         Generator::generate(lifted, &graph, &callees, f, module, b);
         module.define_function(id, &mut context)?;
         inspect(&context.func);
+        let compiled = context.compiled_code().unwrap();
+        native_frames[f] = native_frame(compiled, &context.func);
+        unwinding.push(unwind::Definition::new(module, id, compiled)?);
         module.clear_context(&mut context);
     }
     module.finalize_definitions()?;
-    Ok(callees.functions[lifted.dispatcher].0)
+    let native_stack = graph.native_stack_before_check(&native_frames);
+    Ok(Defined { dispatcher: callees.functions[lifted.dispatcher].0, unwinding, native_stack })
+}
+
+/// Bytes, rounded up. A function that makes a tail call has room for the callee's arguments from the start. This counts
+/// the most that any callee takes, and all arguments, though some are in registers.
+fn native_frame(compiled: &CompiledCode, f: &ir::Function) -> usize {
+    let arguments = f.dfg.signatures.values().chain([&f.signature]).map(|s| s.params.len()).max().unwrap();
+    let below_frame_pointer = compiled.buffer.frame_layout().unwrap().frame_to_fp_offset as usize;
+    let frame_pointer_and_return_address = 16;
+    below_frame_pointer + frame_pointer_and_return_address + (8 * arguments).next_multiple_of(16)
 }
 
 struct Callees {
     /// Indexed like `Lifted::fns`.
     functions: Vec<(FuncId, Interface)>,
-    helpers: HashMap<Instruction, (FuncId, Helper)>,
+    helpers: HashMap<Purpose, (FuncId, Helper)>,
 }
 
 fn helper_signature(helper: &Helper, convention: CallConv) -> Signature {
@@ -260,6 +308,11 @@ impl<'a, 'b> Generator<'a, 'b> {
             ended: None,
             scratch_slot: None,
         };
+        // These include every function that can recurse. For the others, the check in `NativeCode::run` is enough.
+        if graph.checks_evm_stack_limit[current_function] {
+            let required = g.load_from_ctx(offset_of!(Ctx<()>, required_native_stack));
+            g.call_helper(Purpose::NativeStackCheck, required);
+        }
         match g.blocks.first() {
             Some(&first) => _ = g.b.ins().jump(first, &[]),
             None => g.end_contract(Status::Success), // no code
@@ -659,21 +712,22 @@ impl<'a, 'b> Generator<'a, 'b> {
 
     /// Returns a pointer to the result, if there is one.
     fn pop_and_call_helper(&mut self, info: &OpInfo) -> Value {
-        assert_eq!(self.callees.helpers[&info.instruction].1.words, info.inputs.max(info.outputs) as usize);
+        let words = self.callees.helpers[&info.instruction.into()].1.words;
+        assert_eq!(words, info.inputs.max(info.outputs) as usize);
         let operands: Vec<Word> = (0..info.inputs).map(|_| self.pop_word()).collect();
         self.call_helper_on_words(info.instruction, &operands)
     }
 
     /// Returns a pointer to the result, which replaces the first operand.
     fn call_helper_on_words(&mut self, instruction: Instruction, operands: &[Word]) -> Value {
-        let pointer = self.scratch(self.callees.helpers[&instruction].1.words);
+        let pointer = self.scratch(self.callees.helpers[&instruction.into()].1.words);
         self.store_words(pointer, operands);
         self.call_helper(instruction, pointer);
         pointer
     }
 
-    fn call_helper(&mut self, instruction: Instruction, last_argument: Value) {
-        let (id, helper) = &self.callees.helpers[&instruction];
+    fn call_helper(&mut self, purpose: impl Into<Purpose>, last_argument: Value) {
+        let (id, helper) = &self.callees.helpers[&purpose.into()];
         let f = self.module.declare_func_in_func(*id, self.b.func);
         let mut arguments = Vec::new();
         if helper.takes_ctx {
@@ -853,8 +907,7 @@ mod tests {
         let mut end = None;
         with_ctx(|ctx| {
             prepare(ctx);
-            // SAFETY: the tests need far less than a thread's native stack.
-            let gas_left = unsafe { contract.run(ctx, gas) };
+            let gas_left = contract.run(ctx, gas);
             let gas_left = if ctx.status == Status::Success { gas_left } else { 0 };
             let stored = ctx.host.asked.iter().filter_map(|asked| match asked {
                 Asked::Sstore(address, key, value) => {
@@ -961,8 +1014,7 @@ mod tests {
     fn state_goes_through_the_host() {
         let contract = compile_asm("0x5 SLOAD 0x6 SSTORE STOP", &[]);
         with_ctx(|ctx| {
-            // SAFETY: the contract makes no internal calls.
-            unsafe { contract.run(ctx, GAS) };
+            contract.run(ctx, GAS);
             assert_eq!(ctx.host.asked, [Asked::Sload(ADDRESS, word(5)), Asked::Sstore(ADDRESS, word(6), ANSWER)]);
         });
     }
@@ -1129,8 +1181,7 @@ mod tests {
                 let contract = compile_asm(&src.replace("{}", instruction), &[("f", 1, 0)]);
                 let mut output = Vec::new();
                 with_ctx(|ctx| {
-                    // SAFETY: the tests need far less than a thread's native stack.
-                    let gas_left = unsafe { contract.run(ctx, 100) };
+                    let gas_left = contract.run(ctx, 100);
                     let spent = if src.contains("@f") { 9 + 3 + 14 + 1 + 6 + 3 } else { 9 + 3 + 6 + 3 };
                     assert_eq!((ctx.status, gas_left, ctx.output.clone()), (status, 100 - spent, 31..34), "{src}");
                     // SAFETY: the contract has ended.
@@ -1188,16 +1239,14 @@ mod tests {
         for (src, expected) in expected {
             let contract = compile_asm(&format!("{} {src} STOP", fill_first_word()), &[]);
             with_ctx(|ctx| {
-                // SAFETY: the contract makes no internal calls.
-                unsafe { contract.run(ctx, GAS) };
+                contract.run(ctx, GAS);
                 assert_eq!((ctx.status, &ctx.host.asked), (Status::Success, &expected), "{src}");
             });
         }
         for (src, expected_salt) in [("0x3 0x2 0x1 CREATE", None), ("0x9 0x3 0x2 0x1 CREATE2", Some(word(9)))] {
             let contract = compile_asm(&format!("{} {src} STOP", fill_first_word()), &[]);
             with_ctx(|ctx| {
-                // SAFETY: the contract makes no internal calls.
-                unsafe { contract.run(ctx, GAS) };
+                contract.run(ctx, GAS);
                 let [Asked::Create(_, caller, value, init_code, salt)] = &ctx.host.asked[..] else { panic!("{src}") };
                 assert_eq!((*caller, *value, init_code, *salt), (ADDRESS, word(1), &bytes, expected_salt), "{src}");
             });
@@ -1247,8 +1296,7 @@ mod tests {
                 with_ctx(|ctx| {
                     ctx.is_static = status == Status::StaticViolation;
                     ctx.host.fails_at = (status == Status::InternalError).then_some(0);
-                    // SAFETY: the tests need far less than a thread's native stack.
-                    unsafe { contract.run(ctx, GAS) };
+                    contract.run(ctx, GAS);
                     let goes_on = ctx.host.asked.contains(&Asked::Tload(ADDRESS, word(0x99)));
                     assert_eq!((ctx.status, goes_on), (status, false), "{src}");
                 });
@@ -1537,5 +1585,175 @@ mod tests {
             let expected = if n + below as u64 / 2 >= 510 { Status::EvmStackOverflow } else { expected };
             assert_eq!(status(format!("@back 0x{n:x} @g JUMP back: STOP {f} {g}")), expected);
         }
+    }
+
+    /// Each round calls the host. Only gas or the native stack ends these.
+    const ENDLESS: [(&str, &[Function]); 3] = [
+        // At a constant EVM stack depth: f gives up its return address and calls itself.
+        ("@m @f JUMP m: STOP f: POP 0x7 SLOAD POP @m2 @f JUMP m2: STOP", &[("f", 0, 0)]),
+        // f and g take turns, and g passes three words that do not all fit in registers.
+        (
+            "@m @f JUMP m: STOP
+            f: POP @r 0x1 0x2 0x3 @g JUMP r: STOP
+            g: 0x7 SLOAD POP POP POP POP POP @m2 @f JUMP m2: STOP",
+            &[("f", 0, 0), ("g", 3, 0)],
+        ),
+        // f never returns. g gives up its return address and never comes back from f.
+        ("@f JUMP f: @c @g JUMP c: STOP g: POP 0x7 SLOAD POP @f JUMP", &[("f", 0, 0), ("g", 0, 0)]),
+    ];
+
+    fn on_native_stack_of<T: Send>(size: usize, f: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|s| std::thread::Builder::new().stack_size(size).spawn_scoped(s, f).unwrap().join().unwrap())
+    }
+
+    #[test]
+    fn endless_recursion_ends_before_the_native_stack_does() {
+        for (src, functions) in ENDLESS {
+            for size in [512 << 10, 2 << 20] {
+                let (status, calls, native_stack) = on_native_stack_of(size, || {
+                    let mut end = None;
+                    with_ctx(|ctx| {
+                        compile_asm(src, functions).run(ctx, u64::MAX);
+                        end = Some((ctx.status, ctx.host.asked.len(), ctx.host.native_stack));
+                    });
+                    end.unwrap()
+                });
+                assert_eq!(status, Status::InternalError, "{src}");
+                assert!(calls > 500, "{calls}");
+                // The helper between native code and the host needs some of it.
+                assert!(native_stack + (32 << 10) >= Options::default().host_native_stack, "{native_stack}");
+            }
+            // With less gas, that is what ends it.
+            assert_eq!(run(&compile_asm(src, functions), 20_000).status, Status::OutOfGas);
+        }
+
+        let options = &Options { host_native_stack: usize::MAX, ..Options::default() };
+        let contract = compile_checked(&lift(&[], &[], &[], options).unwrap(), options);
+        assert_eq!(run(&contract, GAS).status, Status::InternalError);
+    }
+
+    /// Calls `f` when at most `free` bytes of native stack are left, and little less.
+    fn with_only(free: usize, f: &mut dyn FnMut()) {
+        let used = std::hint::black_box([1u8; 512]);
+        if native_stack_left() > free {
+            with_only(free, f)
+        } else {
+            f()
+        }
+        std::hint::black_box(used); // so that this is no tail call
+    }
+
+    #[test]
+    fn values_that_wait_for_a_call_need_native_stack() {
+        let hold = |call: &str| format!("{} {call} {} PUSH0 SSTORE JUMP", "0x7 SLOAD ".repeat(300), "ADD ".repeat(299));
+        let (f, g) = (hold("@a @g JUMP a:"), hold("0x7 SLOAD POP"));
+        let contract = compile_asm(&format!("@m @f JUMP m: STOP f: {f} g: {g}"), &[("f", 0, 0), ("g", 0, 0)]);
+        let small = compile_asm("@m @f JUMP m: STOP f: @a @g JUMP a: JUMP g: JUMP", &[("f", 0, 0), ("g", 0, 0)]);
+        let words = (contract.required_native_stack - small.required_native_stack) / 32;
+        assert!((590..700).contains(&words), "{words}");
+    }
+
+    #[test]
+    fn arguments_need_native_stack() {
+        let required = |g: &str, functions: &[Function]| {
+            compile_asm(&format!("@m @f JUMP m: STOP f: {g} g: {} JUMP", "POP ".repeat(100)), functions)
+                .required_native_stack
+        };
+        let push = "PUSH0 ".repeat(100);
+        let bytes_of_100_words = 8 * 4 * 100;
+        // Both frames have room for g's arguments: f's for the tail call, though f also waits for h.
+        let tail_call =
+            required(&format!("@r @h JUMP r: {push} @g JUMP h: JUMP"), &[("f", 0, 0), ("g", 100, 0), ("h", 0, 0)]);
+        let none = required("@r @h JUMP r: JUMP h: JUMP", &[("f", 0, 0), ("h", 0, 0)]);
+        assert!(tail_call - none >= 2 * bytes_of_100_words, "{}", tail_call - none);
+    }
+
+    /// Crashes if native code uses more native stack than `run` requires, or a helper more than 64 KiB.
+    #[test]
+    fn the_required_native_stack_is_enough() {
+        // f passes 30 words to g, and most of them do not fit in registers.
+        let (gas, pop) = ("GAS ".repeat(30), "POP ".repeat(30));
+        let many_words = format!("@m @f JUMP m: STOP f: @r {gas} @g JUMP r: JUMP g: 0x7 SLOAD POP {pop} JUMP");
+        let sources: [(&str, &[Function]); 7] = [
+            ("0x5 0x6 0x7 MULMOD STOP", &[]),
+            ("0x5 0x6 0x7 ADDMOD STOP", &[]),
+            ("0x7 PUSH0 NOT EXP STOP", &[]),
+            ("0x40 0x7 KECCAK256 STOP", &[]),
+            ("PUSH0 PUSH0 0x40 PUSH0 0x1 0x7 0x9 CALL STOP", &[]),
+            ("0x3 0x40 PUSH0 0x7 CREATE2 STOP", &[]),
+            (&many_words, &[("f", 0, 0), ("g", 30, 0)]),
+        ];
+        let options = &Options { host_native_stack: 64 << 10, ..Options::default() };
+        for (src, functions) in sources {
+            on_native_stack_of(1 << 20, || {
+                let (code, labels) = asm(src);
+                let functions: Vec<_> = functions.iter().map(|&(name, p, r)| function(&labels, name, p, r)).collect();
+                let contract = compile_checked(&lift(&code, &functions, &[], options).unwrap(), options);
+                with_ctx(|ctx| {
+                    let required = contract.required_native_stack;
+                    with_only(required, &mut || _ = contract.run(ctx, GAS));
+                    assert_eq!((ctx.status, ctx.host.asked.len()), (Status::InternalError, 0), "{src}");
+                    ctx.status = Status::Running;
+                    with_only(required + 4096, &mut || _ = contract.run(ctx, GAS));
+                    assert_eq!(ctx.status, Status::Success, "{src}");
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn a_host_panic_passes_through() {
+        let sources: [(&str, &[Function]); 4] = [
+            ("0x7 SLOAD STOP", &[]),
+            // Through the dispatcher and two functions, which hold values in registers and in memory.
+            (
+                "CALLER 0x11 GAS @m 0x1 0x2 0x3 @f JUMP m: SSTORE SSTORE SSTORE STOP
+                f: GAS CALLER ADDRESS @r 0x4 @g JUMP
+                r: 0x21 SSTORE 0x22 SSTORE 0x23 SSTORE 0x24 SSTORE POP POP POP PUSH0 PUSH0 PUSH0 SWAP3 JUMP
+                g: CALLER GAS 0x7 SLOAD 0x31 SSTORE 0x32 SSTORE 0x33 SSTORE SWAP1 JUMP",
+                &[("f", 3, 3), ("g", 1, 1)],
+            ),
+            // From a tail call that passes more than its caller got.
+            (
+                "@m @f JUMP m: STOP
+                f: 0x1 0x2 0x3 0x4 0x5 @g JUMP
+                g: 0x7 SLOAD POP POP POP POP POP POP JUMP",
+                &[("f", 0, 0), ("g", 5, 0)],
+            ),
+            // From a helper that calls the host while it holds a buffer.
+            ("PUSH0 PUSH0 PUSH0 PUSH0 0x1 0x7 0x9 CALL STOP", &[]),
+        ];
+        for (src, functions) in sources {
+            let contract = compile_asm(src, functions);
+            let before = run(&contract, GAS);
+            assert_eq!(before.status, Status::Success, "{src}");
+            for _ in 0..3 {
+                with_ctx(|ctx| {
+                    (ctx.host.fails_at, ctx.host.panics) = (Some(0), true);
+                    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| contract.run(ctx, GAS)));
+                    assert_eq!(panic.unwrap_err().downcast_ref(), Some(&"the host panics"), "{src}");
+                    assert_eq!(ctx.host.asked.len(), 1);
+                });
+            }
+            assert_eq!(run(&contract, GAS), before);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a deploy-time value is missing")]
+    fn every_deploy_value_must_be_there() {
+        let options = &Options::default();
+        let mut code = [0; 67];
+        (code[0], code[33]) = (0x7f, 0x7f); // two PUSH32, and then STOP
+        let sites = [DeployValue { id: 1, start: 1, len: 32 }, DeployValue { id: 0, start: 34, len: 32 }];
+        let contract = compile_checked(&lift(&code, &[], &sites, options).unwrap(), options);
+        assert_eq!(
+            run_with(&contract, GAS, |ctx| ctx.deploy_values = [U256::ZERO; 2][..].into()).status,
+            Status::Success
+        );
+        with_ctx(|ctx| {
+            ctx.deploy_values = [U256::ZERO][..].into();
+            contract.run(ctx, GAS);
+        });
     }
 }

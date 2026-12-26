@@ -6,7 +6,7 @@
 /// On the main thread of a Linux process this is an estimate. Its native stack grows on demand, and that fails early if
 /// the process has changed its limits (`RLIMIT_STACK`, `RLIMIT_AS`) or mapped memory close below. Other threads have
 /// theirs reserved in full.
-pub fn free_native_stack() -> usize {
+pub fn native_stack_left() -> usize {
     let here = 0u8;
     free_within(native_stack_bounds(), &raw const here as usize)
 }
@@ -76,7 +76,7 @@ mod tests {
     fn a_new_thread_has_almost_all_of_its_native_stack_left() {
         on_a_new_thread(|| {
             let (low, high) = native_stack_bounds().unwrap();
-            let free = free_native_stack();
+            let free = native_stack_left();
             // The system may give more than was asked for.
             assert!(high - low >= SIZE);
             assert!(high - low - free < 64 << 10);
@@ -85,10 +85,10 @@ mod tests {
 
     /// Crashes if there is over 64 KiB less than reported.
     #[test]
-    fn the_free_native_stack_can_be_used() {
+    fn the_native_stack_left_can_be_used() {
         fn dig(before: usize) -> usize {
             let used = std::hint::black_box([1u8; 512]);
-            let free = free_native_stack();
+            let free = native_stack_left();
             assert!(before - free >= used.len());
             // Leaves enough for the system's guard and for reporting a failure.
             if free < 64 << 10 { 1 } else { std::hint::black_box(dig(free)) + used[0] as usize }
@@ -120,19 +120,19 @@ mod tests {
         extern "system" fn fiber(shared: *mut c_void) {
             unsafe {
                 let shared = shared.cast::<Shared>();
-                (*shared).free = free_native_stack();
+                (*shared).free = native_stack_left();
                 SwitchToFiber((*shared).thread);
             }
         }
         on_a_new_thread(|| unsafe {
-            let before = free_native_stack();
+            let before = native_stack_left();
             let mut shared = Shared { thread: ConvertThreadToFiber(null_mut()), free: 0 };
             let shared = &raw mut shared;
             let other = CreateFiberEx(0, 4 * SIZE, 0, fiber, shared.cast());
             SwitchToFiber(other);
             DeleteFiber(other);
             assert!((3 * SIZE..=4 * SIZE).contains(&(*shared).free));
-            assert!(free_native_stack().abs_diff(before) < 64 << 10);
+            assert!(native_stack_left().abs_diff(before) < 64 << 10);
         });
     }
 

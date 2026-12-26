@@ -44,6 +44,9 @@ struct Call {
 /// Call graph over `Lifted::fns`. The vectors are indexed by function, and say nothing about functions that are not
 /// `reachable`.
 pub struct CallGraph {
+    calls: Vec<Vec<Call>>,
+    /// The reachable functions that are neither in a call cycle nor called from one. Callers come before callees.
+    non_recursive_functions: Vec<usize>,
     /// From the dispatcher, through calls.
     pub reachable: Vec<bool>,
     /// Checks the EVM stack limit at run time, in each segment, because the depth is not known to stay within it.
@@ -98,7 +101,25 @@ impl CallGraph {
         for &f in order.iter().rev() {
             needs_evm_stack_base[f] |= calls[f].iter().any(|c| needs_evm_stack_base[c.callee]);
         }
-        CallGraph { reachable, checks_evm_stack_limit, needs_evm_stack_base, static_evm_stack_depth }
+        CallGraph {
+            calls,
+            non_recursive_functions: order,
+            reachable,
+            checks_evm_stack_limit,
+            needs_evm_stack_base,
+            static_evm_stack_depth,
+        }
+    }
+
+    /// The most native stack that a contract uses before a recursive function checks how much is left. That function's
+    /// frame counts, because it exists before the check. `frames` has the size of each function's native frame.
+    pub fn native_stack_before_check(&self, frames: &[usize]) -> usize {
+        let mut most = frames.to_vec();
+        for &f in self.non_recursive_functions.iter().rev() {
+            // A tail call replaces the frame, but may need more space for its arguments. Counting both is enough.
+            most[f] += self.calls[f].iter().map(|c| most[c.callee]).max().unwrap_or(0);
+        }
+        most.into_iter().max().unwrap_or(0)
     }
 }
 
@@ -161,6 +182,15 @@ mod tests {
     }
 
     #[test]
+    fn native_stack_adds_up_along_calls() {
+        // The dispatcher calls f, which calls h, and then goes on as g.
+        let src = "@m @f JUMP m: @n @h JUMP n: STOP f: @r @h JUMP r: @g JUMP g: JUMP h: JUMP";
+        let g = CallGraph::new(&lifted(src, &[("f", 0, 0), ("g", 0, 0), ("h", 0, 0)]));
+        assert_eq!(g.native_stack_before_check(&[1, 10, 100, 1000]), 1 + 10 + 1000);
+        assert_eq!(g.native_stack_before_check(&[1, 10, 5000, 1000]), 1 + 10 + 5000);
+    }
+
+    #[test]
     fn recursion_checks_the_evm_stack_limit() {
         // main -> outer -> rec -> rec, leaf; main -> free
         let src = "@m1 @outer JUMP m1: @m2 @free JUMP m2: STOP
@@ -173,6 +203,9 @@ mod tests {
         let g = CallGraph::new(&l);
         assert_eq!(g.checks_evm_stack_limit, [false, false, false, true, true]);
         assert_eq!(g.needs_evm_stack_base, [true, false, true, true, true]);
+        // The dispatcher and outer wait for rec, which checks, as does leaf.
+        assert_eq!(g.native_stack_before_check(&[1, 10, 100, 1000, 0]), 1 + 100 + 1000);
+        assert_eq!(g.native_stack_before_check(&[1, 10, 100, 1000, 9000]), 9000);
     }
 
     #[test]
