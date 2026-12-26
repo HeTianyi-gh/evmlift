@@ -31,12 +31,15 @@ mod program;
 #[doc(hidden)]
 pub mod solc;
 mod unwind;
+#[doc(hidden)]
+pub mod validate;
 
 pub use cranelift_codegen::settings::OptLevel;
 pub use lift::{DeployValue, FunctionInfo, Issue, Issues};
 pub use memory::EvmMemory;
 pub use opcode::Spec;
 pub use program::{Artifact, BindError, Error, Program, compile};
+pub use validate::validate;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug)]

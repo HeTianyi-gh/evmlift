@@ -22,8 +22,8 @@ use revm::{Context, MainContext};
 use ruint::aliases::U256;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-// `test_utils.rs` belongs to the crate, and names these two as `crate::lift` and `crate::opcode`.
-use evmlift::{lift, opcode};
+// `test_utils.rs` belongs to the crate, and names these as `crate::lift` and so on.
+use evmlift::{lift, opcode, validate};
 #[allow(dead_code)] // the unit tests use the rest
 #[path = "../src/test_utils.rs"]
 mod test_utils;

@@ -1480,6 +1480,17 @@ mod tests {
     }
 
     #[test]
+    fn every_function_is_inspected() {
+        let (code, labels) = asm("@back @f JUMP back: STOP f: @back2 @g JUMP back2: JUMP g: JUMP");
+        let functions = ["f", "g"].map(|name| function(&labels, name, 0, 0));
+        let options = Options::default();
+        let lifted = lift(&code, &functions, &[], &options).unwrap();
+        let mut inspected = 0;
+        compile_and_inspect::<Mock>(&lifted, &options, |_| inspected += 1).unwrap();
+        assert_eq!(inspected, 3);
+    }
+
+    #[test]
     fn tail_calls() {
         for results in 1..=4u16 {
             let more: String = (1..results).map(|i| format!("0x{i} SWAP1 ")).collect();

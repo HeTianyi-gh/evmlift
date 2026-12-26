@@ -4,10 +4,14 @@ version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Demo: JIT a Solidity contract via evmlift and run it against a mocked host"
+description = "Demo: JIT a Solidity contract via evmlift and run it against a small in-memory host"
 
 [[bin]]
 name = "evmlift"
 path = "src/main.rs"
 
 [dependencies]
+evmlift = { path = "../evmlift" }
+ruint = "1.21"
+serde_json = "1"
+tiny-keccak = { version = "2", features = ["keccak"] }

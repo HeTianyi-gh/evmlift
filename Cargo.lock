@@ -1450,6 +1450,12 @@ dependencies = [
 [[package]]
 name = "evmlift-cli"
 version = "0.0.0"
+dependencies = [
+ "evmlift",
+ "ruint",
+ "serde_json",
+ "tiny-keccak",
+]
 
 [[package]]
 name = "fastrand"

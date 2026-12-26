@@ -71,7 +71,6 @@ impl std::error::Error for BindError {}
 /// A contract compiled for hosts of type `H`.
 pub struct Artifact<H> {
     native: Arc<NativeCode<H>>,
-    /// The compiled code, with zeros for deploy-time values and source hashes.
     template: Vec<u8>,
     deploy_values: Vec<DeployValue>,
     source_hashes: Vec<Range<usize>>,
@@ -79,6 +78,14 @@ pub struct Artifact<H> {
 
 /// Run solc on standard JSON input, which must set `viaIR`, and compile the contract called `Name` or `path:Name`.
 pub fn compile<H: Host>(solc_input: &str, contract: &str, options: &Options) -> Result<Artifact<H>, Error> {
+    let (code, functions, deploy_values) = run_solc(solc_input, contract, options)?;
+    Artifact::from_bytecode(&code, &functions, &deploy_values, options)
+}
+
+/// The arguments for `from_bytecode`.
+type Bytecode = (Vec<u8>, Vec<FunctionInfo>, Vec<DeployValue>);
+
+pub(crate) fn run_solc(solc_input: &str, contract: &str, options: &Options) -> Result<Bytecode, Error> {
     let input = solc::select_outputs(solc_input, contract).map_err(Error::Solc)?;
     let output = solc::run(&options.solc, &input).map_err(Error::Solc)?;
     let all = output.contracts.iter().flat_map(|(path, contracts)| contracts.iter().map(move |(n, c)| (path, n, c)));
@@ -86,7 +93,7 @@ pub fn compile<H: Host>(solc_input: &str, contract: &str, options: &Options) -> 
     let [(_, _, found)] = found[..] else { return Err(Error::ContractName { matches: found.len() }) };
     let object = found.evm.deployed_bytecode.as_ref().ok_or(Error::Solc("no runtime bytecode".into()))?;
     let code = object.code().ok_or(Error::Solc("the bytecode is not hex".into()))?;
-    Artifact::from_bytecode(&code, &object.functions(), &object.deploy_values(), options)
+    Ok((code, object.functions(), object.deploy_values()))
 }
 
 impl<H: Host> Artifact<H> {
@@ -129,6 +136,11 @@ impl<H: Host> Artifact<H> {
         // An id without a place in the code is never read.
         let deploy_values = values.into_iter().map(Option::unwrap_or_default).collect();
         Ok(Program { native: self.native.clone(), code: deployed.to_vec(), deploy_values })
+    }
+
+    /// The compiled code, with zeros for deploy-time values and source hashes. `bind` accepts it.
+    pub fn template(&self) -> &[u8] {
+        &self.template
     }
 
     /// Keccak-256 of the code with zeros for deploy-time values and source hashes: the same for every deployment. A
