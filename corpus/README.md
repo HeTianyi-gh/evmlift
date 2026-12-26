@@ -40,7 +40,7 @@ Ethereum mainnet, with everything needed to compile it to native code:
 
 | field | |
 |---|---|
-| `project`, `contract` | where it belongs: a project of `projects.toml`, and `path:Name` in its source |
+| `project`, `contract` | where it belongs: a project of `projects.toml` (empty if it is none of them), and `path:Name` in its source |
 | `solc`, `input` | compiler version, and sha256 of the compiler input published on Sourcify |
 | `addresses` | some addresses that run it; the file is named after the first |
 | `functions` | `[entry, parameter slots, return slots]` of every function solc reports |
