@@ -5,6 +5,7 @@ use evmlift::{EvmMemory, Program};
 use ruint::aliases::U256;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use tiny_keccak::{Hasher, Keccak};
 
 const MOST_NESTED_CALLS: usize = 1024;
 
@@ -132,7 +133,7 @@ impl Host for MemoryHost {
     }
 
     fn code_hash(&mut self, account: &Address) -> Option<(U256, bool)> {
-        let hash = if *account == self.address { crate::keccak256(&self.code) } else { [0; 32] };
+        let hash = if *account == self.address { keccak256(&self.code) } else { [0; 32] };
         Some((U256::from_be_bytes(hash), self.warm_up(account)))
     }
 
@@ -192,4 +193,11 @@ impl Host for MemoryHost {
         let is_cold = self.warm_up(target);
         Some(Destroyed { is_cold, had_value: false, target_exists: *target == self.address })
     }
+}
+
+pub fn keccak256(bytes: &[u8]) -> [u8; 32] {
+    let (mut keccak, mut hash) = (Keccak::v256(), [0; 32]);
+    keccak.update(bytes);
+    keccak.finalize(&mut hash);
+    hash
 }

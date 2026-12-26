@@ -2,10 +2,9 @@ mod host;
 
 use evmlift::host::{Address, Outcome};
 use evmlift::{Artifact, Options, compile, validate};
-use host::MemoryHost;
+use host::{MemoryHost, keccak256};
 use ruint::aliases::U256;
 use std::process::ExitCode;
-use tiny_keccak::{Hasher, Keccak};
 
 const USAGE: &str = "\
 Compiles a Solidity contract to native code.
@@ -139,13 +138,6 @@ fn address(text: &str) -> Result<Address, String> {
         return Err(format!("not an address: {text}"));
     }
     Ok(bytes[12..].try_into().unwrap())
-}
-
-fn keccak256(bytes: &[u8]) -> [u8; 32] {
-    let (mut keccak, mut hash) = (Keccak::v256(), [0; 32]);
-    keccak.update(bytes);
-    keccak.finalize(&mut hash);
-    hash
 }
 
 fn hex(bytes: &[u8]) -> String {
