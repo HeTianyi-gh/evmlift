@@ -50,6 +50,20 @@ pub struct Destroyed {
     pub target_exists: bool,
 }
 
+/// A call of a contract.
+#[derive(Clone, Copy, Debug)]
+pub struct Frame<'a> {
+    pub gas: u64,
+    /// ADDRESS: whose storage and balance the contract uses.
+    pub address: Address,
+    pub caller: Address,
+    pub value: U256,
+    pub input: &'a [u8],
+    /// The contract must not change any state.
+    pub is_static: bool,
+    pub env: &'a Env,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallKind {
     Call,

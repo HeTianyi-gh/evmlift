@@ -27,6 +27,7 @@ pub mod memory;
 pub mod native_stack;
 #[doc(hidden)]
 pub mod opcode;
+mod program;
 #[doc(hidden)]
 pub mod solc;
 mod unwind;
@@ -35,9 +36,13 @@ pub use cranelift_codegen::settings::OptLevel;
 pub use lift::{DeployValue, FunctionInfo, Issue, Issues};
 pub use memory::EvmMemory;
 pub use opcode::Spec;
+pub use program::{Artifact, BindError, Error, Program, compile};
+use std::path::PathBuf;
 
 #[derive(Clone, Debug)]
 pub struct Options {
+    /// The compiler that `compile` runs: a path, or a name to look up in `PATH`.
+    pub solc: PathBuf,
     pub spec: Spec,
     /// EVM stack slots tracked per contract, summed over the entries of all block copies, plus one for each copy. A
     /// contract that needs more is refused, which bounds the compiler's time and memory on hostile code.
@@ -52,6 +57,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Options {
         Options {
+            solc: "solc".into(),
             spec: Spec::Osaka,
             max_tracked_evm_stack_slots: 65536,
             opt_level: OptLevel::Speed,

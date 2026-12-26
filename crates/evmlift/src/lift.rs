@@ -188,6 +188,7 @@ pub enum Issue {
     EntryNotInstruction,
     RunsOffTheEnd,
     /// A deploy-time value is neither exactly the operand of a PUSH nor in the data after the code, or two share one.
+    /// Or its id, which indexes a table, is not less than the number of places.
     InvalidDeployValue,
     /// A block is reached with more EVM stack shapes than we allow.
     TooManyShapes,
@@ -267,7 +268,8 @@ pub fn lift(
     check_missing_return_addresses(&mut fns, &mut issues);
     let lifted = Lifted { code, spec: options.spec, fns, dispatcher: 0 };
     let end = lifted.code_end();
-    for v in deploy_values.iter().filter(|v| !lifted.code.allows(v, end)) {
+    let is_valid = |v: &DeployValue| (v.id as usize) < deploy_values.len() && lifted.code.allows(v, end);
+    for v in deploy_values.iter().filter(|v| !is_valid(v)) {
         issue(&mut issues, Issue::InvalidDeployValue, format!("{v:?}"));
     }
     if issues.is_empty() { Ok(lifted) } else { Err(issues) }
@@ -711,6 +713,16 @@ pub(crate) mod tests {
     }
 
     /// Every deploy-time value is checked, not one per position: `bind` ignores the bytes of all of them.
+    #[test]
+    fn refuses_deploy_values_with_a_high_id() {
+        let (code, _) = asm("0x1 0x2 STOP");
+        let values = |id| [DeployValue { id: 0, start: 1, len: 1 }, DeployValue { id, start: 3, len: 1 }];
+        assert!(lift(&code, &[], &values(1), &Options::default()).is_ok());
+        for id in [2, u32::MAX] {
+            refused_code(&code, &[], &values(id), &[InvalidDeployValue]);
+        }
+    }
+
     #[test]
     fn refuses_overlapping_deploy_values() {
         let (code, _) = asm("0x05 PUSH0 MSTORE 0x20 PUSH0 RETURN");

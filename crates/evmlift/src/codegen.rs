@@ -50,6 +50,9 @@ impl<H> NativeCode<H> {
 /// Dropping a `JITModule` does not free its code. Dropping this does.
 struct OwnedModule(ManuallyDrop<JITModule>);
 
+// SAFETY: nothing uses the module through a shared reference, and its code is final.
+unsafe impl Sync for OwnedModule {}
+
 impl Drop for OwnedModule {
     fn drop(&mut self) {
         // SAFETY: `module` is not used again, and its code only runs while the `NativeCode` that owns it is borrowed.

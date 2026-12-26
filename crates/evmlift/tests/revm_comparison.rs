@@ -804,24 +804,8 @@ fn compare_random_programs(seed: u64, programs: u64) {
             let env = env(&revm);
             let mut host = HostOverRevm { revm, requests: Vec::new() };
             let memory = EvmMemory::new(&mut region);
-            let mut ctx = Ctx {
-                status: Status::Running,
-                gas_left: 0,
-                host: &mut host,
-                memory: memory.start_call(),
-                address: ADDRESS,
-                caller: CALLER,
-                value: VALUE,
-                is_static,
-                refund: 0,
-                env: &env,
-                input: input.into(),
-                code: code[..].into(),
-                deploy_values: values[..].into(),
-                returndata: Vec::new(),
-                output: 0..0,
-                required_native_stack: 0,
-            };
+            let frame = Frame { gas, address: ADDRESS, caller: CALLER, value: VALUE, input, is_static, env: &env };
+            let mut ctx = Ctx::new(&mut host, memory.start_call(), &code, &values, &frame);
             let gas_left = native.run(&mut ctx, gas);
             // SAFETY: the contract has ended.
             let output = unsafe { ctx.memory.bytes() }[ctx.output.clone()].to_vec();

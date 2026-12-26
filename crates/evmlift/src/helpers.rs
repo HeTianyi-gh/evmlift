@@ -6,7 +6,7 @@
 //!
 //! The host may panic: "C-unwind" lets a panic pass through.
 
-use crate::host::{Address, CallKind, CallRequest, CallResult, CreateRequest, Env, Host, Outcome, Stored};
+use crate::host::{Address, CallKind, CallRequest, CallResult, CreateRequest, Env, Frame, Host, Outcome, Stored};
 use crate::memory::CallMemory;
 use crate::native_stack::native_stack_left;
 use crate::opcode::Instruction;
@@ -85,7 +85,34 @@ pub struct Ctx<'a, H> {
     pub required_native_stack: usize,
 }
 
-impl<H> Ctx<'_, H> {
+impl<'a, H> Ctx<'a, H> {
+    pub fn new(
+        host: &'a mut H,
+        memory: CallMemory<'a>,
+        code: &'a [u8],
+        deploy_values: &'a [U256],
+        frame: &Frame<'a>,
+    ) -> Ctx<'a, H> {
+        Ctx {
+            status: Status::Running,
+            gas_left: 0,
+            host,
+            memory,
+            address: frame.address,
+            caller: frame.caller,
+            value: frame.value,
+            is_static: frame.is_static,
+            refund: 0,
+            env: frame.env,
+            input: frame.input.into(),
+            code: code.into(),
+            deploy_values: deploy_values.into(),
+            returndata: Vec::new(),
+            output: 0..0,
+            required_native_stack: 0,
+        }
+    }
+
     fn require_non_static_call(&self) -> Result<(), Status> {
         if self.is_static { Err(Status::StaticViolation) } else { Ok(()) }
     }
@@ -729,13 +756,13 @@ pub(crate) mod tests {
 
     /// Gives the answers it was set up with, and records what it was asked.
     pub(crate) struct Mock {
-        is_cold: bool,
+        pub(crate) is_cold: bool,
         /// `had_value` and `target_exists` of `Destroyed`.
-        destroyed: (bool, bool),
+        pub(crate) destroyed: (bool, bool),
         /// `original` and `previous` of `Stored`.
-        stored: (U256, U256),
+        pub(crate) stored: (U256, U256),
         /// `is_empty` and `delegate_is_cold` of `CallTarget`.
-        target: (bool, Option<bool>),
+        pub(crate) target: (bool, Option<bool>),
         /// How calls and creations end.
         pub(crate) result: CallResult,
         pub(crate) created: Option<Address>,
@@ -850,7 +877,20 @@ pub(crate) mod tests {
         let mut region = vec![0xff; 32 * (REGION + 1)];
         let aligned = region.as_ptr().align_offset(32);
         let memory = EvmMemory::new(&mut region[aligned..][..32 * REGION]);
-        let host = &mut Mock {
+        let frame = Frame {
+            gas: GAS,
+            address: ADDRESS,
+            caller: CALLER,
+            value: ANSWER,
+            input: b"input",
+            is_static: false,
+            env: &Env::default(),
+        };
+        f(&mut Ctx::new(&mut mock(), memory.start_call(), b"code", &[], &frame));
+    }
+
+    pub(crate) fn mock() -> Mock {
+        Mock {
             is_cold: false,
             destroyed: (false, false),
             stored: (U256::ZERO, U256::ZERO),
@@ -861,25 +901,7 @@ pub(crate) mod tests {
             panics: false,
             native_stack: usize::MAX,
             asked: Vec::new(),
-        };
-        f(&mut Ctx {
-            status: Status::Running,
-            gas_left: 0,
-            host,
-            memory: memory.start_call(),
-            address: ADDRESS,
-            caller: CALLER,
-            value: ANSWER,
-            is_static: false,
-            refund: 0,
-            env: &Env::default(),
-            input: b"input"[..].into(),
-            code: b"code"[..].into(),
-            deploy_values: [][..].into(),
-            returndata: Vec::new(),
-            output: 0..0,
-            required_native_stack: 0,
-        });
+        }
     }
 
     type Call = fn(&mut Ctx<Mock>, u64) -> (u64, U256);
