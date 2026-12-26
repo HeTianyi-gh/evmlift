@@ -46,6 +46,15 @@ impl Drop for OwnedModule {
 }
 
 pub fn compile<H: Host>(lifted: &Lifted, options: &Options) -> Result<NativeCode<H>, String> {
+    compile_and_inspect(lifted, options, |_| ())
+}
+
+/// `inspect` sees each function after Cranelift has optimized it.
+pub fn compile_and_inspect<H: Host>(
+    lifted: &Lifted,
+    options: &Options,
+    inspect: impl FnMut(&ir::Function),
+) -> Result<NativeCode<H>, String> {
     let mut flags = settings::builder();
     flags.set("opt_level", &options.opt_level.to_string()).map_err(|e| e.to_string())?;
     // Not an option: without frame pointers, Cranelift panics on tail calls on x86-64.
@@ -57,13 +66,18 @@ pub fn compile<H: Host>(lifted: &Lifted, options: &Options) -> Result<NativeCode
         jit.symbol(format!("{:?}", h.instruction), h.address);
     }
     let mut module = OwnedModule(ManuallyDrop::new(JITModule::new(jit)));
-    let dispatcher = define_functions(lifted, helpers, &mut module.0).map_err(|e| format!("{e:?}"))?;
+    let dispatcher = define_functions(lifted, helpers, &mut module.0, inspect).map_err(|e| format!("{e:?}"))?;
     let entry = module.0.get_finalized_function(dispatcher);
     // SAFETY: this is the signature that `Interface` gives the dispatcher.
     Ok(NativeCode { entry: unsafe { std::mem::transmute::<*const u8, _>(entry) }, _module: module })
 }
 
-fn define_functions(lifted: &Lifted, helpers: Vec<Helper>, module: &mut JITModule) -> Result<FuncId, ModuleError> {
+fn define_functions(
+    lifted: &Lifted,
+    helpers: Vec<Helper>,
+    module: &mut JITModule,
+    mut inspect: impl FnMut(&ir::Function),
+) -> Result<FuncId, ModuleError> {
     let graph = CallGraph::new(lifted);
     let c_convention = module.isa().default_call_conv();
     let mut callees = Callees { functions: Vec::new(), helpers: HashMap::new() };
@@ -91,6 +105,7 @@ fn define_functions(lifted: &Lifted, helpers: Vec<Helper>, module: &mut JITModul
         let b = FunctionBuilder::new(&mut context.func, &mut builder);
         Generator::generate(lifted, &graph, &callees, f, module, b);
         module.define_function(id, &mut context)?;
+        inspect(&context.func);
         module.clear_context(&mut context);
     }
     module.finalize_definitions()?;
@@ -476,7 +491,7 @@ impl<'a, 'b> Generator<'a, 'b> {
         };
         let result = match info.instruction {
             Instruction::STOP => return self.end_contract(Status::Success),
-            Instruction::RETURN => {
+            Instruction::RETURN | Instruction::SELFDESTRUCT => {
                 self.pop_and_call_helper(info);
                 return self.end_contract(Status::Success);
             }
@@ -585,6 +600,7 @@ impl<'a, 'b> Generator<'a, 'b> {
                 let gas = self.b.use_var(self.gas);
                 SlotValue::Word(clif::emit_u256_from_u64(&mut self.b, gas))
             }
+            // No `_`: a new instruction must not compile until this function handles it.
             Instruction::DIV
             | Instruction::SDIV
             | Instruction::MOD
@@ -594,15 +610,8 @@ impl<'a, 'b> Generator<'a, 'b> {
             | Instruction::SIGNEXTEND
             | Instruction::EXP
             | Instruction::SLOAD
-            | Instruction::SSTORE => {
-                let result = self.pop_and_call_helper(info);
-                if info.outputs == 0 {
-                    return;
-                }
-                self.word_in(result, 0)
-            }
-            // No `_`: a new instruction must not compile until this function handles it.
-            Instruction::KECCAK256
+            | Instruction::SSTORE
+            | Instruction::KECCAK256
             | Instruction::BALANCE
             | Instruction::CALLDATACOPY
             | Instruction::CODECOPY
@@ -627,9 +636,12 @@ impl<'a, 'b> Generator<'a, 'b> {
             | Instruction::CALLCODE
             | Instruction::DELEGATECALL
             | Instruction::CREATE2
-            | Instruction::STATICCALL
-            | Instruction::SELFDESTRUCT => {
-                todo!("{:?}", info.instruction)
+            | Instruction::STATICCALL => {
+                let result = self.pop_and_call_helper(info);
+                if info.outputs == 0 {
+                    return;
+                }
+                self.word_in(result, 0)
             }
         };
         self.evm_stack.push(result);
@@ -645,18 +657,19 @@ impl<'a, 'b> Generator<'a, 'b> {
         SlotValue::Flag(emit(&mut self.b, x, y))
     }
 
+    /// Returns a pointer to the result, if there is one.
     fn pop_and_call_helper(&mut self, info: &OpInfo) -> Value {
+        assert_eq!(self.callees.helpers[&info.instruction].1.words, info.inputs.max(info.outputs) as usize);
         let operands: Vec<Word> = (0..info.inputs).map(|_| self.pop_word()).collect();
         self.call_helper_on_words(info.instruction, &operands)
     }
 
-    /// Returns the address of the result, which has replaced the first word.
-    fn call_helper_on_words(&mut self, instruction: Instruction, words: &[Word]) -> Value {
-        assert_eq!(self.callees.helpers[&instruction].1.operands, words.len());
-        let address = self.scratch(words.len());
-        self.store_words(address, words);
-        self.call_helper(instruction, address);
-        address
+    /// Returns a pointer to the result, which replaces the first operand.
+    fn call_helper_on_words(&mut self, instruction: Instruction, operands: &[Word]) -> Value {
+        let pointer = self.scratch(self.callees.helpers[&instruction].1.words);
+        self.store_words(pointer, operands);
+        self.call_helper(instruction, pointer);
+        pointer
     }
 
     fn call_helper(&mut self, instruction: Instruction, last_argument: Value) {
@@ -796,10 +809,10 @@ mod tests {
     use super::*;
     use crate::DeployValue;
     use crate::EvmMemory;
-    use crate::asm::{asm, function};
-    use crate::helpers::tests::{ADDRESS, ANSWER, Asked, Mock, with_ctx};
+    use crate::helpers::tests::{ADDRESS, ANSWER, Asked, CALLER, Mock, with_ctx};
     use crate::host::Address;
     use crate::lift::lift;
+    use crate::test_utils::{asm, check_optimized, function};
     use ruint::aliases::U256;
 
     // Contracts report values with SSTORE, which the mock host records. It says that every slot is warm and zero.
@@ -817,9 +830,13 @@ mod tests {
         stored: Vec<(u64, U256)>,
     }
 
+    fn compile_checked(lifted: &Lifted, options: &Options) -> NativeCode<Mock> {
+        compile_and_inspect(lifted, options, check_optimized).unwrap()
+    }
+
     fn compile_bytes(code: &[u8], functions: &[crate::FunctionInfo]) -> NativeCode<Mock> {
         let options = &Options::default();
-        compile(&lift(code, functions, &[], options).unwrap(), options).unwrap()
+        compile_checked(&lift(code, functions, &[], options).unwrap(), options)
     }
 
     fn compile_asm(src: &str, functions: &[Function]) -> NativeCode<Mock> {
@@ -882,7 +899,7 @@ mod tests {
         let functions = [function(&labels, "f", 1, 1)];
         for &opt_level in crate::OptLevel::all() {
             let options = Options { opt_level, ..Options::default() };
-            let contract = compile(&lift(&code, &functions, &[], &options).unwrap(), &options).unwrap();
+            let contract = compile_checked(&lift(&code, &functions, &[], &options).unwrap(), &options);
             assert_eq!(run(&contract, GAS).stored, [(0, word(30))], "{opt_level}");
         }
     }
@@ -1098,7 +1115,7 @@ mod tests {
         let (code, _) = asm("0xaaaa 0x0 SSTORE 0xbbbb 0x1 SSTORE 0xcccc 0x2 SSTORE STOP");
         let sites = [(1, 1), (7, 0), (13, 1)].map(|(start, id)| DeployValue { id, start, len: 2 });
         let options = &Options::default();
-        let contract = compile(&lift(&code, &[], &sites, options).unwrap(), options).unwrap();
+        let contract = compile_checked(&lift(&code, &[], &sites, options).unwrap(), options);
         let values: &[U256] = vec![wide(10), wide(20)].leak();
         let end = run_with(&contract, GAS, |ctx| ctx.deploy_values = values.into());
         assert_eq!(end.stored, [(0, wide(20)), (1, wide(10)), (2, wide(20))]);
@@ -1123,6 +1140,161 @@ mod tests {
             }
         }
         assert_eq!(run(&compile_asm("0x1 0x0 RETURN", &[]), 8).status, Status::OutOfGas);
+    }
+
+    fn low_address(last_byte: u8) -> Address {
+        let mut address = [0; 20];
+        address[19] = last_byte;
+        address
+    }
+
+    /// Stores the bytes 0 to 31 in EVM memory.
+    fn fill_first_word() -> String {
+        format!("0x{} 0x0 MSTORE", (0..32).map(|i| format!("{i:02x}")).collect::<String>())
+    }
+
+    #[test]
+    fn helpers_ask_the_host() {
+        use crate::host::CallKind::*;
+        let account = low_address(7);
+        let (balance, target) = (Asked::Balance, Asked::CallTarget(account));
+        let bytes = vec![2, 3, 4];
+        let log = |topics| Asked::Log(ADDRESS, (1..=topics).map(word).collect(), bytes.clone());
+        let call = |kind, gas, address, caller, value, is_static| {
+            vec![target.clone(), Asked::Call(kind, gas, [account, address, caller], value, bytes.clone(), is_static)]
+        };
+        let expected = [
+            ("0x7 BALANCE", vec![balance(account)]),
+            ("SELFBALANCE", vec![balance(ADDRESS)]),
+            ("0x7 EXTCODESIZE", vec![Asked::CodeSize(account)]),
+            ("0x7 EXTCODEHASH", vec![Asked::CodeHash(account)]),
+            ("0x3 0x2 0x1 0x7 EXTCODECOPY", vec![Asked::CodeSize(account), Asked::CodeCopy(account, 2, 3)]),
+            ("0x7 BLOCKHASH", vec![Asked::BlockHash(word(7))]),
+            ("0x7 BLOBHASH", vec![Asked::BlobHash(word(7))]),
+            ("0x7 TLOAD", vec![Asked::Tload(ADDRESS, word(7))]),
+            ("0x7 0x8 TSTORE", vec![Asked::Tstore(ADDRESS, word(8), word(7))]),
+            ("0x3 0x2 LOG0", vec![log(0)]),
+            ("0x1 0x3 0x2 LOG1", vec![log(1)]),
+            ("0x2 0x1 0x3 0x2 LOG2", vec![log(2)]),
+            ("0x3 0x2 0x1 0x3 0x2 LOG3", vec![log(3)]),
+            ("0x4 0x3 0x2 0x1 0x3 0x2 LOG4", vec![log(4)]),
+            // The value adds 2300 gas.
+            ("0x0 0x0 0x3 0x2 0x1 0x7 0x9 CALL", call(Call, 2309, account, ADDRESS, word(1), false)),
+            ("0x0 0x0 0x3 0x2 0x1 0x7 0x9 CALLCODE", call(CallCode, 2309, ADDRESS, ADDRESS, word(1), false)),
+            ("0x0 0x0 0x3 0x2 0x7 0x9 DELEGATECALL", call(DelegateCall, 9, ADDRESS, CALLER, ANSWER, false)),
+            ("0x0 0x0 0x3 0x2 0x7 0x9 STATICCALL", call(StaticCall, 9, account, ADDRESS, word(0), true)),
+            ("0x7 SELFDESTRUCT", vec![Asked::Selfdestruct(ADDRESS, account)]),
+        ];
+        for (src, expected) in expected {
+            let contract = compile_asm(&format!("{} {src} STOP", fill_first_word()), &[]);
+            with_ctx(|ctx| {
+                // SAFETY: the contract makes no internal calls.
+                unsafe { contract.run(ctx, GAS) };
+                assert_eq!((ctx.status, &ctx.host.asked), (Status::Success, &expected), "{src}");
+            });
+        }
+        for (src, expected_salt) in [("0x3 0x2 0x1 CREATE", None), ("0x9 0x3 0x2 0x1 CREATE2", Some(word(9)))] {
+            let contract = compile_asm(&format!("{} {src} STOP", fill_first_word()), &[]);
+            with_ctx(|ctx| {
+                // SAFETY: the contract makes no internal calls.
+                unsafe { contract.run(ctx, GAS) };
+                let [Asked::Create(_, caller, value, init_code, salt)] = &ctx.host.asked[..] else { panic!("{src}") };
+                assert_eq!((*caller, *value, init_code, *salt), (ADDRESS, word(1), &bytes, expected_salt), "{src}");
+            });
+        }
+    }
+
+    #[test]
+    fn helpers_end_the_contract() {
+        let far = "0x10000000000"; // no gas pays for EVM memory up to there
+        let copy = |instruction| (format!("0x1 PUSH0 {far} {instruction}"), Status::OutOfGas);
+        let call = |instruction| (format!("PUSH0 PUSH0 0x1 {far} PUSH0 0x7 0x9 {instruction}"), Status::OutOfGas);
+        let in_static_call = |src: &str| (src.to_string(), Status::StaticViolation);
+        let if_host_fails = |src: &str| (src.to_string(), Status::InternalError);
+        let sources = [
+            in_static_call("PUSH0 PUSH0 SSTORE"),
+            in_static_call("PUSH0 PUSH0 TSTORE"),
+            in_static_call("PUSH0 PUSH0 LOG0"),
+            in_static_call("PUSH0 PUSH0 PUSH0 LOG1"),
+            in_static_call("PUSH0 PUSH0 PUSH0 PUSH0 LOG2"),
+            in_static_call("PUSH0 PUSH0 PUSH0 PUSH0 PUSH0 LOG3"),
+            in_static_call("PUSH0 PUSH0 PUSH0 PUSH0 PUSH0 PUSH0 LOG4"),
+            in_static_call("PUSH0 PUSH0 PUSH0 CREATE"),
+            in_static_call("PUSH0 PUSH0 PUSH0 PUSH0 CREATE2"),
+            in_static_call("PUSH0 PUSH0 PUSH0 PUSH0 0x1 0x7 0x9 CALL"),
+            in_static_call("0x7 SELFDESTRUCT"),
+            if_host_fails("PUSH0 SLOAD"),
+            if_host_fails("0x7 BALANCE"),
+            if_host_fails("SELFBALANCE"),
+            if_host_fails("0x7 EXTCODESIZE"),
+            if_host_fails("0x7 EXTCODEHASH"),
+            if_host_fails("0x7 BLOCKHASH"),
+            copy("CALLDATACOPY"),
+            copy("CODECOPY"),
+            copy("MCOPY"),
+            copy("0x7 EXTCODECOPY"),
+            (format!("0x1 {far} KECCAK256"), Status::OutOfGas),
+            call("CALLCODE"),
+            call("DELEGATECALL"),
+            call("STATICCALL"),
+            ("0x1 PUSH0 PUSH0 RETURNDATACOPY".to_string(), Status::ReturnDataOutOfBounds),
+        ];
+        for (src, status) in sources {
+            // From an internal function, too.
+            for start in ["", "@f JUMP f:"] {
+                let functions: &[Function] = if start.is_empty() { &[] } else { &[("f", 0, 0)] };
+                let contract = compile_asm(&format!("{start} {src} 0x99 TLOAD STOP"), functions);
+                with_ctx(|ctx| {
+                    ctx.is_static = status == Status::StaticViolation;
+                    ctx.host.fails_at = (status == Status::InternalError).then_some(0);
+                    // SAFETY: the tests need far less than a thread's native stack.
+                    unsafe { contract.run(ctx, GAS) };
+                    let goes_on = ctx.host.asked.contains(&Asked::Tload(ADDRESS, word(0x99)));
+                    assert_eq!((ctx.status, goes_on), (status, false), "{src}");
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn helpers_that_use_evm_memory() {
+        let first_bytes = |bytes: &[u8]| {
+            let mut word: [u8; 32] = std::array::from_fn(|i| i as u8);
+            word[1..][..bytes.len()].copy_from_slice(bytes);
+            U256::from_be_bytes(word)
+        };
+        // A call leaves "returned" as return data. The input is "input", and the code "code".
+        let call = "PUSH0 PUSH0 PUSH0 PUSH0 0x7 0x9 STATICCALL POP";
+        for (src, expected) in [
+            ("0x3 0x2 0x1 CALLDATACOPY 0x0 MLOAD", first_bytes(b"put")),
+            ("0x3 0x2 0x1 CODECOPY 0x0 MLOAD", first_bytes(b"de\0")),
+            ("0x3 0x2 0x1 RETURNDATACOPY 0x0 MLOAD", first_bytes(b"tur")),
+            ("0x3 0x2 0x1 MCOPY 0x0 MLOAD", first_bytes(&[2, 3, 4])),
+            ("0x3 0x1 0x0 0x0 0x7 0x9 STATICCALL POP 0x0 MLOAD", first_bytes(b"ret")),
+            ("RETURNDATASIZE", word(8)),
+            ("0x3 0x2 KECCAK256", U256::from_be_bytes(helpers::keccak(&[2, 3, 4]))),
+        ] {
+            let contract = compile_asm(&format!("{} {call} {src} 0x0 SSTORE STOP", fill_first_word()), &[]);
+            let end = run_with(&contract, GAS, |ctx| ctx.host.result.output = b"returned".to_vec());
+            assert_eq!(end.stored, [(0, expected)], "{src}");
+        }
+    }
+
+    #[test]
+    fn results_of_helpers() {
+        for (src, expected) in [
+            ("0x7 BALANCE", ANSWER),
+            ("SELFBALANCE", ANSWER),
+            ("0x7 TLOAD", ANSWER),
+            ("RETURNDATASIZE", word(0)),
+            ("PUSH0 PUSH0 PUSH0 PUSH0 0x7 0x9 STATICCALL", word(1)),
+            ("PUSH0 PUSH0 PUSH0 CREATE", word(0xc0)),
+        ] {
+            let contract = compile_asm(&format!("0x99 {src} 0x0 SSTORE 0x1 SSTORE STOP"), &[]);
+            // The mock's callee uses up what it gets, which is all but 1/64.
+            let end = run_with(&contract, 10 * GAS, |ctx| ctx.host.created = Some(low_address(0xc0)));
+            assert_eq!(end.stored, [(0, expected), (1, word(0x99))], "{src}");
+        }
     }
 
     #[test]

@@ -95,7 +95,7 @@ fn run<H>(ctx: &mut Ctx<H>, mut gas: u64, helper: impl FnOnce(&mut Ctx<H>, &mut 
     gas
 }
 
-/// Declares what generated code calls, so that no helper lacks "C-unwind". `a: 2` stands for two operands. Only helpers
+/// Declares what generated code calls, so that no helper lacks "C-unwind". `a: 2` stands for two words. Only helpers
 /// that take `gas` may end the contract: generated code does not check the others.
 macro_rules! helpers {
     ($($(#[$doc:meta])* fn $name:ident $params:tt $body:block)*) => {
@@ -388,6 +388,10 @@ helpers! {
         copy(&mut ctx.memory, gas, &ctx.code, *a)
     }
 
+    fn returndatasize(ctx, a: 1) {
+        a[0] = U256::from(ctx.returndata.len());
+    }
+
     fn returndatacopy(ctx, gas, a: 3) {
         // Unlike other sources, this one does not read as zero beyond its end (EIP-211).
         if a[1].checked_add(a[2]).is_none_or(|end| end > U256::from(ctx.returndata.len())) {
@@ -594,8 +598,9 @@ helpers! {
 pub struct Helper {
     pub instruction: Instruction,
     pub address: *const u8,
-    /// Zero if its last argument is a number.
-    pub operands: usize,
+    /// Words that the last argument points to: the operands, or one for the result if there are none. Zero if the last
+    /// argument is a number.
+    pub words: usize,
     pub takes_ctx: bool,
     /// Takes the gas left, and returns the gas left. It may end the contract.
     pub takes_gas: bool,
@@ -605,25 +610,25 @@ pub struct Helper {
 pub fn table<H: Host>() -> Vec<Helper> {
     // The types make sure that a `Helper` describes its function.
     fn pure<const N: usize>(instruction: Instruction, f: extern "C-unwind" fn(&mut [U256; N])) -> Helper {
-        Helper { instruction, address: f as *const u8, operands: N, takes_ctx: false, takes_gas: false }
+        Helper { instruction, address: f as *const u8, words: N, takes_ctx: false, takes_gas: false }
     }
     fn with_ctx<H, const N: usize>(
         instruction: Instruction,
         f: extern "C-unwind" fn(&mut Ctx<H>, &mut [U256; N]),
     ) -> Helper {
-        Helper { instruction, address: f as *const u8, operands: N, takes_ctx: true, takes_gas: false }
+        Helper { instruction, address: f as *const u8, words: N, takes_ctx: true, takes_gas: false }
     }
     fn with_gas<H, const N: usize>(
         instruction: Instruction,
         f: extern "C-unwind" fn(&mut Ctx<H>, u64, &mut [U256; N]) -> u64,
     ) -> Helper {
-        Helper { instruction, address: f as *const u8, operands: N, takes_ctx: true, takes_gas: true }
+        Helper { instruction, address: f as *const u8, words: N, takes_ctx: true, takes_gas: true }
     }
     fn with_gas_and_number<H>(
         instruction: Instruction,
         f: extern "C-unwind" fn(&mut Ctx<H>, u64, u64) -> u64,
     ) -> Helper {
-        Helper { instruction, address: f as *const u8, operands: 0, takes_ctx: true, takes_gas: true }
+        Helper { instruction, address: f as *const u8, words: 0, takes_ctx: true, takes_gas: true }
     }
     vec![
         pure(Instruction::DIV, div),
@@ -634,12 +639,39 @@ pub fn table<H: Host>() -> Vec<Helper> {
         pure(Instruction::MULMOD, mulmod),
         pure(Instruction::SIGNEXTEND, signextend),
         with_ctx(Instruction::CALLDATALOAD, calldataload::<H>),
+        with_ctx(Instruction::RETURNDATASIZE, returndatasize::<H>),
         with_gas_and_number(Instruction::MLOAD, grow_memory::<H>),
         with_gas_and_number(Instruction::MSTORE, grow_memory::<H>),
         with_gas_and_number(Instruction::MSTORE8, grow_memory::<H>),
         with_gas(Instruction::EXP, exp::<H>),
         with_gas(Instruction::SLOAD, sload::<H>),
         with_gas(Instruction::SSTORE, sstore::<H>),
+        with_gas(Instruction::KECCAK256, keccak256::<H>),
+        with_gas(Instruction::BALANCE, balance::<H>),
+        with_gas(Instruction::SELFBALANCE, selfbalance::<H>),
+        with_gas(Instruction::CALLDATACOPY, calldatacopy::<H>),
+        with_gas(Instruction::CODECOPY, codecopy::<H>),
+        with_gas(Instruction::RETURNDATACOPY, returndatacopy::<H>),
+        with_gas(Instruction::MCOPY, mcopy::<H>),
+        with_gas(Instruction::EXTCODESIZE, extcodesize::<H>),
+        with_gas(Instruction::EXTCODECOPY, extcodecopy::<H>),
+        with_gas(Instruction::EXTCODEHASH, extcodehash::<H>),
+        with_gas(Instruction::BLOCKHASH, blockhash::<H>),
+        with_gas(Instruction::BLOBHASH, blobhash::<H>),
+        with_gas(Instruction::TLOAD, tload::<H>),
+        with_gas(Instruction::TSTORE, tstore::<H>),
+        with_gas(Instruction::LOG0, log0::<H>),
+        with_gas(Instruction::LOG1, log1::<H>),
+        with_gas(Instruction::LOG2, log2::<H>),
+        with_gas(Instruction::LOG3, log3::<H>),
+        with_gas(Instruction::LOG4, log4::<H>),
+        with_gas(Instruction::CREATE, create::<H>),
+        with_gas(Instruction::CREATE2, create2::<H>),
+        with_gas(Instruction::CALL, call::<H>),
+        with_gas(Instruction::CALLCODE, callcode::<H>),
+        with_gas(Instruction::DELEGATECALL, delegatecall::<H>),
+        with_gas(Instruction::STATICCALL, staticcall::<H>),
+        with_gas(Instruction::SELFDESTRUCT, selfdestruct::<H>),
         with_gas(Instruction::RETURN, output::<H>),
         with_gas(Instruction::REVERT, output::<H>),
     ]
@@ -684,10 +716,10 @@ pub(crate) mod tests {
         /// `is_empty` and `delegate_is_cold` of `CallTarget`.
         target: (bool, Option<bool>),
         /// How calls and creations end.
-        result: CallResult,
-        created: Option<Address>,
+        pub(crate) result: CallResult,
+        pub(crate) created: Option<Address>,
         /// Index of the question that the host fails to answer.
-        fails_at: Option<usize>,
+        pub(crate) fails_at: Option<usize>,
         pub(crate) asked: Vec<Asked>,
     }
 
@@ -765,7 +797,7 @@ pub(crate) mod tests {
     /// Words in the region for EVM memory.
     const REGION: usize = 64;
     pub(crate) const ADDRESS: Address = [0xad; 20];
-    const CALLER: Address = [0xca; 20];
+    pub(crate) const CALLER: Address = [0xca; 20];
 
     const NONE: U256 = U256::ZERO;
     const ALL: U256 = U256::MAX;

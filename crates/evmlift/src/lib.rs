@@ -8,7 +8,7 @@ const _: () = assert!(usize::BITS == 64, "EVM memory offsets need 64 bits");
 const _: () = assert!(cfg!(target_endian = "little"), "generated code swaps the bytes of big-endian data");
 
 #[cfg(test)]
-mod asm;
+mod test_utils;
 // Hidden modules are internals, public only for our own tests.
 #[doc(hidden)]
 pub mod analysis;

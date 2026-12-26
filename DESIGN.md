@@ -156,6 +156,8 @@ The checks:
 - **Per contract:** a validator, independent of the lifter, compares bytecode with CLIF: values, control flow, effect
   order, gas and EVM stack checks. It runs in CI over the contract corpus, and on demand with `evmlift validate`. It is
   not part of `compile`.
+- **Generated code:** the optimized CLIF of every contract in the corpus has no trapping instructions, indirect calls or
+  jump tables. Like the validator, this runs in CI and with `evmlift validate`, not in `compile`.
 - **End to end:** real transactions must reproduce the chain's result (see *Transaction benchmark*). Execution is also
 compared with revm, results and gas exactly, and fuzzed with mutated bytecode and hostile inputs. Every executed
 instruction must be one the verifier reached.
@@ -221,8 +223,7 @@ Bytecode and inputs are untrusted. Native code must not touch memory it does not
 crash, hang or exhaust the host.
 
 - **Data:** every access is bounds-checked with full 256-bit offsets.
-- **Control:** no indirect calls or jump tables. Calls go only to lifted functions and known helpers, checked on the
-  optimized CLIF.
+- **Control:** no indirect calls or jump tables. Calls go only to lifted functions and known helpers.
 - **Traps:** no trapping instructions are emitted. Code the verifier did not reach aborts with `InternalError`.
 - **EVM memory:** growth is paid for first, and never leaves the embedder's region: when that is full, the execution
   aborts with `OutOfMemory`.

@@ -587,7 +587,7 @@ impl<'a> Analysis<'a> {
 pub(crate) mod tests {
     use super::Issue::*;
     use super::*;
-    use crate::asm::{asm, function, unhex};
+    use crate::test_utils::{asm, function, unhex};
 
     /// `fns`: name, parameters, results.
     fn lift_asm(src: &str, fns: &[(&str, u16, u16)]) -> Result<Lifted, Issues> {
