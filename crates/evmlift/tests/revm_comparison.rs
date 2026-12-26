@@ -2,6 +2,9 @@
 //!
 //! The environment variables `SEED` and `PROGRAMS` select other programs and more of them.
 
+mod common;
+
+use common::{HostOverRevm, Nested, Random, Revm, env, interpret, spec_id};
 use evmlift::analysis::CallGraph;
 use evmlift::codegen::compile_and_inspect;
 use evmlift::helpers::{Ctx, Status};
@@ -10,23 +13,13 @@ use evmlift::lift::{Code, lift};
 use evmlift::opcode::PUSH32;
 use evmlift::{DeployValue, EvmMemory, FunctionInfo, OptLevel, Options, Spec};
 use revm::bytecode::Bytecode;
-use revm::context::result::EVMError;
 use revm::context::{BlockEnv, CfgEnv, ContextTr, JournalTr, TxEnv};
 use revm::context_interface::host::Host as RevmHost;
 use revm::database::InMemoryDB;
-use revm::handler::{EthFrame, FrameResult};
-use revm::interpreter::instructions::{gas_table_spec, instruction_table};
-use revm::interpreter::interpreter::{EthInterpreter, ExtBytecode};
-use revm::interpreter::{
-    CallInput, CallOutcome, CallScheme, CreateOutcome, CreateScheme, FrameInput, Gas, InputsImpl, InstructionResult,
-    Interpreter, InterpreterAction, InterpreterResult, SharedMemory,
-};
-use revm::primitives::hardfork::SpecId;
 use revm::primitives::{BLOCK_HASH_HISTORY, Log};
 use revm::state::AccountInfo;
 use revm::{Context, MainContext};
 use ruint::aliases::U256;
-use std::convert::Infallible;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 // `test_utils.rs` belongs to the crate, and names these two as `crate::lift` and `crate::opcode`.
@@ -44,43 +37,6 @@ const ACCOUNTS: [Address; 5] =
 const VALUE: U256 = U256::from_limbs([1, 2, 3, 4]);
 /// Programs only use the storage slots below this.
 const STORAGE_SLOTS: usize = 6;
-
-/// SplitMix64.
-struct Random(u64);
-
-impl Random {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
-        let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        let z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
-    }
-
-    fn one_in(&mut self, n: usize) -> bool {
-        self.below(n) == 0
-    }
-
-    fn pick<T: Copy>(&mut self, from: &[T]) -> T {
-        from[self.below(from.len())]
-    }
-
-    /// Often one at which carries, signs or limits change something.
-    fn word(&mut self) -> U256 {
-        let small = U256::from(self.below(300));
-        match self.below(4) {
-            0 => small,
-            1 => !small,
-            _ => U256::from_limbs(std::array::from_fn(|_| {
-                let any = self.next();
-                self.pick(&[0, 1, u64::MAX, 1 << 63, any])
-            })),
-        }
-    }
-}
 
 /// Instructions with one result, and how many operands they take.
 const OPERATIONS: [(&str, usize); 47] = [
@@ -492,13 +448,14 @@ struct State {
 }
 
 /// Calls and creations so far, as text.
-type Requests = Vec<String>;
+#[derive(Default)]
+struct Requests(Vec<String>);
 
 /// Stands for running a call or a creation. The result depends on everything in the request.
 fn answer(requests: &mut Requests, request: String, gas: u64) -> CallResult {
     let mut hasher = DefaultHasher::new();
     request.hash(&mut hasher);
-    requests.push(request);
+    requests.0.push(request);
     let mut random = Random(hasher.finish());
     let outcome = random.pick(&[Outcome::Success, Outcome::Success, Outcome::Success, Outcome::Revert, Outcome::Halt]);
     if outcome == Outcome::Halt {
@@ -510,11 +467,20 @@ fn answer(requests: &mut Requests, request: String, gas: u64) -> CallResult {
     CallResult { outcome, gas_left: gas - used, refund: random.below(5000) as i64, output }
 }
 
+impl Nested for Requests {
+    fn call(host: &mut HostOverRevm<Requests>, request: &CallRequest) -> CallResult {
+        answer(&mut host.nested, format!("{request:?}"), request.gas)
+    }
+    fn create(host: &mut HostOverRevm<Requests>, request: &CreateRequest) -> (CallResult, Option<Address>) {
+        let result = answer(&mut host.nested, format!("{request:?}"), request.gas);
+        let created = (result.outcome == Outcome::Success).then_some(CREATED);
+        (result, created)
+    }
+}
+
 const CREATED: Address = *b"address of creations";
 
 const BLOCK_NUMBER: u64 = 0x1111;
-
-type Revm = Context<BlockEnv, TxEnv, CfgEnv, InMemoryDB>;
 
 fn new_revm(spec: Spec, storage: &[U256; STORAGE_SLOTS]) -> Revm {
     let mut db = InMemoryDB::default();
@@ -554,14 +520,6 @@ fn new_revm(spec: Spec, storage: &[U256; STORAGE_SLOTS]) -> Revm {
     revm
 }
 
-fn spec_id(spec: Spec) -> SpecId {
-    match spec {
-        Spec::Cancun => SpecId::CANCUN,
-        Spec::Prague => SpecId::PRAGUE,
-        Spec::Osaka => SpecId::OSAKA,
-    }
-}
-
 fn state_of(revm: &mut Revm) -> State {
     let slots: [U256; STORAGE_SLOTS] = std::array::from_fn(U256::from);
     State {
@@ -572,173 +530,17 @@ fn state_of(revm: &mut Revm) -> State {
     }
 }
 
-struct HostOverRevm {
-    revm: Revm,
-    requests: Requests,
-}
-
-impl Host for HostOverRevm {
-    fn sload(&mut self, address: &Address, key: U256) -> Option<(U256, bool)> {
-        RevmHost::sload(&mut self.revm, address.into(), key).map(|s| (s.data, s.is_cold))
-    }
-    fn sstore(&mut self, address: &Address, key: U256, value: U256) -> Option<Stored> {
-        let s = RevmHost::sstore(&mut self.revm, address.into(), key, value)?;
-        Some(Stored { original: s.original_value, previous: s.present_value, is_cold: s.is_cold })
-    }
-    fn tload(&mut self, address: &Address, key: U256) -> U256 {
-        RevmHost::tload(&mut self.revm, address.into(), key)
-    }
-    fn tstore(&mut self, address: &Address, key: U256, value: U256) {
-        RevmHost::tstore(&mut self.revm, address.into(), key, value)
-    }
-    fn log(&mut self, address: &Address, topics: &[U256], data: &[u8]) {
-        let topics = topics.iter().map(|&topic| topic.into()).collect();
-        RevmHost::log(&mut self.revm, Log::new_unchecked(address.into(), topics, data.to_vec().into()));
-    }
-    fn balance(&mut self, account: &Address) -> Option<(U256, bool)> {
-        RevmHost::balance(&mut self.revm, account.into()).map(|b| (b.data, b.is_cold))
-    }
-    fn code_size(&mut self, account: &Address) -> Option<(u64, bool)> {
-        self.revm.load_account_code(account.into()).map(|code| (code.data.len() as u64, code.is_cold))
-    }
-    fn code_hash(&mut self, account: &Address) -> Option<(U256, bool)> {
-        self.revm.load_account_code_hash(account.into()).map(|hash| (hash.data.into(), hash.is_cold))
-    }
-    fn code_copy(&mut self, account: &Address, offset: u64, to: &mut [u8]) -> Option<()> {
-        let code = self.revm.load_account_code(account.into())?.data;
-        let from = code.get(offset as usize..).unwrap_or_default();
-        let len = from.len().min(to.len());
-        to[..len].copy_from_slice(&from[..len]);
-        to[len..].fill(0);
-        Some(())
-    }
-    fn block_hash(&mut self, number: U256) -> Option<U256> {
-        let blocks_ago = U256::from(BLOCK_NUMBER).checked_sub(number).unwrap_or_default();
-        if blocks_ago.is_zero() || blocks_ago > U256::from(BLOCK_HASH_HISTORY) {
-            return Some(U256::ZERO);
-        }
-        RevmHost::block_hash(&mut self.revm, number.to()).map(Into::into)
-    }
-    fn blob_hash(&mut self, index: U256) -> U256 {
-        RevmHost::blob_hash(&self.revm, index.saturating_to()).unwrap_or_default()
-    }
-    fn call_target(&mut self, code_address: &Address) -> Option<CallTarget> {
-        let a = self.revm.load_account_delegated(code_address.into())?;
-        Some(CallTarget { is_cold: a.is_cold, is_empty: a.is_empty, delegate_is_cold: a.is_delegate_account_cold })
-    }
-    fn call(&mut self, request: &CallRequest) -> CallResult {
-        answer(&mut self.requests, format!("{request:?}"), request.gas)
-    }
-    fn create(&mut self, request: &CreateRequest) -> (CallResult, Option<Address>) {
-        let result = answer(&mut self.requests, format!("{request:?}"), request.gas);
-        let created = (result.outcome == Outcome::Success).then_some(CREATED);
-        (result, created)
-    }
-    fn selfdestruct(&mut self, address: &Address, target: &Address) -> Option<Destroyed> {
-        let d = RevmHost::selfdestruct(&mut self.revm, address.into(), target.into(), false).ok()?;
-        Some(Destroyed { is_cold: d.is_cold, had_value: d.had_value, target_exists: d.target_exists })
-    }
-}
-
-fn env(revm: &Revm) -> Env {
-    Env {
-        origin: revm.caller().into(),
-        gas_price: revm.effective_gas_price(),
-        coinbase: revm.beneficiary().into(),
-        timestamp: revm.timestamp(),
-        number: revm.block_number(),
-        prevrandao: revm.prevrandao().unwrap(),
-        gas_limit: revm.gas_limit(),
-        chain_id: revm.chain_id(),
-        base_fee: revm.basefee(),
-        blob_base_fee: revm.blob_gasprice(),
-    }
-}
-
-fn run_in_revm(mut revm: Revm, spec: Spec, code: &[u8], input: &[u8], gas: u64, is_static: bool) -> (End, Requests) {
-    let inputs = InputsImpl {
-        target_address: ADDRESS.into(),
-        bytecode_address: None,
-        caller_address: CALLER.into(),
-        input: CallInput::Bytes(input.to_vec().into()),
-        call_value: VALUE,
-    };
-    let bytecode = ExtBytecode::new(Bytecode::new_raw(code.to_vec().into()));
-    let mut frame = EthFrame::<EthInterpreter>::default();
-    frame.interpreter = Interpreter::new(SharedMemory::new(), bytecode, inputs, is_static, spec_id(spec), gas);
-    let mut requests = Vec::new();
-    let result = loop {
-        match frame.interpreter.run_plain(&instruction_table(), &gas_table_spec(spec_id(spec)), &mut revm) {
-            InterpreterAction::Return(result) => break result,
-            InterpreterAction::NewFrame(input) => {
-                let result = answer_revm(&frame.interpreter.memory, &mut requests, input);
-                // `return_result` ends it again.
-                frame.interpreter.memory.new_child_context();
-                frame.return_result::<_, EVMError<Infallible>>(&mut revm, result).unwrap();
-            }
-        }
-    };
-    let (gas_left, output) = (result.gas.remaining(), result.output.to_vec());
-    let end = match result.result {
-        InstructionResult::Revert => End::Revert { gas_left, output },
-        r if r.is_ok() => End::Success { gas_left, output, refund: result.gas.refunded(), state: state_of(&mut revm) },
+fn run_in_revm(revm: Revm, spec: Spec, code: &[u8], input: &[u8], gas: u64, is_static: bool) -> (End, Vec<String>) {
+    let mut host = HostOverRevm { revm, nested: Requests::default() };
+    let env = Env::default(); // the interpreter asks `revm`
+    let frame = Frame { gas, address: ADDRESS, caller: CALLER, value: VALUE, input, is_static, env: &env };
+    let CallResult { outcome, gas_left, refund, output } = interpret(&mut host, spec, code, &frame);
+    let end = match outcome {
+        Outcome::Success => End::Success { gas_left, output, refund, state: state_of(&mut host.revm) },
+        Outcome::Revert => End::Revert { gas_left, output },
         _ => End::Halt,
     };
-    (end, requests)
-}
-
-fn answer_revm(memory: &SharedMemory, requests: &mut Requests, input: FrameInput) -> FrameResult {
-    let interpreter_result = |gas, result: CallResult| {
-        let mut left = Gas::new(gas);
-        assert!(left.record_regular_cost(gas - result.gas_left));
-        left.record_refund(result.refund);
-        let status = match result.outcome {
-            Outcome::Success => InstructionResult::Return,
-            Outcome::Revert => InstructionResult::Revert,
-            _ => InstructionResult::OutOfGas,
-        };
-        InterpreterResult::new(status, result.output.into(), left)
-    };
-    match input {
-        FrameInput::Call(call) => {
-            let CallInput::SharedBuffer(range) = call.input.clone() else { panic!("the input is in EVM memory") };
-            // An empty range may lie anywhere.
-            let input = if range.is_empty() { Vec::new() } else { memory.global_slice_range(range).to_vec() };
-            let request = CallRequest {
-                kind: match call.scheme {
-                    CallScheme::Call => CallKind::Call,
-                    CallScheme::CallCode => CallKind::CallCode,
-                    CallScheme::DelegateCall => CallKind::DelegateCall,
-                    CallScheme::StaticCall => CallKind::StaticCall,
-                },
-                gas: call.gas_limit,
-                code_address: call.bytecode_address.into(),
-                address: call.target_address.into(),
-                caller: call.caller.into(),
-                value: call.value.get(),
-                input: &input,
-                is_static: call.is_static,
-            };
-            let result = answer(requests, format!("{request:?}"), request.gas);
-            FrameResult::Call(CallOutcome::new(interpreter_result(request.gas, result), call.return_memory_offset))
-        }
-        FrameInput::Create(create) => {
-            let request = CreateRequest {
-                gas: create.gas_limit(),
-                caller: create.caller().into(),
-                value: create.value(),
-                init_code: create.init_code(),
-                salt: match create.scheme() {
-                    CreateScheme::Create2 { salt } => Some(salt),
-                    _ => None,
-                },
-            };
-            let result = answer(requests, format!("{request:?}"), request.gas);
-            let created = (result.outcome == Outcome::Success).then_some(CREATED.into());
-            FrameResult::Create(CreateOutcome::new(interpreter_result(request.gas, result), created))
-        }
-        FrameInput::Empty => panic!("no request"),
-    }
+    (end, host.nested.0)
 }
 
 #[test]
@@ -791,7 +593,7 @@ fn compare_random_programs(seed: u64, programs: u64) {
             }
         }
         let lifted = lift(&template, &functions, &sites, &options).unwrap();
-        let native = compile_and_inspect::<HostOverRevm>(&lifted, &options, check_optimized).unwrap();
+        let native = compile_and_inspect::<HostOverRevm<Requests>>(&lifted, &options, check_optimized).unwrap();
 
         // Reading beyond the input would find the ones.
         let mut input = [1; 200];
@@ -802,7 +604,7 @@ fn compare_random_programs(seed: u64, programs: u64) {
         let mut run_natively = |gas| {
             let revm = new_revm(spec, &storage);
             let env = env(&revm);
-            let mut host = HostOverRevm { revm, requests: Vec::new() };
+            let mut host = HostOverRevm { revm, nested: Requests::default() };
             let memory = EvmMemory::new(&mut region);
             let frame = Frame { gas, address: ADDRESS, caller: CALLER, value: VALUE, input, is_static, env: &env };
             let mut ctx = Ctx::new(&mut host, memory.start_call(), &code, &values, &frame);
@@ -817,7 +619,7 @@ fn compare_random_programs(seed: u64, programs: u64) {
                 Status::Running | Status::OutOfMemory | Status::InternalError => panic!("{status:?}"),
                 _ => End::Halt,
             };
-            (end, host.requests)
+            (end, host.nested.0)
         };
         let mut check = |gas| {
             let (end, requests) = run_natively(gas);
