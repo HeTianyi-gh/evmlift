@@ -23,9 +23,12 @@ use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// Version of solc, and the optimizer's `runs`.
-const COMPILERS: [(&str, u32); 6] =
-    [("0.8.35", 200), ("0.8.35", 1), ("0.8.35", 1_000_000), ("0.8.28", 200), ("0.8.24", 200), ("0.8.17", 200)];
+/// Version of solc, and the optimizer's `runs`. For arm64, there are no builds of solc before 0.8.31.
+const COMPILERS: &[(&str, u32)] = if cfg!(target_arch = "aarch64") {
+    &[("0.8.35", 200), ("0.8.35", 1), ("0.8.35", 1_000_000)]
+} else {
+    &[("0.8.35", 200), ("0.8.35", 1), ("0.8.35", 1_000_000), ("0.8.28", 200), ("0.8.24", 200), ("0.8.17", 200)]
+};
 const USER: Address = *b"user of the contract";
 const E18: U256 = U256::from_limbs([1_000_000_000_000_000_000, 0, 0, 0]);
 const AMPLE_GAS: u64 = 1 << 50;
@@ -289,7 +292,7 @@ fn input(signature: &str, arguments: &[U256]) -> Vec<u8> {
 /// Run a test for each compiler, on threads with enough native stack for the interpreter to nest calls.
 fn for_each_compiler(test: impl Fn((&str, u32)) + Sync) {
     std::thread::scope(|scope| {
-        for compiler in COMPILERS {
+        for &compiler in COMPILERS {
             let test = &test;
             std::thread::Builder::new().stack_size(1 << 30).spawn_scoped(scope, move || test(compiler)).unwrap();
         }
@@ -418,7 +421,7 @@ fn recursion_up_to_the_evms_limits() {
 /// An overflow would end the process.
 #[test]
 fn recursion_on_native_stacks_of_any_size() {
-    for compiler in COMPILERS {
+    for &compiler in COMPILERS {
         let compiled = compile_contracts(compiler, &["Recursion"]);
         let run_all = |native_stack: usize, native: u32| {
             let run_all = || {

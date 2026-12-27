@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    # Unlike the default, this fails if any command of a pipe does.
+    shell: bash
+
+jobs:
+  test:
+    name: test, ${{ matrix.arch }}
+    strategy: &architectures
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 24.04 has libgcc 14.2, which can lose the unwind information of generated code (GCC bug 119151).
+          - { arch: x86-64, runner: ubuntu-26.04 }
+          - { arch: arm64, runner: ubuntu-26.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install solc
+        if: matrix.arch == 'x86-64'
+        run: python3 tools/corpus/toolchain.py
+      - name: Install solc
+        if: matrix.arch == 'arm64'
+        run: |
+          mkdir -p corpus/tools/svm/0.8.35
+          cd corpus/tools/svm/0.8.35
+          curl -sSfL -o solc-0.8.35 https://binaries.soliditylang.org/linux-arm64/solc-linux-arm64-v0.8.35+commit.47b9dedd
+          echo "4218d2936d2b582bc5751dac548f97b36a8652b21ded52b60a1c1259143ee0e4  solc-0.8.35" | sha256sum -c
+          chmod +x solc-0.8.35
+
+      - name: Unit tests
+        run: cargo test --locked --workspace --lib --bins
+      - name: Integration tests
+        run: cargo test --locked --workspace --test '*'
+
+  benchmark:
+    name: benchmark, ${{ matrix.arch }}
+    strategy: *architectures
+    runs-on: ${{ matrix.runner }}
+    env:
+      BATCH: corpus/transactions/2026-12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Build the benchmark before and after the change
+        env:
+          # A pull request is checked out as a merge into its base.
+          BEFORE: ${{ github.event_name == 'push' && github.event.before || 'HEAD^1' }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          git worktree add --detach ../before "$BEFORE"
+          (cd ../before && cargo build --release --locked -p evmlift-bench)
+          cp target/release/evmlift-bench ../before/
+          cargo build --release --locked -p evmlift-bench
+      - name: Benchmark before the change
+        working-directory: ../before
+        run: taskset -c 1 ./evmlift-bench bench --recipes corpus/recipes --runs 20 $BATCH | tee before.txt
+      - name: Benchmark after the change
+        run: taskset -c 1 target/release/evmlift-bench bench --recipes corpus/recipes --runs 20 $BATCH | tee after.txt
+      - name: Report
+        run: |
+          { echo "## Benchmark on ${{ matrix.arch }}"; python3 tools/bench_report.py ../before/before.txt after.txt; } \
+            | tee -a "$GITHUB_STEP_SUMMARY"
