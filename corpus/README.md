@@ -90,3 +90,17 @@ address in its repository. File names and `addresses` are for readers; tools mat
 | puffer | a submodule has no URL in `.gitmodules`, and the lockfile format is too old for pnpm 12 (`broken` in `projects.toml`) |
 | algebra-integral, chainlink-evm, fluid, gmx-synthetics, lido-core, optimism-bedrock, polymarket-ctf-exchange | via-IR stack-too-deep |
 | kyberswap-elastic | solc 0.8.9 via-IR out of memory |
+
+# Transaction corpus
+
+`transactions/` holds Ethereum mainnet transactions, each with the state it reads and its result according to the chain.
+Every directory there is a batch, and a committed batch never changes. A batch consists of `.json` files, one
+transaction each, and `.xz` files, which are tar archives of them. To run one and compare it with the chain:
+
+```sh
+cargo run --release -p evmlift-bench -- replay corpus/transactions/2026-12
+```
+
+| batch | transactions | blocks |
+|---|---|---|
+| `2026-12` | 2,000 | 23,993,340 to 26,674,826 (2025-12-12 to 2026-12-20) |
