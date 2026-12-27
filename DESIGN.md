@@ -230,7 +230,8 @@ contracts count equally, the overall result is not a mainnet average.
 Bytecode and inputs are untrusted. Native code must not touch memory it does not own, jump anywhere unexpected, or
 crash, hang or exhaust the host.
 
-- **Data:** every access is covered by a bounds check with full 256-bit offsets.
+- **Data:** every access is covered by a bounds check. It considers all 256 bits of an offset, except those already
+  proven to be zero.
 - **Control:** no indirect calls or jump tables. Calls go only to lifted functions and known helpers.
 - **Traps:** no trapping instructions are emitted. Code the verifier did not reach aborts with `InternalError`.
 - **EVM memory:** growth is paid for first, and never leaves the embedder's region: when that is full, the execution

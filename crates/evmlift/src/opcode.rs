@@ -34,6 +34,21 @@ impl Instruction {
             _ => None,
         }
     }
+
+    /// Which operands are the offset and the length of a range in EVM memory, counted from the top of the EVM stack.
+    pub fn evm_memory_ranges(self) -> &'static [[usize; 2]] {
+        use Instruction::*;
+        match self {
+            KECCAK256 | RETURN | REVERT | LOG0 | LOG1 | LOG2 | LOG3 | LOG4 => &[[0, 1]],
+            CALLDATACOPY | CODECOPY | RETURNDATACOPY => &[[0, 2]],
+            MCOPY => &[[0, 2], [1, 2]],
+            EXTCODECOPY => &[[1, 3]],
+            CREATE | CREATE2 => &[[1, 2]],
+            CALL | CALLCODE => &[[3, 4], [5, 6]],
+            DELEGATECALL | STATICCALL => &[[2, 3], [4, 5]],
+            _ => &[],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

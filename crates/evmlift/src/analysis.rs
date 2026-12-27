@@ -310,8 +310,9 @@ fn raise(maxima: &mut [U256], to: &[U256], give_up: bool) -> bool {
     assert_eq!(maxima.len(), to.len());
     let mut changed = false;
     for (old, new) in maxima.iter_mut().zip(to).filter(|(old, new)| *new > &**old) {
-        // In few steps, so that a loop that counts does not take long.
-        let steps = [1, 32, 63, 64, 128, 160, 192];
+        // In few steps, so that a loop that counts does not take long. One is just above `MAX_EVM_MEMORY`, so that a
+        // pointer to EVM memory stays below 2^63 when something is added to it.
+        let steps = [1, 32, 48, 63, 64, 128, 160, 192];
         let step = steps.into_iter().map(|bits| (U256::ONE << bits) - U256::ONE).find(|step| step >= new);
         *old = step.unwrap_or(U256::MAX);
         changed = true;
@@ -323,8 +324,8 @@ fn raise(maxima: &mut [U256], to: &[U256], give_up: bool) -> bool {
 }
 
 /// What is known about the words on the EVM stack while a block runs.
-#[derive(Clone)]
-struct Words {
+#[derive(Clone, Default)]
+pub struct Words {
     words: Vec<KnownWord>,
     /// Indices in `words`: slots with the same index hold the same word.
     stack: Vec<usize>,
@@ -343,6 +344,7 @@ enum From {
     Greater(usize, usize),
     Equal(usize, usize),
     IsZero(usize),
+    Sum(usize, usize),
     /// Zero if and only if the operands are equal.
     Difference(usize, usize),
     And(usize, usize),
@@ -351,10 +353,13 @@ enum From {
 }
 
 /// EVM memory, call data and the like are in one allocation each, which cannot be larger.
-const MAX_SIZE: U256 = U256::from_limbs([isize::MAX as u64, 0, 0, 0]);
+pub const MAX_SIZE: U256 = U256::from_limbs([isize::MAX as u64, 0, 0, 0]);
+
+/// The gas for `n` words of EVM memory is more than `n * n / 512`, so 64 bits of gas pay for fewer bytes than this.
+const MAX_EVM_MEMORY: U256 = U256::from_limbs([1 << 42, 0, 0, 0]);
 
 impl Words {
-    fn at_entry(copy: &Copy, maxima: &[U256]) -> Words {
+    pub fn at_entry(copy: &Copy, maxima: &[U256]) -> Words {
         let word = |(v, max): (&AV, &U256)| match *v {
             AV::Const(c) => KnownWord { max: U256::from_limbs(c), is_constant: true, from: From::Other },
             AV::Label(pc) => KnownWord { max: U256::from(pc), is_constant: true, from: From::Other },
@@ -362,6 +367,38 @@ impl Words {
         };
         let words: Vec<_> = copy.entry.iter().zip(maxima).map(word).collect();
         Words { stack: (0..words.len()).collect(), words }
+    }
+
+    /// The number of the word at this depth of the EVM stack, where 0 is the top. Words with the same number are equal.
+    pub fn number(&self, depth: usize) -> usize {
+        self.stack[self.stack.len() - 1 - depth]
+    }
+
+    /// The number that the next result will get.
+    pub fn next_number(&self) -> usize {
+        self.words.len()
+    }
+
+    /// The word at this depth is not larger than this, or the contract has ended.
+    pub fn max(&self, depth: usize) -> U256 {
+        self.words[self.number(depth)].max
+    }
+
+    /// Like `max`, for a slot counted from the bottom of the EVM stack.
+    pub fn max_in_slot(&self, slot: usize) -> U256 {
+        self.words[self.stack[slot]].max
+    }
+
+    /// If the word at depth `x` is less than the one at depth `y` just when a sum or difference has wrapped around: the
+    /// number of that result. This is how Solidity checks arithmetic: `x + y < x`, and `x < x - y`. The result may also
+    /// be that of an `XOR`, which has no carry.
+    pub fn wraps_if_less(&self, [x, y]: [usize; 2]) -> Option<usize> {
+        let [x, y] = [self.number(x), self.number(y)];
+        match (self.words[x].from, self.words[y].from) {
+            (From::Sum(a, b), _) if [a, b].contains(&y) => Some(x),
+            (_, From::Difference(a, _)) if a == x => Some(y),
+            _ => None,
+        }
     }
 
     fn maxima(&self) -> Vec<U256> {
@@ -394,7 +431,7 @@ impl Words {
     }
 
     /// Of a JUMPI, this only pops the target.
-    fn step(&mut self, ins: &Insn, spec: Spec) {
+    pub fn step(&mut self, ins: &Insn, spec: Spec) {
         use Instruction::*;
         let Some(info) = opcode::info(ins.op, spec) else { return };
         let (top, inputs) = (self.stack.len(), info.inputs as usize);
@@ -413,6 +450,7 @@ impl Words {
             LT => From::Greater(operand(1), operand(0)),
             EQ => From::Equal(operand(0), operand(1)),
             ISZERO => From::IsZero(operand(0)),
+            ADD => From::Sum(operand(0), operand(1)),
             SUB | XOR => From::Difference(operand(0), operand(1)),
             AND => From::And(operand(0), operand(1)),
             OR => From::Or(operand(0), operand(1)),
@@ -445,9 +483,18 @@ impl Words {
         let folded = operands.and_then(|operands| fold(info.instruction, &operands));
         let is_push = matches!(info.instruction, PUSH | PUSH0) && ins.deploy_value.is_none();
         let (result, is_constant) = (folded.unwrap_or(result), is_push || folded.is_some());
+        // Beyond `MAX_EVM_MEMORY`, the access ends the contract. What follows it then never runs, so it does not matter
+        // that this changes the value of a constant.
         if info.instruction.evm_memory_access().is_some() {
-            // Otherwise, it has ended the contract.
-            self.lower(operand(0), MAX_SIZE);
+            self.lower(self.stack[top - 1], MAX_EVM_MEMORY);
+        }
+        for range in info.instruction.evm_memory_ranges() {
+            let [offset, len] = range.map(|i| self.stack[top - 1 - i]);
+            self.lower(len, MAX_EVM_MEMORY);
+            // An empty range may be anywhere.
+            if self.words[len].is_constant && !self.words[len].max.is_zero() {
+                self.lower(offset, MAX_EVM_MEMORY);
+            }
         }
         self.stack.truncate(top - inputs);
         for _ in 0..info.outputs {

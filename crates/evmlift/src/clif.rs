@@ -77,7 +77,7 @@ pub fn emit_u256_not(b: Builder, x: Word) -> Word {
 }
 
 /// A carry or a borrow: an `I8`, 0 or 1, or `None` if it is known to be 0.
-type Carry = Option<Value>;
+pub type Carry = Option<Value>;
 
 fn emit_add_with_carry(b: Builder, x: Value, y: Value, carry: Carry) -> (Value, Carry) {
     let (r, carry) = match (constant(b, x), constant(b, y), carry) {
@@ -107,22 +107,26 @@ fn emit_sub_with_borrow(b: Builder, x: Value, y: Value, borrow: Carry) -> (Value
     (r, Some(borrow))
 }
 
-pub fn emit_u256_add(b: Builder, x: Word, y: Word) -> Word {
+/// The sum, and whether it wrapped around.
+pub fn emit_u256_add(b: Builder, x: Word, y: Word) -> (Word, Carry) {
     let mut carry = None;
-    std::array::from_fn(|i| {
+    let sum = std::array::from_fn(|i| {
         let r;
         (r, carry) = emit_add_with_carry(b, x[i], y[i], carry);
         r
-    })
+    });
+    (sum, carry)
 }
 
-pub fn emit_u256_sub(b: Builder, x: Word, y: Word) -> Word {
+/// The difference, and whether it wrapped around.
+pub fn emit_u256_sub(b: Builder, x: Word, y: Word) -> (Word, Carry) {
     let mut borrow = None;
-    std::array::from_fn(|i| {
+    let difference = std::array::from_fn(|i| {
         let r;
         (r, borrow) = emit_sub_with_borrow(b, x[i], y[i], borrow);
         r
-    })
+    });
+    (difference, borrow)
 }
 
 /// Both halves of the product, the low one first.
@@ -145,8 +149,8 @@ pub fn emit_u256_mul(b: Builder, x: Word, y: Word) -> Word {
                 (low[i + j], high[i + j + 1]) = emit_u64_mul_wide(b, x[i], y[j]);
             }
         }
-        r = emit_u256_add(b, r, low);
-        r = emit_u256_add(b, r, high);
+        r = emit_u256_add(b, r, low).0;
+        r = emit_u256_add(b, r, high).0;
     }
     r
 }
@@ -199,7 +203,7 @@ pub fn emit_u256_sdiv_constant(b: Builder, x: Word, d: u128) -> (Word, Value) {
     let sign = [b.ins().sshr_imm_u(x[3], 63); 4];
     let negate_if_negative = |b: Builder, v: Word| {
         let flipped = emit_u256_xor(b, v, sign);
-        emit_u256_sub(b, flipped, sign)
+        emit_u256_sub(b, flipped, sign).0
     };
     let absolute = negate_if_negative(b, x);
     let (quotient, is_right) = emit_u256_div_constant(b, absolute, d);
@@ -585,8 +589,8 @@ mod tests {
 
     #[test]
     fn arithmetic() {
-        check_pairs(|b, [x, y]| emit_u256_add(b, x, y), |[x, y]| x.wrapping_add(y));
-        check_pairs(|b, [x, y]| emit_u256_sub(b, x, y), |[x, y]| x.wrapping_sub(y));
+        check_pairs(|b, [x, y]| emit_u256_add(b, x, y).0, |[x, y]| x.wrapping_add(y));
+        check_pairs(|b, [x, y]| emit_u256_sub(b, x, y).0, |[x, y]| x.wrapping_sub(y));
         check_pairs(|b, [x, y]| emit_u256_mul(b, x, y), |[x, y]| x.wrapping_mul(y));
     }
 

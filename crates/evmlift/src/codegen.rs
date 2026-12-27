@@ -3,9 +3,10 @@
 
 use crate::Options;
 use crate::analysis::{
-    CallGraph, EVM_STACK_LIMIT, GasSegment, Maxima, always_fails, evm_memory_at_entry, fold, gas_segments, limbs,
+    CallGraph, EVM_STACK_LIMIT, GasSegment, MAX_SIZE, Maxima, Words, always_fails, evm_memory_at_entry, fold,
+    gas_segments, limbs,
 };
-use crate::clif::{self, Word};
+use crate::clif::{self, Carry, Word};
 use crate::helpers::{self, Ctx, Helper, Operands, Purpose, Status};
 use crate::host::{Env, Host};
 use crate::lift::{AV, Copy, Edge, Exit, Insn, Lifted, LiftedFn, Limbs, small};
@@ -303,16 +304,22 @@ struct Generator<'a, 'b> {
     /// Indexed like `LiftedFn::copies`.
     blocks: Vec<Block>,
     evm_stack: Vec<SlotValue>,
+    /// What is known about the words in `evm_stack`.
+    known: Words,
+    /// Every limb that is known to be zero is this value, so that equal words are equal keys of `products`.
+    zero: Value,
     halts: Vec<(Status, Block)>,
     /// Block that returns to our caller after a callee has ended the contract.
     ended: Option<Block>,
     scratch_slot: Option<StackSlot>,
     /// EVM memory is known to have at least this many bytes.
     evm_memory_end: u64,
-    /// The sums of a word and a constant that this block computed.
-    sums: HashMap<Word, (Word, u64)>,
+    /// The sums of a word and a constant that this block computed, by `Words::number`.
+    sums: HashMap<usize, (usize, u64)>,
+    /// The carries and borrows of the sums and differences that this block computed, by `Words::number`.
+    carries: HashMap<usize, Carry>,
     /// The words read from `slots_at_entry` in this block. Reading one again would give other values, although equal
-    /// ones, and hide that two pointers have the same base.
+    /// ones, and hide that `products` has them.
     words_at_entry: HashMap<usize, Word>,
     /// The bounds checks of EVM memory that this block made.
     checks: Vec<EvmMemoryCheck>,
@@ -322,9 +329,11 @@ struct Generator<'a, 'b> {
 
 /// EVM memory holds `len` bytes from `start` on, which is `first + offset` without wrapping around. `None` is zero.
 struct EvmMemoryCheck {
-    first: Option<Word>,
+    /// By `Words::number`.
+    first: Option<usize>,
     offset: u64,
-    start: Option<Word>,
+    /// Its lowest limb. The others are zero.
+    start: Option<Value>,
     len: u64,
     /// The constant that decides how many bytes the last check in this gas segment covers. Raising it covers later
     /// accesses too: nothing in a segment observes that EVM memory grows early.
@@ -351,6 +360,7 @@ impl<'a, 'b> Generator<'a, 'b> {
         let mut params = b.block_params(start).to_vec().into_iter();
         let mut param = || params.next().unwrap();
 
+        let zero = b.ins().iconst(I64, 0);
         let ctx = param();
         let gas = b.declare_var(I64);
         b.def_var(gas, param());
@@ -387,11 +397,14 @@ impl<'a, 'b> Generator<'a, 'b> {
             current_copy: 0,
             blocks,
             evm_stack: Vec::new(),
+            known: Words::default(),
+            zero,
             halts: Vec::new(),
             ended: None,
             scratch_slot: None,
             evm_memory_end: 0,
             sums: HashMap::new(),
+            carries: HashMap::new(),
             words_at_entry: HashMap::new(),
             checks: Vec::new(),
             products: HashMap::new(),
@@ -451,8 +464,10 @@ impl<'a, 'b> Generator<'a, 'b> {
 
     fn block_copy(&mut self, copy: &Copy) {
         self.sums.clear();
+        self.carries.clear();
         self.words_at_entry.clear();
         self.checks.clear();
+        self.known = Words::at_entry(copy, &self.maxima_at_entry[self.current_copy]);
         self.evm_stack.clear();
         self.evm_stack.extend(copy.entry.iter().enumerate().map(|(i, v)| match *v {
             AV::Label(pc) => SlotValue::Constant([pc as u64, 0, 0, 0]),
@@ -471,6 +486,7 @@ impl<'a, 'b> Generator<'a, 'b> {
             }
             for ins in &self.lifted.code.insns[insns] {
                 self.instruction(ins);
+                self.known.step(ins, self.lifted.spec);
             }
             self.close_evm_memory_checks();
         }
@@ -727,7 +743,12 @@ impl<'a, 'b> Generator<'a, 'b> {
                 SlotValue::Word(product)
             }
             Instruction::DIV | Instruction::SDIV => self.division(info.instruction),
-            Instruction::SUB => self.binary(clif::emit_u256_sub),
+            Instruction::SUB => {
+                let (x, y) = (self.pop_word(), self.pop_word());
+                let (difference, borrow) = clif::emit_u256_sub(&mut self.b, x, y);
+                self.carries.insert(self.known.next_number(), borrow);
+                SlotValue::Word(difference)
+            }
             Instruction::AND => self.binary(clif::emit_u256_and),
             Instruction::OR => self.binary(clif::emit_u256_or),
             Instruction::XOR => self.binary(clif::emit_u256_xor),
@@ -743,8 +764,18 @@ impl<'a, 'b> Generator<'a, 'b> {
                 let x = self.pop_word();
                 SlotValue::Word(clif::emit_u256_clz(&mut self.b, x))
             }
-            Instruction::LT => self.comparison(clif::emit_u256_lt),
-            Instruction::GT => self.comparison(|b, x, y| clif::emit_u256_lt(b, y, x)),
+            Instruction::LT | Instruction::GT => {
+                let depths = if info.instruction == Instruction::LT { [0, 1] } else { [1, 0] };
+                // An `XOR` and a sum of constants have no carry.
+                match self.known.wraps_if_less(depths).and_then(|result| self.carries.get(&result).copied()) {
+                    Some(carry) => {
+                        self.evm_stack.truncate(self.evm_stack.len() - 2);
+                        carry.map_or(SlotValue::Constant([0; 4]), SlotValue::Flag)
+                    }
+                    None if info.instruction == Instruction::LT => self.comparison(clif::emit_u256_lt),
+                    None => self.comparison(|b, x, y| clif::emit_u256_lt(b, y, x)),
+                }
+            }
             Instruction::SLT => self.comparison(clif::emit_u256_slt),
             Instruction::SGT => self.comparison(|b, x, y| clif::emit_u256_slt(b, y, x)),
             Instruction::EQ => self.comparison(clif::emit_u256_eq),
@@ -957,16 +988,19 @@ impl<'a, 'b> Generator<'a, 'b> {
     }
 
     fn add(&mut self) -> SlotValue {
+        let numbers = [0, 1].map(|depth| self.known.number(depth));
+        let number_of_sum = self.known.next_number();
         let (x, y) = (self.pop_word(), self.pop_word());
-        let sum = clif::emit_u256_add(&mut self.b, x, y);
-        for (x, y) in [(x, y), (y, x)] {
+        let (sum, carry) = clif::emit_u256_add(&mut self.b, x, y);
+        for (x, y) in [(numbers[0], y), (numbers[1], x)] {
             if let Some(y) = clif::u256_constant(&self.b, y).and_then(small) {
                 let (x, before) = self.sums.get(&x).copied().unwrap_or((x, 0));
                 if let Some(offset) = small([before + y, 0, 0, 0]) {
-                    self.sums.insert(sum, (x, offset));
+                    self.sums.insert(number_of_sum, (x, offset));
                 }
             }
         }
+        self.carries.insert(number_of_sum, carry);
         SlotValue::Word(sum)
     }
 
@@ -976,19 +1010,20 @@ impl<'a, 'b> Generator<'a, 'b> {
     }
 
     /// Pointer to the EVM memory that `instruction` accesses at `offset`, as a base and an offset from it. Grows the
-    /// EVM memory if it does not hold these bytes yet.
+    /// EVM memory if it does not hold these bytes yet. `offset` must be the first operand of `instruction`.
     fn evm_memory(&mut self, instruction: Instruction, offset: Word) -> (Value, i32) {
+        let (number, max) = (self.known.number(0), self.known.max(0));
         let (first, constant) = match clif::u256_constant(&self.b, offset).and_then(small) {
             Some(constant) => (None, constant),
-            None => self.sums.get(&offset).map_or((Some(offset), 0), |&(first, constant)| (Some(first), constant)),
+            None => self.sums.get(&number).map_or((Some(number), 0), |&(first, constant)| (Some(first), constant)),
         };
         // Not one that starts at a higher offset, because from there down to this one, the address may wrap around.
-        let known = self.checks.iter().rposition(|c| c.first == first && c.offset <= constant);
-        let i = known.unwrap_or(self.checks.len());
-        if known.is_none() {
+        let covering = self.checks.iter().rposition(|c| c.first == first && c.offset <= constant);
+        let i = covering.unwrap_or(self.checks.len());
+        if covering.is_none() {
             self.checks.push(match first {
                 None => EvmMemoryCheck { first, offset: 0, start: None, len: self.evm_memory_end, end: None },
-                Some(_) => EvmMemoryCheck { first, offset: constant, start: Some(offset), len: 0, end: None },
+                Some(_) => EvmMemoryCheck { first, offset: constant, start: Some(offset[0]), len: 0, end: None },
             });
         }
         let EvmMemoryCheck { offset: checked, start, len, end, .. } = self.checks[i];
@@ -1001,40 +1036,44 @@ impl<'a, 'b> Generator<'a, 'b> {
                     self.b.func.dfg.insts[end] = InstructionData::UnaryImm { opcode: Opcode::Iconst, imm };
                     end
                 }
-                None => self.check_evm_memory(instruction, start, needed, len > 0),
+                None => {
+                    // Below 2^63, adding a length does not wrap around.
+                    let far = (len == 0 && max > MAX_SIZE).then(|| clif::emit_is_far(&mut self.b, offset));
+                    self.check_evm_memory(instruction, start, needed, far)
+                }
             };
             self.checks[i].len = needed;
             self.checks[i].end = Some(end);
         }
         let first_byte = self.load_from_ctx(offset_of!(Ctx<()>, memory.first_byte));
-        let pointer = start.map_or(first_byte, |start| self.b.ins().iadd(first_byte, start[0]));
+        let pointer = start.map_or(first_byte, |start| self.b.ins().iadd(first_byte, start));
         (pointer, from_start as i32)
     }
 
-    /// Grows EVM memory if it does not hold `len` bytes from `start` on. Returns the instruction with the constant
-    /// `len`.
-    fn check_evm_memory(&mut self, instruction: Instruction, start: Option<Word>, len: u64, holds_start: bool) -> Inst {
+    /// Grows EVM memory if it does not hold `len` bytes from `start` on. `far` is not zero if `start` is beyond the end
+    /// of any memory, and `None` if that is known not to be. Returns the instruction with the constant `len`.
+    fn check_evm_memory(
+        &mut self,
+        instruction: Instruction,
+        start: Option<Value>,
+        len: u64,
+        far: Option<Value>,
+    ) -> Inst {
         let (grow, next) = (self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(grow);
         let len = self.b.ins().iconst(I64, len as i64);
-        let mut end = len;
-        let mut is_far = None;
-        if let Some(start) = start {
-            end = self.b.ins().iadd(start[0], len);
-            if !holds_start {
-                let far = clif::emit_is_far(&mut self.b, start);
-                let near = self.b.create_block();
-                self.b.ins().brif(far, grow, &[], near, &[]);
-                self.b.switch_to_block(near);
-                is_far = Some(far);
-            }
+        let mut end = start.map_or(len, |start| self.b.ins().iadd(start, len));
+        if let Some(far) = far {
+            let near = self.b.create_block();
+            self.b.ins().brif(far, grow, &[], near, &[]);
+            self.b.switch_to_block(near);
         }
         let size = self.load_from_ctx(offset_of!(Ctx<()>, memory.size));
         let must_grow = self.b.ins().icmp(IntCC::UnsignedGreaterThan, end, size);
         self.b.ins().brif(must_grow, grow, &[], next, &[]);
 
         self.b.switch_to_block(grow);
-        if let Some(far) = is_far {
+        if let Some(far) = far {
             // No gas pays for this much, so this ends the contract.
             let highest = self.b.ins().iconst(I64, -1);
             end = self.b.ins().select(far, highest, end);
@@ -1046,8 +1085,9 @@ impl<'a, 'b> Generator<'a, 'b> {
     }
 
     fn calldataload(&mut self) -> SlotValue {
+        let is_near = self.known.max(0) <= MAX_SIZE;
         let offset = self.pop_word();
-        let far = clif::emit_is_far(&mut self.b, offset);
+        let far = if is_near { self.zero } else { clif::emit_is_far(&mut self.b, offset) };
         let (near, past_input) = (self.b.create_block(), self.b.create_block());
         let (within, next) = (self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(past_input);
@@ -1113,9 +1153,12 @@ impl<'a, 'b> Generator<'a, 'b> {
         self.evm_stack.pop().expect("the lifter refuses underflow")
     }
 
+    /// Only for operands: `known` still describes the EVM stack before the current instruction.
     fn pop_word(&mut self) -> Word {
         let v = self.pop();
-        self.word(v)
+        let limbs = limbs(self.known.max_in_slot(self.evm_stack.len()));
+        let word = self.word(v);
+        self.word_of_limbs(&word[..limbs])
     }
 
     fn word(&mut self, v: SlotValue) -> Word {
@@ -1157,8 +1200,8 @@ impl<'a, 'b> Generator<'a, 'b> {
     }
 
     /// The limbs above these are zero.
-    fn word_of_limbs(&mut self, limbs: &[Value]) -> Word {
-        std::array::from_fn(|i| limbs.get(i).copied().unwrap_or_else(|| self.b.ins().iconst(I64, 0)))
+    fn word_of_limbs(&self, limbs: &[Value]) -> Word {
+        std::array::from_fn(|i| limbs.get(i).copied().unwrap_or(self.zero))
     }
 
     fn store_words(&mut self, address: Value, words: &[Word]) {
@@ -1331,6 +1374,199 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn checked_arithmetic() {
+        let one = U256::ONE;
+        let limits: Vec<U256> = [0, 64, 128, 160, 255]
+            .into_iter()
+            .flat_map(|n| [(one << n) - one, one << n, (one << n) + one])
+            .chain([U256::MAX, U256::MAX - one])
+            .collect();
+        let masks = [64, 128, 160, 256].map(|bits| U256::MAX >> (256 - bits));
+        // The EVM stack is x, y, result.
+        let comparisons: [(&str, fn([U256; 3]) -> bool); 8] = [
+            ("DUP3 DUP2 LT", |[x, _, r]| r < x),
+            ("DUP2 DUP2 LT", |[_, y, r]| r < y),
+            ("DUP1 DUP4 GT", |[x, _, r]| x > r),
+            ("DUP1 DUP3 GT", |[_, y, r]| y > r),
+            ("DUP1 DUP4 LT", |[x, _, r]| x < r),
+            ("DUP1 DUP3 LT", |[_, y, r]| y < r),
+            ("DUP3 DUP2 GT", |[x, _, r]| r > x),
+            ("DUP2 DUP2 GT", |[_, y, r]| r > y),
+        ];
+        let check = |x: &str, y: &str, operands: &[[U256; 2]]| {
+            for (compute, expected) in
+                [("DUP1 DUP3 ADD", U256::wrapping_add as fn(U256, U256) -> U256), ("DUP1 DUP3 SUB", U256::wrapping_sub)]
+            {
+                let checks = comparisons.iter().enumerate();
+                let checks: String = checks.map(|(i, (code, _))| format!("{code} 0x{:x} SSTORE ", i + 1)).collect();
+                let contract = compile_asm(&format!("{x} {y} {compute} {checks} 0x0 SSTORE STOP"), &[]);
+                for &[x, y] in operands {
+                    let input: &[u8] = [x.to_be_bytes::<32>(), y.to_be_bytes()].concat().leak();
+                    let end = run_with(&contract, GAS, |ctx| ctx.input = input.into());
+                    let result = expected(x, y);
+                    let compared = comparisons.iter().map(|(_, compare)| U256::from(compare([x, y, result])));
+                    let stored: Vec<_> = (1..).zip(compared).chain([(0, result)]).collect();
+                    assert_eq!(end.stored, stored, "{compute} {x:x} {y:x}");
+                }
+            }
+        };
+        let [load_x, load_y] = ["0x0 CALLDATALOAD", "0x20 CALLDATALOAD"];
+        for mask_x in masks {
+            for mask_y in masks {
+                let pairs = limits.iter().flat_map(|&x| limits.iter().map(move |&y| [x, y]));
+                let small: Vec<_> = pairs.filter(|[x, y]| *x <= mask_x && *y <= mask_y).collect();
+                check(&format!("{load_x} 0x{mask_x:x} AND"), &format!("{load_y} 0x{mask_y:x} AND"), &small);
+            }
+        }
+        for &constant in &limits {
+            let push = format!("0x{constant:x}");
+            for mask in masks {
+                let small = || limits.iter().copied().filter(|x| *x <= mask);
+                check(&push, &format!("{load_y} 0x{mask:x} AND"), &small().map(|y| [constant, y]).collect::<Vec<_>>());
+                check(&format!("{load_x} 0x{mask:x} AND"), &push, &small().map(|x| [x, constant]).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    /// Comparisons that look like the check of a sum or difference, but have another word, or the result of another
+    /// block.
+    #[test]
+    fn comparisons_that_do_not_check_arithmetic() {
+        let input: &[u8] = [word(7), word(5), word(100)].map(|x| x.to_be_bytes::<32>()).concat().leak();
+        let run = |src: &str| {
+            let end = run_with(&compile_asm(src, &[]), GAS, |ctx| (ctx.input, ctx.value) = (input.into(), U256::ZERO));
+            end.stored
+        };
+        // z, x, y, result: 100, 7, 5 and 12 or 2.
+        let load = "0x40 CALLDATALOAD 0x0 CALLDATALOAD 0x20 CALLDATALOAD";
+        for (compute, result) in [("DUP1 DUP3 ADD", 12), ("DUP1 DUP3 SUB", 2)] {
+            for (compare, expected) in
+                [("DUP4 DUP2 LT", 1), ("DUP1 DUP5 LT", 0), ("DUP4 DUP2 GT", 0), ("DUP1 DUP5 GT", 1)]
+            {
+                let stored = run(&format!("{load} {compute} {compare} 0x0 SSTORE 0x1 SSTORE STOP"));
+                assert_eq!(stored, [(0, word(expected)), (1, word(result))], "{compute} {compare}");
+            }
+            // The constant is the seventh word of its block, as the result is of the one before.
+            for constant in [0, 100] {
+                let compare = "DUP3 DUP2 LT 0x0 SSTORE DUP3 DUP2 GT 0x1 SSTORE STOP";
+                let next = format!("0x40 CALLDATALOAD 0x{constant:x} {compare}");
+                let stored = run(&format!("{load} {compute} CALLVALUE @a JUMPI {next} a: STOP"));
+                let expected = [constant < result, constant > result].map(|x| word(x as u64));
+                assert_eq!(stored, [(0, expected[0]), (1, expected[1])], "{compute} {constant}");
+            }
+        }
+    }
+
+    /// A range that is not empty bounds its operands for the rest of the block, but only if it is in EVM memory.
+    #[test]
+    fn operands_of_evm_memory_ranges_keep_their_value() {
+        let highest = word(u64::MAX);
+        let numbers = [word(0), word(32), highest, highest + word(1), highest + word(33), U256::ONE << 255];
+        let mut tested = 0;
+        for op in 0..=255 {
+            let Some(info) = opcode::info(op, crate::Spec::Osaka) else { continue };
+            if matches!(info.instruction, Instruction::RETURN | Instruction::REVERT) {
+                continue;
+            }
+            for range in info.instruction.evm_memory_ranges() {
+                tested += 1;
+                for constant_len in [None, Some(word(0)), Some(word(32))] {
+                    // The EVM stack is offset, length. The other operands are zero.
+                    let operands: String = (0..info.inputs as usize)
+                        .rev()
+                        .enumerate()
+                        .map(|(above, operand)| match range.iter().position(|&i| i == operand) {
+                            Some(0) => format!("DUP{} ", above + 2),
+                            Some(_) => constant_len.map_or(format!("DUP{} ", above + 1), |len| format!("0x{len:x} ")),
+                            None => "0x0 ".into(),
+                        })
+                        .collect();
+                    let results = "POP ".repeat(info.outputs as usize);
+                    let name = format!("{:?}", info.instruction);
+                    let contract = compile_asm(
+                        &format!(
+                            "0x0 CALLDATALOAD 0x20 CALLDATALOAD {operands} {name} {results} 0x1 SSTORE 0x0 SSTORE STOP"
+                        ),
+                        &[],
+                    );
+                    for (offset, other_len) in numbers.iter().flat_map(|x| numbers.iter().map(move |y| (*x, *y))) {
+                        let input: &[u8] = [offset, other_len].map(|x| x.to_be_bytes::<32>()).concat().leak();
+                        // Creations pass on almost all of it.
+                        let end = run_with(&contract, 100 * GAS, |ctx| ctx.input = input.into());
+                        let len = constant_len.unwrap_or(other_len);
+                        let context = format!("{name} {range:?} {offset:x} {len:x}: {end:?}");
+                        // There is no returned data to copy.
+                        let fits = len.is_zero()
+                            || offset.max(len) <= word(32) && info.instruction != Instruction::RETURNDATACOPY;
+                        assert_eq!(end.status == Status::Success, fits, "{context}");
+                        if fits {
+                            assert_eq!(end.stored, [(1, other_len), (0, offset)], "{context}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(tested, 1 + 3 + 2 + 1 + 5 + 2 + 4 * 2);
+    }
+
+    /// Whether or not the offset is known to be small.
+    #[test]
+    fn call_data_beyond_the_end() {
+        for bits in [6, 62, 63, 64, 65, 256] {
+            let mask = U256::MAX >> (256 - bits);
+            let src = format!("0x0 CALLDATALOAD 0x{mask:x} AND CALLDATALOAD 0x0 SSTORE STOP");
+            let contract = compile_asm(&src, &[]);
+            for offset in [word(0), word(1), word(31), word(32), mask - word(31), mask - word(1), mask] {
+                let input: &[u8] = offset.to_be_bytes::<32>().to_vec().leak();
+                let end = run_with(&contract, GAS, |ctx| ctx.input = input.into());
+                let expected = if offset < word(32) { offset << (8 * offset.to::<usize>()) } else { U256::ZERO };
+                assert_eq!(end.stored, [(0, expected)], "{bits} {offset:x}");
+            }
+        }
+    }
+
+    /// Whether or not the offset is known to be small. Adding a length to the highest ones wraps around.
+    #[test]
+    fn evm_memory_from_offsets_with_a_known_bound() {
+        for bits in [6, 62, 63, 64, 65, 256] {
+            let mask = U256::MAX >> (256 - bits);
+            for access in ["MLOAD", "0x1 SWAP1 MSTORE 0x1", "0x1 SWAP1 MSTORE8 0x1"] {
+                let src = format!("0x0 CALLDATALOAD 0x{mask:x} AND {access} 0x0 SSTORE STOP");
+                let contract = compile_asm(&src, &[]);
+                for offset in [word(0), mask - word(32), mask - word(31), mask - word(1), mask] {
+                    let input: &[u8] = offset.to_be_bytes::<32>().to_vec().leak();
+                    let end = run_with(&contract, GAS, |ctx| ctx.input = input.into());
+                    let expected = if offset <= word(63) { Status::Success } else { Status::OutOfGas };
+                    assert_eq!(end.status, expected, "{access} {bits} {offset:x}");
+                }
+            }
+        }
+    }
+
+    /// The sum of the constants has the number of the sum in the block before, which wrapped around.
+    #[test]
+    fn a_sum_of_constants_has_no_carry() {
+        let src = "0x0 CALLDATALOAD DUP1 ADD CALLVALUE @other JUMPI
+                   0x0 SSTORE STOP other: POP CALLVALUE @last JUMPI STOP
+                   last: 0x5 DUP1 0x3 ADD LT 0x1 SSTORE STOP";
+        let highest_bit: U256 = U256::ONE << 255;
+        let input: &[u8] = highest_bit.to_be_bytes::<32>().to_vec().leak();
+        let end = run_with(&compile_asm(src, &[]), GAS, |ctx| (ctx.input, ctx.value) = (input.into(), word(1)));
+        assert_eq!(end.stored, [(1, word(0))]);
+    }
+
+    /// In the last block, z has the number that the sum has in the block before.
+    #[test]
+    fn a_sum_of_another_block_is_not_the_offset() {
+        let src = "0x0 CALLDATALOAD 0x7 0x100 MSTORE CALLVALUE @other JUMPI
+                   0x20 DUP2 ADD POP CALLVALUE @other JUMPI
+                   0x20 CALLDATALOAD DUP2 MLOAD POP MLOAD 0x0 SSTORE STOP other: STOP";
+        let input: &[u8] = [word(0x40), word(0x100)].map(|x| x.to_be_bytes::<32>()).concat().leak();
+        let end = run_with(&compile_asm(src, &[]), GAS, |ctx| (ctx.input, ctx.value) = (input.into(), U256::ZERO));
+        assert_eq!(end.stored, [(0, word(7))]);
     }
 
     #[test]
