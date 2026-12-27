@@ -63,6 +63,8 @@ jobs:
           git worktree add --detach ../before "$BEFORE"
           (cd ../before && cargo build --release --locked -p evmlift-bench)
           cp target/release/evmlift-bench ../before/
+          # Cargo goes by file times, so it would take the crates built from the other sources for up to date.
+          cargo clean --release -p evmlift -p evmlift-bench
           cargo build --release --locked -p evmlift-bench
       - name: Benchmark before the change
         working-directory: ../before
