@@ -1,6 +1,7 @@
 //! Reads recipes, and compiles the contracts they describe.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use evmlift::{Artifact, DeployValue, FunctionInfo, Options};
 use revm::primitives::Bytes;
@@ -39,17 +40,24 @@ pub fn read(dir: &Path) -> Result<Vec<(String, Recipe)>, String> {
     Ok(recipes)
 }
 
-/// The second stage: programs for all of `codes` that some recipe describes.
-pub fn compile(recipes: &[(String, Recipe)], codes: &Codes) -> Result<Programs, String> {
+/// The second stage: programs for all of `codes` that some recipe describes, and how long evmlift took to compile each
+/// recipe that was needed.
+pub fn compile<'a>(
+    recipes: &'a [(String, Recipe)],
+    codes: &Codes,
+) -> Result<(Programs, Vec<(&'a str, Duration)>), String> {
     let mut programs = Programs::default();
+    let mut times = Vec::new();
     for (name, recipe) in recipes {
         let codes = codes.iter().map(|(hash, code)| (hash, code.original_byte_slice()));
         let mut codes = codes.filter(|(_, code)| code.len() == recipe.code.len()).peekable();
         // Only contracts that the batch may run.
         if codes.peek().is_some() {
+            let start = Instant::now();
             let artifact = recipe.compile().map_err(|e| format!("{name}: {e}"))?;
+            times.push((&name[..], start.elapsed()));
             programs.extend(codes.filter_map(|(hash, code)| Some((*hash, artifact.bind(code).ok()?))));
         }
     }
-    Ok(programs)
+    Ok((programs, times))
 }

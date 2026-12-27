@@ -1,3 +1,4 @@
+mod bench;
 mod hybrid;
 mod read;
 mod recipes;
@@ -9,43 +10,76 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::Instant;
 
+use hybrid::Frames;
+
 const USAGE: &str = "\
 Usage: evmlift-bench replay [--recipes DIR] BATCH...
+       evmlift-bench bench --recipes DIR [--runs N] [--out FILE] BATCH
 
-Runs all transactions of each batch and compares the results with the chain.
+BATCH  a directory of transactions, such as corpus/transactions/2026-12
+DIR    a directory of recipes, such as corpus/recipes
+
 Contracts described by a recipe run natively, all others on revm.
-Each stage is done for the whole batch, on one thread, before the next begins:
+
+replay compares the results of all transactions with the chain. Each stage is done for the whole batch before the next
+begins:
   read     load transactions and recipes, and prepare them for execution
   compile  compile the recipes' contracts with evmlift
   run      execute the transactions, and keep the results in memory
   verify   compare the results with the chain
 
-BATCH  a directory of transactions, such as corpus/transactions/2026-12
-DIR    a directory of recipes, such as corpus/recipes";
+bench does the same, but repeats run and verify N times (default 20) on revm only and in hybrid mode, in turns. It
+prints the time of each stage for every run, then a summary. FILE receives the times of every contract and transaction,
+as JSON.
+Pin it to an idle core: taskset -c 3 evmlift-bench bench ...";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (recipes, batches) = match &args[..] {
-        ["replay", "--recipes", dir, batches @ ..] => (Some(Path::new(*dir)), batches),
-        ["replay", batches @ ..] => (None, batches),
-        _ => (None, &[][..]),
+    let succeeds = |batch: &str, result: Result<bool, String>| {
+        result.unwrap_or_else(|e| {
+            eprintln!("{batch}: {e}");
+            false
+        })
     };
-    if batches.is_empty() {
-        eprintln!("{USAGE}");
-        return ExitCode::FAILURE;
-    }
-    let mut all_match = true;
-    for batch in batches {
-        match replay(batch, recipes) {
-            Ok(matches) => all_match &= matches,
-            Err(e) => {
-                eprintln!("{batch}: {e}");
-                all_match = false;
+    let success = match (args.first().map(String::as_str), Args::parse(&args)) {
+        (Some("replay"), Some(Args { recipes, runs: None, out: None, batches })) if !batches.is_empty() => {
+            batches.iter().fold(true, |all, batch| succeeds(batch, replay(batch, recipes)) && all)
+        }
+        (Some("bench"), Some(Args { recipes: Some(recipes), runs, out, batches })) if batches.len() == 1 => {
+            succeeds(batches[0], bench::bench(batches[0], recipes, runs.unwrap_or(20), out).map(|()| true))
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            false
+        }
+    };
+    if success { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+#[derive(Default)]
+struct Args<'a> {
+    recipes: Option<&'a Path>,
+    runs: Option<usize>,
+    out: Option<&'a Path>,
+    batches: Vec<&'a str>,
+}
+
+impl Args<'_> {
+    /// What follows the command. `None` if it is not as `USAGE` says.
+    fn parse(args: &[String]) -> Option<Args<'_>> {
+        let mut parsed = Args::default();
+        let mut args = args.iter().skip(1);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--recipes" => parsed.recipes = Some(Path::new(args.next()?)),
+                "--runs" => parsed.runs = Some(args.next()?.parse().ok().filter(|runs| *runs > 0)?),
+                "--out" => parsed.out = Some(Path::new(args.next()?)),
+                option if option.starts_with("--") => return None,
+                batch => parsed.batches.push(batch),
             }
         }
+        Some(parsed)
     }
-    if all_match { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 fn replay(batch: &str, recipes: Option<&Path>) -> Result<bool, String> {
@@ -54,7 +88,8 @@ fn replay(batch: &str, recipes: Option<&Path>) -> Result<bool, String> {
         let recipes = recipes.map(recipes::read).transpose()?.unwrap_or_default();
         Ok::<_, String>((read::read_batch(Path::new(batch))?, recipes))
     })?;
-    let programs = Rc::new(timed("compile", || recipes::compile(&recipes, &codes))?);
+    let (programs, _) = timed("compile", || recipes::compile(&recipes, &codes))?;
+    let programs = Rc::new(programs);
     let executions: Vec<_> =
         timed("run", || transactions.iter().map(|transaction| hybrid::run(transaction, &programs)).collect());
     let verified: Vec<_> = timed("verify", || {
@@ -67,11 +102,15 @@ fn replay(batch: &str, recipes: Option<&Path>) -> Result<bool, String> {
         }
     }
     let matching = verified.iter().filter(|result| result.is_ok()).count();
-    let frames = || executions.iter().flatten().map(|execution| execution.frames);
-    let (native, all) = (frames().map(|f| f.native).sum::<u64>(), frames().map(|f| f.all).sum::<u64>());
+    let mut frames = Frames::default();
+    executions.iter().flatten().for_each(|execution| frames += execution.frames);
     println!("{matching} of {} transactions match the chain", transactions.len());
-    println!("{native} of {all} calls and creations ran natively ({:.2}%)", 100.0 * native as f64 / all as f64);
+    print_native_share(frames);
     Ok(matching == transactions.len() && matching > 0)
+}
+
+fn print_native_share(Frames { all, native }: Frames) {
+    println!("{native} of {all} calls and creations ran natively ({:.2}%)", 100.0 * native as f64 / all as f64);
 }
 
 fn timed<T>(stage: &str, work: impl FnOnce() -> T) -> T {

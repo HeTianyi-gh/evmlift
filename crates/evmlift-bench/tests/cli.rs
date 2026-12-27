@@ -32,3 +32,18 @@ fn one_bad_batch_does_not_hide_behind_a_good_one() {
     assert!(stderr.contains("transaction.json: missing field"), "{stderr}");
     assert!(stdout.contains("3 of 3") && !output.status.success(), "{stdout}");
 }
+
+#[test]
+fn bench_measures_every_contract_and_transaction() {
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("bench.json");
+    let args = ["bench", "--recipes", "../../corpus/recipes", "--runs", "2", "tests/mainnet", "--out"];
+    let output = Command::new(env!("CARGO_BIN_EXE_evmlift-bench")).args(args).arg(&out).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let results: serde_json::Value = serde_json::from_slice(&std::fs::read(out).unwrap()).unwrap();
+    let is_positive = |value: &serde_json::Value| value.as_u64().unwrap() > 0;
+    let compile = results["compile"].as_array().unwrap();
+    assert!(!compile.is_empty() && compile.iter().all(|contract| is_positive(&contract["ns"])), "{results}");
+    let run = results["run"].as_array().unwrap();
+    assert_eq!(run.len(), 3);
+    assert!(run.iter().all(|t| is_positive(&t["revm_ns"]) && is_positive(&t["hybrid_ns"])), "{results}");
+}

@@ -187,12 +187,14 @@ balance, nonce, code and storage change. No account is exempt and no validity ch
 was not captured is an error, never zero. On a mismatch, it reruns the transaction on revm and reports the first
 contract call that differs.
 
-**`bench`** measures N runs of the set, revm only against hybrid.
-- Contracts are compiled and bound beforehand. State is in memory, and every run starts from the same prestate.
-- The two modes alternate within one process, in random transaction order. Revm against itself gives the noise floor.
-- Only execution is timed. Status and gas are checked after every run, outside the timer.
-- Results are per transaction and overall, with the share of gas that ran natively. A transaction in which nothing ran
-  natively is an error: it would measure revm twice.
+**`bench`** measures a batch on one thread, always in the same order, so that results can be compared from release to
+release.
+- Compile time of evmlift, per contract and in total.
+- Run time of the transactions, revm only against hybrid, per transaction and in total. State is in memory, and every
+  run starts from the same prestate. The two modes alternate within one process. Every run is reported, so that
+  the spread shows the noise.
+- Only the measured work is timed. Every run is compared with the chain, outside the timer.
+- Results include the share of calls and creations that ran natively. New recipes may improve them.
 
 **Contracts, versions and recipes.** The transactions run contracts of the contract corpus. A contract there can have
 several versions, because what is deployed rarely matches a project's latest source. Each deployed version has a

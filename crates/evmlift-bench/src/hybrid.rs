@@ -54,6 +54,13 @@ pub struct Frames {
     pub native: u64,
 }
 
+impl std::ops::AddAssign for Frames {
+    fn add_assign(&mut self, other: Frames) {
+        self.all += other.all;
+        self.native += other.native;
+    }
+}
+
 pub struct Execution {
     pub result: ExecutionResult,
     pub state: EvmState,
