@@ -9,6 +9,8 @@
 
 use crate::hash_cache::cached_keccak;
 use crate::host::{Address, CallKind, CallRequest, CallResult, CreateRequest, Env, Frame, Host, Outcome, Stored};
+#[cfg(target_arch = "x86_64")]
+use crate::keccak_avx512;
 use crate::memory::CallMemory;
 use crate::native_stack::native_stack_left;
 use crate::opcode::Instruction;
@@ -334,7 +336,7 @@ pub fn keccak(bytes: &[u8]) -> [u8; 32] {
     }
 
     let mut state = [0; 25];
-    Keccak::new().with_f1600(|permute| {
+    with_permutation(|permute| {
         let (blocks, end) = bytes.as_chunks::<RATE>();
         for block in blocks {
             add(&mut state, block.as_chunks().0);
@@ -352,6 +354,15 @@ pub fn keccak(bytes: &[u8]) -> [u8; 32] {
         *bytes = lane.to_le_bytes();
     }
     hash
+}
+
+fn with_permutation(hash: impl FnOnce(fn(&mut [u64; 25]))) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512vl") {
+        // SAFETY: the CPU has the features.
+        return hash(|state| unsafe { keccak_avx512::permute(state) });
+    }
+    Keccak::new().with_f1600(hash)
 }
 
 fn log<H: Host>(ctx: &mut Ctx<H>, gas: &mut u64, offset: u64, len: u64, topics: &[U256]) -> Result<(), Status> {

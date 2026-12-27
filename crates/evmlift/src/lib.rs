@@ -21,6 +21,8 @@ mod hash_cache;
 #[doc(hidden)]
 pub mod helpers;
 pub mod host;
+#[cfg(target_arch = "x86_64")]
+mod keccak_avx512;
 #[doc(hidden)]
 pub mod lift;
 #[doc(hidden)]
