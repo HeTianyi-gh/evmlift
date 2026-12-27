@@ -92,7 +92,8 @@ static. Deploy-time values are treated as unknown data, so acceptance holds for 
 
 **Values.** A u256 is four `i64` limbs. Limbs known to be zero on every path are not passed between blocks and
 functions. `DUP`, `SWAP` and `POP` generate no code. Simple arithmetic, comparisons, bit operations and shifts are
-inline; division, `EXP`, keccak and the like are runtime helpers.
+inline. Dividing a product by one of its factors, as solc does to detect overflow, and dividing by a constant are inline
+while the operands are small enough. Other divisions, `EXP`, keccak and the like are runtime helpers.
 
 **Functions.** Each Solidity function becomes a Cranelift function with the `Tail` calling convention. Calls and
 returns are native. When `RETURN`, `REVERT` or a halt ends the contract inside an internal function, that function

@@ -9,6 +9,7 @@ use crate::lift::Limbs;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, InstructionData, MemFlagsData, Opcode, Value, ValueDef, types::*};
 use cranelift_frontend::FunctionBuilder;
+use ruint::aliases::U256;
 
 /// A 256-bit word in generated code: four `I64`, least significant first.
 pub type Word = [Value; 4];
@@ -148,6 +149,68 @@ pub fn emit_u256_mul(b: Builder, x: Word, y: Word) -> Word {
         r = emit_u256_add(b, r, high);
     }
     r
+}
+
+// The following only cover operands that are not too large, as almost all are. They return a quotient, and an `I8` that
+// tells whether it is right. If it is 0, the quotient means nothing.
+
+/// `x * y / x`, where the product is taken modulo 2^256.
+pub fn emit_u256_div_product(b: Builder, x: Word, y: Word) -> (Word, Value) {
+    // The product of two numbers below 2^128 does not wrap.
+    let too_large = emit_any_bit(b, &[x[2], x[3], y[2], y[3]]);
+    let zero = b.ins().iconst(I64, 0);
+    (emit_other_factor(b, x, y, zero), b.ins().icmp_imm_s(IntCC::Equal, too_large, 0))
+}
+
+/// The same for `SDIV`.
+pub fn emit_u256_sdiv_product(b: Builder, x: Word, y: Word) -> (Word, Value) {
+    // Numbers from -2^127 to 2^127 - 1 are those whose upper half only repeats the sign. Their product does not wrap.
+    let [[x2, x3], [y2, y3]] = [x, y].map(|v| {
+        let sign = b.ins().sshr_imm_u(v[1], 63);
+        [v[2], v[3]].map(|limb| b.ins().bxor(limb, sign))
+    });
+    let too_large = emit_any_bit(b, &[x2, x3, y2, y3]);
+    (emit_other_factor(b, x, y, y[2]), b.ins().icmp_imm_s(IntCC::Equal, too_large, 0))
+}
+
+/// `x / d`, where `d` is not zero.
+pub fn emit_u256_div_constant(b: Builder, x: Word, d: u128) -> (Word, Value) {
+    let shift = |b: Builder, x, n: u32| {
+        let n = emit_u256_constant(b, [n.into(), 0, 0, 0]);
+        emit_u256_shr(b, n, x)
+    };
+    if d.is_power_of_two() {
+        return (shift(b, x, d.trailing_zeros()), b.ins().iconst(I8, 1));
+    }
+    // Multiply by the reciprocal, as a fraction of 2^(127 + bits) rounded up. Its error is at most one unit, so for `x`
+    // below 2^127 the product is less than 2^-bits too high. This is less than 1/d, so it does not reach the next
+    // integer. As `d` is above 2^(bits - 1), the reciprocal takes no more than 128 bits.
+    let bits = 128 - d.leading_zeros();
+    let reciprocal = (U256::ONE << (127 + bits) as usize) / U256::from(d) + U256::ONE;
+    let (reciprocal, zero) = (emit_u256_constant(b, reciprocal.into_limbs()), b.ins().iconst(I64, 0));
+    let product = emit_u256_mul(b, [x[0], x[1], zero, zero], reciprocal);
+    let from_127 = b.ins().ushr_imm_u(x[1], 63);
+    let too_large = emit_any_bit(b, &[from_127, x[2], x[3]]);
+    (shift(b, product, 127 + bits), b.ins().icmp_imm_s(IntCC::Equal, too_large, 0))
+}
+
+/// The same for `SDIV`.
+pub fn emit_u256_sdiv_constant(b: Builder, x: Word, d: u128) -> (Word, Value) {
+    let sign = [b.ins().sshr_imm_u(x[3], 63); 4];
+    let negate_if_negative = |b: Builder, v: Word| {
+        let flipped = emit_u256_xor(b, v, sign);
+        emit_u256_sub(b, flipped, sign)
+    };
+    let absolute = negate_if_negative(b, x);
+    let (quotient, is_right) = emit_u256_div_constant(b, absolute, d);
+    (negate_if_negative(b, quotient), is_right)
+}
+
+/// `y`, or zero if `x` is zero. Both upper limbs of `y` are `upper`, and `x` is not only set in its upper half.
+fn emit_other_factor(b: Builder, x: Word, y: Word, upper: Value) -> Word {
+    let (any, zero) = (b.ins().bor(x[0], x[1]), b.ins().iconst(I64, 0));
+    let [low, middle, upper] = [y[0], y[1], upper].map(|limb| b.ins().select(any, limb, zero));
+    [low, middle, upper, upper]
 }
 
 // Comparisons return an `I8`, 0 or 1, which a branch can use directly.
@@ -413,7 +476,6 @@ mod tests {
     use cranelift_frontend::FunctionBuilderContext;
     use cranelift_jit::{JITBuilder, JITModule};
     use cranelift_module::{Linkage, Module, default_libcall_names};
-    use ruint::aliases::U256;
 
     type Compiled<const N: usize> = extern "C" fn(&[U256; N], &mut U256);
 
@@ -526,6 +588,89 @@ mod tests {
         check_pairs(|b, [x, y]| emit_u256_add(b, x, y), |[x, y]| x.wrapping_add(y));
         check_pairs(|b, [x, y]| emit_u256_sub(b, x, y), |[x, y]| x.wrapping_sub(y));
         check_pairs(|b, [x, y]| emit_u256_mul(b, x, y), |[x, y]| x.wrapping_mul(y));
+    }
+
+    /// A word if it is right, and otherwise a number that no test expects as a quotient.
+    fn emit_checked(b: Builder, (word, is_right): (Word, Value)) -> Word {
+        let wrong = emit_u256_constant(b, WRONG.into_limbs());
+        std::array::from_fn(|i| b.ins().select(is_right, word[i], wrong[i]))
+    }
+
+    const WRONG: U256 = U256::from_limbs([0xbad, 0xbad, 0xbad, 0xbad]);
+
+    fn magnitude(x: U256) -> U256 {
+        if x.bit(255) { x.wrapping_neg() } else { x }
+    }
+
+    /// `SDIV`. The lowest number divided by -1 wraps to itself.
+    fn sdiv(x: U256, y: U256) -> U256 {
+        let quotient = magnitude(x).checked_div(magnitude(y)).unwrap_or(U256::ZERO);
+        if x.bit(255) != y.bit(255) { quotient.wrapping_neg() } else { quotient }
+    }
+
+    #[test]
+    fn quotients_of_products() {
+        let small = |x: U256| x.bit_len() <= 128;
+        let expected = |[x, y]: [U256; 2]| match small(x) && small(y) {
+            true => x.wrapping_mul(y).checked_div(x).unwrap_or(U256::ZERO),
+            false => WRONG,
+        };
+        let op = |b: Builder, [x, y]: [Word; 2]| {
+            let quotient = emit_u256_div_product(b, x, y);
+            emit_checked(b, quotient)
+        };
+        check(op, expected, pairs());
+
+        let small = |x: U256| magnitude(x).bit_len() <= 127 || x == U256::MAX << 127;
+        let expected = |[x, y]: [U256; 2]| match small(x) && small(y) {
+            true => sdiv(x.wrapping_mul(y), x),
+            false => WRONG,
+        };
+        let op = |b: Builder, [x, y]: [Word; 2]| {
+            let quotient = emit_u256_sdiv_product(b, x, y);
+            emit_checked(b, quotient)
+        };
+        check(op, expected, pairs());
+    }
+
+    #[test]
+    fn constant_divisors() {
+        let mut random = 1_u128;
+        let mut random = || {
+            random = random
+                .wrapping_mul(0xda942042e4dd58b5_u128 << 64 | 0x2360ed051fc65da4)
+                .wrapping_add(0x5851f42d4c957f2d);
+            random ^ random >> 64
+        };
+        let powers = (0..128).flat_map(|n| [1 << n, (1 << n) + 1, (1_u128 << n) - 1]);
+        let of_ten = (0..38).map(|n| 10_u128.pow(n));
+        let others: Vec<u128> = (0..254).map(|n| random() >> (n % 127)).collect();
+        for d in powers.chain(of_ten).chain(others).filter(|&d| d > 0) {
+            // Where the quotient changes, a wrong reciprocal shows first.
+            let highest = ((1 << 127) - 1) / d;
+            let quotients = (0..60).map(|n| random() >> 1 >> (n * 2)).chain([1, 2, highest / 2, highest]);
+            let near_multiples = quotients.flat_map(|q| {
+                let multiple = U256::from(q.min(highest) * d);
+                [multiple, multiple.wrapping_sub(U256::ONE), multiple + U256::ONE]
+            });
+            let operands: Vec<[U256; 1]> =
+                near_multiples.chain(numbers()).flat_map(|x| [[x], [x.wrapping_neg()]]).collect();
+            let is_right = |x: U256| d.is_power_of_two() || x.bit_len() <= 127;
+
+            let expected = |[x]: [U256; 1]| if is_right(x) { x / U256::from(d) } else { WRONG };
+            let op = |b: Builder, [x]: [Word; 1]| {
+                let quotient = emit_u256_div_constant(b, x, d);
+                emit_checked(b, quotient)
+            };
+            check(op, expected, operands.iter().copied());
+
+            let expected = |[x]: [U256; 1]| if is_right(magnitude(x)) { sdiv(x, U256::from(d)) } else { WRONG };
+            let op = |b: Builder, [x]: [Word; 1]| {
+                let quotient = emit_u256_sdiv_constant(b, x, d);
+                emit_checked(b, quotient)
+            };
+            check(op, expected, operands.iter().copied());
+        }
     }
 
     #[test]

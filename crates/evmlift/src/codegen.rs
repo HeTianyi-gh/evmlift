@@ -310,6 +310,8 @@ struct Generator<'a, 'b> {
     words_at_entry: HashMap<usize, Word>,
     /// The bounds checks of EVM memory that this block made.
     checks: Vec<EvmMemoryCheck>,
+    /// The factors of each product that `MUL` gave.
+    products: HashMap<Word, [Word; 2]>,
 }
 
 /// EVM memory holds `len` bytes from `start` on, which is `first + offset` without wrapping around. `None` is zero.
@@ -385,6 +387,7 @@ impl<'a, 'b> Generator<'a, 'b> {
             sums: HashMap::new(),
             words_at_entry: HashMap::new(),
             checks: Vec::new(),
+            products: HashMap::new(),
         };
         // These include every function that can recurse. For the others, the check in `NativeCode::run` is enough.
         if graph.checks_evm_stack_limit[current_function] {
@@ -395,8 +398,22 @@ impl<'a, 'b> Generator<'a, 'b> {
             Some(&first) => _ = g.b.ins().jump(first, &[]),
             None => g.end_contract(Status::Success), // no code
         }
+        // The last copy that jumps to each copy, plus one.
+        let mut last_predecessor = vec![0; copies.len()];
+        for (i, copy) in copies.iter().enumerate() {
+            match copy.exit {
+                Exit::Jump(Edge::Copy(next) | Edge::Call { cont: next, .. }) => last_predecessor[next] = i + 1,
+                Exit::Branch { taken, fall } => [taken, fall].iter().for_each(|&next| last_predecessor[next] = i + 1),
+                Exit::Halt | Exit::Jump(_) => {}
+            }
+        }
         for (i, copy) in copies.iter().enumerate() {
             g.b.switch_to_block(g.blocks[i]);
+            // Seal as early as possible: a sealed block with a single predecessor keeps that one's SSA values, so
+            // `products` still knows them.
+            if last_predecessor[i] <= i {
+                g.b.seal_block(g.blocks[i]);
+            }
             assert_ne!(evm_memory_at_entry[i], u64::MAX, "the lifter only makes copies that another one leads to");
             g.evm_memory_end = evm_memory_at_entry[i];
             g.current_copy = i;
@@ -605,6 +622,7 @@ impl<'a, 'b> Generator<'a, 'b> {
         let next = self.b.create_block();
         self.b.ins().brif(condition, halt, &[], next, &[]);
         self.b.switch_to_block(next);
+        self.b.seal_block(next);
     }
 
     fn halt_block(&mut self, status: Status) -> Block {
@@ -636,6 +654,7 @@ impl<'a, 'b> Generator<'a, 'b> {
         let next = self.b.create_block();
         self.b.ins().brif(status, ended, &[], next, &[]);
         self.b.switch_to_block(next);
+        self.b.seal_block(next);
     }
 
     fn ended_block(&mut self) -> Block {
@@ -687,7 +706,13 @@ impl<'a, 'b> Generator<'a, 'b> {
             }
 
             Instruction::ADD => self.add(),
-            Instruction::MUL => self.binary(clif::emit_u256_mul),
+            Instruction::MUL => {
+                let (x, y) = (self.pop_word(), self.pop_word());
+                let product = clif::emit_u256_mul(&mut self.b, x, y);
+                self.products.insert(product, [x, y]);
+                SlotValue::Word(product)
+            }
+            Instruction::DIV | Instruction::SDIV => self.division(info.instruction),
             Instruction::SUB => self.binary(clif::emit_u256_sub),
             Instruction::AND => self.binary(clif::emit_u256_and),
             Instruction::OR => self.binary(clif::emit_u256_or),
@@ -772,9 +797,7 @@ impl<'a, 'b> Generator<'a, 'b> {
                 SlotValue::Word(clif::emit_u256_from_u64(&mut self.b, gas))
             }
             // No `_`: a new instruction must not compile until this function handles it.
-            Instruction::DIV
-            | Instruction::SDIV
-            | Instruction::MOD
+            Instruction::MOD
             | Instruction::SMOD
             | Instruction::ADDMOD
             | Instruction::MULMOD
@@ -829,6 +852,48 @@ impl<'a, 'b> Generator<'a, 'b> {
     fn binary(&mut self, emit: impl FnOnce(&mut FunctionBuilder<'b>, Word, Word) -> Word) -> SlotValue {
         let (x, y) = (self.pop_word(), self.pop_word());
         SlotValue::Word(emit(&mut self.b, x, y))
+    }
+
+    fn division(&mut self, instruction: Instruction) -> SlotValue {
+        let (x, y) = (self.pop_word(), self.pop_word());
+        // To detect overflow, solc divides a product by one of its factors.
+        let other_factor = match self.products.get(&x) {
+            Some(&[factor, other]) | Some(&[other, factor]) if factor == y => Some(other),
+            _ => None,
+        };
+        let is_signed = instruction == Instruction::SDIV;
+        let (quotient, is_right) = match (other_factor, clif::u256_constant(&self.b, y)) {
+            (Some(other), _) if is_signed => clif::emit_u256_sdiv_product(&mut self.b, y, other),
+            (Some(other), _) => clif::emit_u256_div_product(&mut self.b, y, other),
+            (None, Some([low, high, 0, 0])) if low | high != 0 => {
+                let d = u128::from(high) << 64 | u128::from(low);
+                match is_signed {
+                    true => clif::emit_u256_sdiv_constant(&mut self.b, x, d),
+                    false => clif::emit_u256_div_constant(&mut self.b, x, d),
+                }
+            }
+            _ => return SlotValue::Word(self.call_division_helper(instruction, x, y)),
+        };
+        let (large, next) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(large);
+        let result = std::array::from_fn(|_| self.b.append_block_param(next, I64));
+        self.b.ins().brif(is_right, next, &quotient.map(Into::into), large, &[]);
+
+        self.b.switch_to_block(large);
+        self.b.seal_block(large);
+        let word = self.call_division_helper(instruction, x, y);
+        self.b.ins().jump(next, &word.map(Into::into));
+
+        self.b.switch_to_block(next);
+        self.b.seal_block(next);
+        SlotValue::Word(result)
+    }
+
+    fn call_division_helper(&mut self, instruction: Instruction, x: Word, y: Word) -> Word {
+        let address = self.scratch(2);
+        self.store_words(address, &[x, y]);
+        self.call_helper(instruction, &[address]);
+        self.load_word(address, 0)
     }
 
     fn comparison(&mut self, emit: impl FnOnce(&mut FunctionBuilder<'b>, Word, Word) -> Value) -> SlotValue {
@@ -1201,6 +1266,51 @@ mod tests {
     /// A word with four different limbs, so that a test notices if they change places.
     fn wide(n: u64) -> U256 {
         U256::from_limbs([n, n + 1, n + 2, n + 3])
+    }
+
+    #[test]
+    fn divisions() {
+        let one = U256::ONE;
+        let near_powers = [0, 1, 2, 63, 64, 65, 126, 127, 128, 129, 191, 192, 254, 255]
+            .map(|n| one << n)
+            .into_iter()
+            .flat_map(|x: U256| [x - one, x, x + one].into_iter().flat_map(|x| [x, x.wrapping_neg()]));
+        let others = [10_u64.pow(18), 0x0123456789abcdef, 3].map(word).into_iter();
+        let others = others.flat_map(|x: U256| [x, x.wrapping_mul(x), x.wrapping_mul(x) << 90, x.wrapping_neg()]);
+        let numbers: Vec<U256> = near_powers.chain(others).collect();
+        let magnitude = |x: U256| if x.bit(255) { x.wrapping_neg() } else { x };
+        let div = |x: U256, y: U256| x.checked_div(y).unwrap_or(U256::ZERO);
+        let sdiv = |x: U256, y: U256| {
+            let quotient = div(magnitude(x), magnitude(y));
+            if x.bit(255) != y.bit(255) { quotient.wrapping_neg() } else { quotient }
+        };
+        type Division<'a> = &'a dyn Fn(U256, U256) -> U256;
+        for (name, divide) in [("DIV", &div as Division), ("SDIV", &sdiv)] {
+            let load = "0x20 CALLDATALOAD 0x0 CALLDATALOAD";
+            // Divide x by y, and their product by each. The second time, a branch comes between product and division.
+            let src = format!(
+                "{load} {name} 0x0 SSTORE {load} DUP2 DUP2 MUL {name} 0x1 SSTORE \
+                 {load} DUP2 DUP2 MUL CALLVALUE @other JUMPI DUP3 SWAP1 {name} 0x2 SSTORE STOP other: STOP"
+            );
+            let contract = compile_asm(&src, &[]);
+            for &x in &numbers {
+                for &y in &numbers {
+                    let input: &[u8] = [x.to_be_bytes::<32>(), y.to_be_bytes()].concat().leak();
+                    let end = run_with(&contract, GAS, |ctx| (ctx.input, ctx.value) = (input.into(), U256::ZERO));
+                    let product = x.wrapping_mul(y);
+                    let expected = [divide(x, y), divide(product, x), divide(product, y)];
+                    assert_eq!(end.stored, [0, 1, 2].map(|i| (i, expected[i as usize])), "{name} {x:x} {y:x}");
+                }
+            }
+            for &y in &numbers {
+                let contract = compile_asm(&format!("0x{y:x} 0x0 CALLDATALOAD {name} 0x0 SSTORE STOP"), &[]);
+                for &x in &numbers {
+                    let input: &[u8] = x.to_be_bytes::<32>().to_vec().leak();
+                    let end = run_with(&contract, GAS, |ctx| ctx.input = input.into());
+                    assert_eq!(end.stored, [(0, divide(x, y))], "{name} {x:x} by constant {y:x}");
+                }
+            }
+        }
     }
 
     #[test]
