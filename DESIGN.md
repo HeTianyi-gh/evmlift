@@ -82,8 +82,8 @@ labels or the return address. It accepts a contract only if:
 - the return address is only jumped to or dropped, never passed on, returned or read as data;
 - every function starts at an instruction, and either can return or never does, as its callers assume;
 - every deploy-time value is the operand of a `PUSH`, or in the data after the last code that can run;
-- each block has a bounded number of EVM stack shapes, and the whole contract a bounded total size of them
-  (configurable).
+- each block has a bounded number of EVM stack shapes, and the whole contract a bounded total size of them and a bounded
+  number of instructions after copying (configurable).
 
 A block entered with different shapes is copied per shape, so every slot has one meaning and every branch target is
 static. Deploy-time values are treated as unknown data, so acceptance holds for every deployment.

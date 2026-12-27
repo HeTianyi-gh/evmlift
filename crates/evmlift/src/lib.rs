@@ -52,6 +52,9 @@ pub struct Options {
     /// EVM stack slots tracked per contract, summed over the entries of all block copies, plus one for each copy. A
     /// contract that needs more is refused, which bounds the compiler's time and memory on hostile code.
     pub max_tracked_evm_stack_slots: usize,
+    /// Instructions per contract, counted once for each copy of their block. A contract that has more is refused. The
+    /// slots do not bound them, because a long block can be copied for many shapes that take few slots.
+    pub max_lifted_instructions: usize,
     pub opt_level: OptLevel,
     /// Bytes of native stack that are left whenever native code calls one of our helpers, and through it the host. The
     /// helpers need up to 40 KiB in a debug build, and 3 KiB when optimized. An execution without that much ends with
@@ -68,6 +71,7 @@ impl Default for Options {
             solc: "solc".into(),
             spec: Spec::Osaka,
             max_tracked_evm_stack_slots: 65536,
+            max_lifted_instructions: 65536,
             opt_level: OptLevel::Speed,
             host_native_stack: 256 << 10,
             code_pool: None,

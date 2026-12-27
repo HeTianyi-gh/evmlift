@@ -206,6 +206,8 @@ pub enum Issue {
     TooManyShapes,
     /// The contract needs more than `Options::max_tracked_evm_stack_slots`.
     TooManyEvmStackSlots,
+    /// The contract needs more than `Options::max_lifted_instructions`.
+    TooManyInstructions,
 }
 
 /// Details, in words, for every kind of issue found.
@@ -251,7 +253,8 @@ pub fn lift(
     // What is found stays true when more functions are known to return. So an analysis goes on where a call of such a
     // function ended it, because starting again each time could take minutes for hostile code.
     let slots_left = Cell::new(options.max_tracked_evm_stack_slots);
-    let new = |f| Analysis::new(&code, &funcs, Some(f), options.spec, &slots_left);
+    let instructions_left = Cell::new(options.max_lifted_instructions);
+    let new = |f| Analysis::new(&code, &funcs, Some(f), options.spec, &slots_left, &instructions_left);
     let mut analyses: Vec<Analysis> = (0..funcs.info.len()).map(new).collect();
     // Indexed by callee: the function and the copy that end with the call.
     let mut calls: Vec<Vec<(usize, usize)>> = vec![Vec::new(); analyses.len()];
@@ -278,8 +281,9 @@ pub fn lift(
     // The dispatcher goes first, so function `f` of `funcs` is `f + 1` in edges.
     let (mut fns, mut issues) = (Vec::new(), Issues::new());
     slots_left.set(options.max_tracked_evm_stack_slots);
+    instructions_left.set(options.max_lifted_instructions);
     for current_function in std::iter::once(None).chain((0..funcs.info.len()).map(Some)) {
-        let mut a = Analysis::new(&code, &funcs, current_function, options.spec, &slots_left);
+        let mut a = Analysis::new(&code, &funcs, current_function, options.spec, &slots_left, &instructions_left);
         a.run();
         if a.issues.is_empty() {
             fns.push(a.finish());
@@ -344,6 +348,8 @@ struct Analysis<'a> {
     copies: Vec<Copy>,
     /// What is left of `Options::max_tracked_evm_stack_slots`.
     slots_left: &'a Cell<usize>,
+    /// What is left of `Options::max_lifted_instructions`.
+    instructions_left: &'a Cell<usize>,
     index: HashMap<(u32, Shape), usize>,
     shapes: HashMap<u32, usize>,
     /// Blocks reported for having too many shapes.
@@ -363,6 +369,7 @@ impl<'a> Analysis<'a> {
         current_function: Option<usize>,
         spec: Spec,
         slots_left: &'a Cell<usize>,
+        instructions_left: &'a Cell<usize>,
     ) -> Analysis<'a> {
         let mut a = Analysis {
             code,
@@ -371,6 +378,7 @@ impl<'a> Analysis<'a> {
             spec,
             copies: Vec::new(),
             slots_left,
+            instructions_left,
             index: HashMap::new(),
             shapes: HashMap::new(),
             blew: HashSet::new(),
@@ -484,7 +492,15 @@ impl<'a> Analysis<'a> {
         let mut st = self.copies[c].entry.clone();
         let mut k = first;
         let mut evm_memory_end = 0;
+        // A copy that is visited again counts once.
+        let instructions_left = self.instructions_left.get() + self.copies[c].insns.len();
         let exit = loop {
+            if k - first == instructions_left {
+                self.issue(Issue::TooManyInstructions, format!("@{}", self.copies[c].block));
+                self.instructions_left.set(0);
+                self.work.clear();
+                return;
+            }
             let ins = &self.code.insns[k];
             let op = ins.op;
             k += 1;
@@ -524,6 +540,7 @@ impl<'a> Analysis<'a> {
             Exit::Jump(Edge::Return | Edge::TailCall { .. }) => self.returns = true,
             _ => {}
         }
+        self.instructions_left.set(instructions_left - (k - first));
         self.copies[c].insns = first..k;
         self.copies[c].exit = exit;
         self.copies[c].evm_memory_end = evm_memory_end;
@@ -846,7 +863,8 @@ pub(crate) mod tests {
         let f = (0..=2000).map(|i| format!("f{i}"));
         let functions: Vec<_> =
             f.chain((0..100).map(|i| format!("g{i}"))).map(|name| function(&labels, &name, 0, 0)).collect();
-        let l = lift(&code, &functions, &[], &Options::default()).unwrap();
+        let options = Options { max_lifted_instructions: usize::MAX, ..Options::default() };
+        let l = lift(&code, &functions, &[], &options).unwrap();
         assert!(matches!(l.fns[0].copies[0].exit, Exit::Jump(Edge::Call { callee: 1, .. })));
         assert_eq!(l.fns[2002..].iter().flat_map(|g| &g.copies).filter(|c| c.insns.len() > 2000).count(), 100 * 60);
     }
@@ -870,6 +888,28 @@ pub(crate) mod tests {
         let src = "STOP f: @both JUMP g: @both JUMP both: JUMP";
         assert!(with(src, &["f", "g"], 1 + 4 + 4).is_ok());
         assert_eq!(kinds(with(src, &["f", "g"], 1 + 4 + 3)), [TooManyEvmStackSlots]);
+    }
+
+    #[test]
+    fn refuses_contracts_with_too_many_instructions() {
+        // Less than 4 KB, but the long block is copied for each of 60 EVM stack shapes.
+        let ways: String = (0..60).map(|i| format!("0x00 CALLDATALOAD @w{i} JUMPI ")).collect();
+        let shapes: String = (0..60).map(|i| format!("w{i}: @w{i} @long JUMP ")).collect();
+        let long = "DUP1 POP ".repeat(1000);
+        assert_eq!(issues(&format!("{ways} STOP {shapes} long: {long} STOP"), &[]), [TooManyInstructions]);
+        // The dispatcher has 3 + 2 instructions, f has 4 + 2, and g has 2. The first copy of f is visited again once g
+        // is known to return, but counts once.
+        let (code, labels) = asm("@back @f JUMP back: STOP f: @c @g JUMP c: JUMP g: JUMP");
+        let functions = ["f", "g"].map(|name| function(&labels, name, 0, 0));
+        let with = |max_lifted_instructions| {
+            lift(&code, &functions, &[], &Options { max_lifted_instructions, ..Options::default() })
+        };
+        let all: usize = with(1000).unwrap().fns.iter().flat_map(|f| &f.copies).map(|c| c.insns.len()).sum();
+        assert_eq!(all, 3 + 2 + 4 + 2 + 2);
+        assert!(with(all).is_ok());
+        for fewer in 0..all {
+            assert_eq!(kinds(with(fewer)), [TooManyInstructions]);
+        }
     }
 
     #[test]
