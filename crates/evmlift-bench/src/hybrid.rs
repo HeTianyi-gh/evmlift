@@ -1,7 +1,7 @@
 //! The third stage, execution in hybrid mode: revm, except that calls of compiled contracts run natively.
 //!
-//! revm sets up every call: checkpoint, value transfer and precompiles. If the code has a [`Program`], that then runs
-//! in place of revm's interpreter. A call made by native code starts a nested loop over revm's frames.
+//! Code that has a [`Program`] runs without a frame of revm, and so without what revm prepares for its interpreter. A
+//! call from native code to other code starts a nested loop over revm's frames.
 
 use std::rc::Rc;
 
@@ -23,10 +23,12 @@ use revm::handler::{
 };
 use revm::interpreter::interpreter::EthInterpreter;
 use revm::interpreter::interpreter_action::FrameInit;
+use revm::interpreter::interpreter_types::MemoryTr;
 use revm::interpreter::{
-    CallInput, CallInputs, CallScheme, CallValue, CreateInputs, FrameInput, Gas, InstructionResult, InterpreterAction,
-    InterpreterResult,
+    CallInput, CallInputs, CallOutcome, CallScheme, CallValue, CreateInputs, FrameInput, Gas, InstructionResult,
+    InterpreterResult, SharedMemory,
 };
+use revm::primitives::constants::CALL_STACK_LIMIT;
 use revm::primitives::{Address, B256, B256Map, BLOCK_HASH_HISTORY, Bytes, Log, U256};
 use revm::state::EvmState;
 use revm::{MainBuilder, MainContext};
@@ -83,6 +85,9 @@ pub struct Hybrid {
     env: Rc<Env>,
     /// Found by `call_target`, for the `call` that follows.
     target_code: (B256, Bytecode),
+    /// Of the innermost native call, which has no frame to keep them.
+    depth: usize,
+    memory: SharedMemory,
     frames: Frames,
 }
 
@@ -101,15 +106,63 @@ impl Hybrid {
             base_fee: ctx.basefee(),
             blob_base_fee: ctx.blob_gasprice(),
         };
-        Hybrid { evm, programs, env: Rc::new(env), target_code: Default::default(), frames: Frames::default() }
+        Hybrid {
+            evm,
+            programs,
+            env: Rc::new(env),
+            target_code: Default::default(),
+            depth: 0,
+            memory: SharedMemory::invalid(),
+            frames: Frames::default(),
+        }
     }
 
-    /// Runs the frame that was just pushed and pops it, if its code is compiled.
-    fn run_native(&mut self) -> Result<Option<FrameResult>, Error> {
-        let FrameInput::Call(inputs) = &self.evm.frame_stack.get().input else { return Ok(None) };
-        let programs = self.programs.clone();
-        let Some(program) = programs.get(&inputs.known_bytecode.0) else { return Ok(None) };
+    /// Runs a call of compiled code at `self.depth`. Does what revm does for a call, except for looking for a
+    /// precompiled contract: those have no code. `value` is what moves.
+    fn call_native(
+        &mut self,
+        program: &Program<Hybrid>,
+        value: Option<U256>,
+        frame: &host::Frame,
+    ) -> Result<CallResult, Error> {
+        let not_started = CallResult { outcome: Outcome::Revert, gas_left: frame.gas, refund: 0, output: Vec::new() };
+        if self.depth > CALL_STACK_LIMIT as usize {
+            return Ok(not_started);
+        }
+        let journal = self.evm.ctx.journal_mut();
+        let checkpoint = journal.checkpoint();
+        // Also touches the account if the value is zero.
+        if let Some(value) = value
+            && journal.transfer_loaded(frame.caller.into(), frame.address.into(), value).is_some()
+        {
+            journal.checkpoint_revert(checkpoint);
+            return Ok(not_started);
+        }
+        self.frames.all += 1;
         self.frames.native += 1;
+        let result = MEMORY.with(|memory| program.call(self, memory, frame));
+
+        take_error::<Error, _>(self.evm.ctx.error())?;
+        let journal = self.evm.ctx.journal_mut();
+        match result.outcome {
+            Outcome::Success => journal.checkpoint_commit(),
+            Outcome::Revert | Outcome::Halt => journal.checkpoint_revert(checkpoint),
+            Outcome::InternalError | Outcome::OutOfMemory => {
+                let contract = Address::from(frame.address);
+                return Err(ContextError::Custom(format!("{:?} in native code of {contract}", result.outcome)));
+            }
+        }
+        Ok(result)
+    }
+
+    /// Runs a call made by a transaction or by interpreted code.
+    fn call_from_revm(
+        &mut self,
+        program: &Program<Hybrid>,
+        depth: usize,
+        memory: SharedMemory,
+        inputs: &CallInputs,
+    ) -> Result<FrameResult, Error> {
         let input = inputs.input.bytes_local(&self.evm.ctx.local);
         let env = self.env.clone();
         let frame = host::Frame {
@@ -121,35 +174,26 @@ impl Hybrid {
             is_static: inputs.is_static,
             env: &env,
         };
-        let result = MEMORY.with(|memory| program.call(self, memory, &frame));
-
-        take_error::<Error, _>(self.evm.ctx.error())?;
+        let outer = (std::mem::replace(&mut self.depth, depth), std::mem::replace(&mut self.memory, memory));
+        let result = self.call_native(program, inputs.value.transfer(), &frame)?;
+        (self.depth, self.memory) = outer;
         let instruction_result = match result.outcome {
             Outcome::Success => InstructionResult::Return,
             Outcome::Revert => InstructionResult::Revert,
             // revm treats all halts alike.
-            Outcome::Halt => InstructionResult::OutOfGas,
-            Outcome::InternalError | Outcome::OutOfMemory => {
-                let contract = Address::from(frame.address);
-                return Err(ContextError::Custom(format!("{:?} in native code of {contract}", result.outcome)));
-            }
+            _ => InstructionResult::OutOfGas,
         };
         let mut gas = Gas::new(frame.gas);
         gas.set_remaining(result.gas_left);
         gas.record_refund(result.refund);
-        let end = InterpreterAction::Return(InterpreterResult::new(instruction_result, result.output.into(), gas));
-        // Commits or reverts the frame's effects.
-        let result = self.evm.frame_stack.get().process_next_action::<_, Error>(&mut self.evm.ctx, end)?;
-        self.evm.frame_stack.pop();
-        let ItemOrResult::Result(result) = result else { unreachable!("the frame has returned") };
-        Ok(Some(result))
+        let result = InterpreterResult::new(instruction_result, result.output.into(), gas);
+        Ok(FrameResult::Call(CallOutcome::new(result, inputs.return_memory_offset.clone())))
     }
 
-    /// Runs a call or creation made by the native code of the topmost frame.
+    /// Runs a call or creation that native code makes and that starts on revm.
     fn run_nested(&mut self, frame_input: FrameInput) -> Result<FrameResult, Error> {
-        let caller = self.evm.frame_stack.get();
-        let memory = caller.interpreter.memory.new_child_context();
-        let mut start = Some(FrameInit { depth: caller.depth + 1, memory, frame_input });
+        let memory = self.memory.new_child_context();
+        let mut start = Some(FrameInit { depth: self.depth + 1, memory, frame_input });
         let caller = self.evm.frame_stack.index();
         let result = loop {
             let result = match start.take() {
@@ -173,18 +217,14 @@ impl Hybrid {
             }
             self.evm.frame_stack.get().return_result::<_, Error>(&mut self.evm.ctx, result)?;
         };
-        self.evm.frame_stack.get().interpreter.memory.free_child_context();
+        self.memory.free_child_context();
         Ok(result)
     }
 
     fn nested_result(&mut self, input: FrameInput) -> (CallResult, Option<host::Address>) {
-        let failed = CallResult { outcome: Outcome::InternalError, gas_left: 0, refund: 0, output: Vec::new() };
         let result = match self.run_nested(input) {
             Ok(result) => result,
-            Err(e) => {
-                *self.evm.ctx.error() = Err(e);
-                return (failed, None);
-            }
+            Err(e) => return (self.abort(e), None),
         };
         let address = match &result {
             FrameResult::Create(create) if create.result.is_ok() => create.address.map(Into::into),
@@ -197,9 +237,15 @@ impl Hybrid {
         } else if result.is_revert() {
             CallResult { outcome: Outcome::Revert, gas_left: gas.remaining(), refund: 0, output: output.into() }
         } else {
-            CallResult { outcome: Outcome::Halt, ..failed }
+            CallResult { outcome: Outcome::Halt, gas_left: 0, refund: 0, output: Vec::new() }
         };
         (result, address)
+    }
+
+    /// Native code cannot pass an error on, so the context keeps it until that code has ended.
+    fn abort(&mut self, e: Error) -> CallResult {
+        *self.evm.ctx.error() = Err(e);
+        CallResult { outcome: Outcome::InternalError, gas_left: 0, refund: 0, output: Vec::new() }
     }
 }
 
@@ -218,14 +264,16 @@ impl EvmTr for Hybrid {
     }
 
     fn frame_init(&mut self, init: FrameInit) -> Result<FrameInitResult<'_, Self::Frame>, Error> {
-        if let ItemOrResult::Result(result) = self.evm.frame_init(init)? {
-            return Ok(ItemOrResult::Result(result));
+        let FrameInit { depth, memory, frame_input } = init;
+        if let FrameInput::Call(inputs) = &frame_input {
+            let programs = self.programs.clone();
+            if let Some(program) = programs.get(&inputs.known_bytecode.0) {
+                return self.call_from_revm(program, depth, memory, inputs).map(ItemOrResult::Result);
+            }
         }
-        self.frames.all += 1;
-        Ok(match self.run_native()? {
-            Some(result) => ItemOrResult::Result(result),
-            None => ItemOrResult::Item(self.evm.frame_stack.get()),
-        })
+        let result = self.evm.frame_init(FrameInit { depth, memory, frame_input })?;
+        self.frames.all += matches!(result, ItemOrResult::Item(_)) as u64;
+        Ok(result)
     }
 
     fn frame_run(&mut self) -> Result<FrameInitOrResult<Self::Frame>, Error> {
@@ -237,7 +285,7 @@ impl EvmTr for Hybrid {
     }
 }
 
-/// If a read fails, revm keeps the reason in the context, where `run_native` finds it.
+/// If a read fails, revm keeps the reason in the context, where `call_native` finds it.
 impl host::Host for Hybrid {
     fn sload(&mut self, address: &host::Address, key: U256) -> Option<(U256, bool)> {
         self.evm.ctx.sload(address.into(), key).map(|slot| (slot.data, slot.is_cold))
@@ -307,14 +355,29 @@ impl host::Host for Hybrid {
     }
 
     fn call(&mut self, request: &CallRequest) -> CallResult {
+        let programs = self.programs.clone();
+        if let Some(program) = programs.get(&self.target_code.0) {
+            let env = self.env.clone();
+            let &CallRequest { gas, address, caller, value, input, is_static, .. } = request;
+            let frame = host::Frame { gas, address, caller, value, input, is_static, env: &env };
+            let moves = (request.kind != CallKind::DelegateCall).then_some(value);
+            self.depth += 1;
+            let result = self.call_native(program, moves, &frame);
+            self.depth -= 1;
+            return result.unwrap_or_else(|e| self.abort(e));
+        }
         let (value, scheme) = match request.kind {
             CallKind::Call => (CallValue::Transfer(request.value), CallScheme::Call),
             CallKind::CallCode => (CallValue::Transfer(request.value), CallScheme::CallCode),
             CallKind::DelegateCall => (CallValue::Apparent(request.value), CallScheme::DelegateCall),
             CallKind::StaticCall => (CallValue::Transfer(U256::ZERO), CallScheme::StaticCall),
         };
+        // Like revm's interpreter: `Bytes` would take two allocations.
+        let start = self.memory.local_memory_offset();
+        self.memory.resize(request.input.len());
+        self.memory.set(0, request.input);
         let inputs = CallInputs {
-            input: CallInput::Bytes(Bytes::copy_from_slice(request.input)),
+            input: CallInput::SharedBuffer(start..start + request.input.len()),
             gas_limit: request.gas,
             target_address: request.address.into(),
             caller: request.caller.into(),
@@ -327,7 +390,9 @@ impl host::Host for Hybrid {
             reservoir: 0,
             charged_new_account_state_gas: false,
         };
-        self.nested_result(FrameInput::Call(Box::new(inputs))).0
+        let result = self.nested_result(FrameInput::Call(Box::new(inputs))).0;
+        self.memory.resize(0);
+        result
     }
 
     fn create(&mut self, request: &CreateRequest) -> (CallResult, Option<host::Address>) {
@@ -340,5 +405,87 @@ impl host::Host for Hybrid {
     fn selfdestruct(&mut self, address: &host::Address, target: &host::Address) -> Option<Destroyed> {
         let d = self.evm.ctx.selfdestruct(address.into(), target.into(), false).ok()?;
         Some(Destroyed { is_cold: d.is_cold, had_value: d.had_value, target_exists: d.target_exists })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::read::prepare;
+    use crate::transaction::{Account, Transaction};
+    use evmlift::{Artifact, Options};
+    use revm::primitives::{address, hex, keccak256};
+
+    const FIRST: Address = address!("0xdac17f958d2ee523a2206206994597c13d831ec7");
+    const SECOND: Address = address!("0x2222222222222222222222222222222222222222");
+
+    /// Runs a transaction that calls `FIRST`, whichever of the two contracts are compiled. The result must not depend
+    /// on that.
+    fn check(codes: [Vec<u8>; 2]) -> Execution {
+        let file =
+            include_bytes!("../tests/mainnet/0x4185cc159a3d5976cf3f9c3a1fb3f31e56a5a3c1607b7f72dbff5b083ba023c8.json");
+        let mut data: Transaction = serde_json::from_slice(file).unwrap();
+        for (address, code) in [FIRST, SECOND].into_iter().zip(&codes) {
+            let storage = (0..3).map(|slot| (U256::from(slot), U256::ZERO)).collect();
+            let account = Account { balance: U256::from(5), nonce: 1, code: code.clone().into(), storage };
+            data.pre.insert(address, account);
+        }
+        let mut transaction = prepare("test", data, &mut Default::default()).unwrap();
+        // Enough gas for 1024 nested calls, each of which gets 63/64 of what its caller has.
+        transaction.cfg.tx_gas_limit_cap = Some(u64::MAX);
+        (transaction.block.gas_limit, transaction.tx.gas_limit) = (u64::MAX, 1 << 45);
+        (transaction.block.basefee, transaction.tx.gas_price, transaction.tx.gas_priority_fee) = (0, 0, None);
+
+        let run_with = |compiled: &[&Vec<u8>]| {
+            let program = |code: &&Vec<u8>| {
+                let artifact = Artifact::from_bytecode(code, &[], &[], &Options::default()).unwrap();
+                (keccak256(code), artifact.bind(code).unwrap())
+            };
+            run(&transaction, &Rc::new(compiled.iter().map(program).collect())).unwrap()
+        };
+        let [first, second] = &codes;
+        let revm = run_with(&[]);
+        for compiled in [&[first][..], &[second], &[first, second]] {
+            let hybrid = run_with(compiled);
+            assert!(hybrid.frames.native > 0);
+            assert_eq!(hybrid.frames.all, revm.frames.all);
+            assert_eq!(hybrid.result, revm.result);
+            assert_eq!(hybrid.state, revm.state);
+        }
+        revm
+    }
+
+    fn slot(execution: &Execution, address: Address, slot: u64) -> U256 {
+        execution.state[&address].storage[&U256::from(slot)].present_value
+    }
+
+    #[test]
+    fn calls_nest_1024_deep() {
+        // Call the other contract, then the block's beneficiary, and store at 0 how many of the two calls succeeded.
+        let code = |other: Address| {
+            [&hex!("5f5f5f5f5f73")[..], other.as_slice(), &hex!("5af1 5f5f5f5f5f415af1 01 5f55 5f5ff3")].concat()
+        };
+        let work = move || check([code(SECOND), code(FIRST)]).frames.all;
+        // The native code of both together needs more native stack than a test has.
+        let calls = std::thread::Builder::new().stack_size(1 << 30).spawn(work).unwrap().join().unwrap();
+        assert_eq!(calls, 1025);
+    }
+
+    #[test]
+    fn a_call_that_fails_changes_nothing() {
+        // Call with one more than the balance, then with 1, and store at 2 one more than how often that succeeded.
+        let first = [
+            &hex!("5f5f5f5f 47600101 73")[..],
+            SECOND.as_slice(),
+            &hex!("5af1 5f5f5f5f 6001 73"),
+            SECOND.as_slice(),
+            &hex!("5af1 01 6001 01 600255 5f5ff3"),
+        ]
+        .concat();
+        // Store the value at 1, and revert.
+        let execution = check([first, hex!("34600155 5f5ffd").to_vec()]);
+        assert_eq!(slot(&execution, FIRST, 2), U256::ONE);
+        assert_eq!(execution.state[&SECOND].info.balance, U256::from(5));
+        assert_eq!(slot(&execution, SECOND, 1), U256::ZERO);
     }
 }
