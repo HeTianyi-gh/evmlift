@@ -1,8 +1,6 @@
-//! The files of a batch: what is recorded about a transaction, and how a batch is read.
+//! What the files of a batch record about a transaction.
 
 use std::collections::BTreeMap;
-use std::io::Read;
-use std::path::{Path, PathBuf};
 
 use revm::primitives::{Address, B256, Bytes, U256};
 use serde::Deserialize;
@@ -72,31 +70,4 @@ pub enum Change {
         code_hash: Option<B256>,
         storage: BTreeMap<U256, U256>,
     },
-}
-
-/// Names and JSON of all transactions in a directory of `.json` files, one transaction each, and `.xz` files, which are
-/// tar archives of such files.
-pub fn read_batch(dir: &Path) -> std::io::Result<Vec<(String, Vec<u8>)>> {
-    let mut paths =
-        std::fs::read_dir(dir)?.map(|entry| Ok(entry?.path())).collect::<std::io::Result<Vec<PathBuf>>>()?;
-    paths.sort();
-    let mut transactions = Vec::new();
-    for path in paths {
-        let name = path.display().to_string();
-        match path.extension().and_then(|extension| extension.to_str()) {
-            Some("json") => transactions.push((name, std::fs::read(&path)?)),
-            Some("xz") => {
-                let file = std::fs::File::open(&path)?;
-                let mut archive = tar::Archive::new(liblzma::read::XzDecoder::new_multi_decoder(file));
-                for entry in archive.entries()? {
-                    let mut entry = entry?;
-                    let mut json = Vec::new();
-                    entry.read_to_end(&mut json)?;
-                    transactions.push((format!("{name}/{}", entry.path()?.display()), json));
-                }
-            }
-            _ => return Err(std::io::Error::other(format!("{name} is neither .json nor .xz"))),
-        }
-    }
-    Ok(transactions)
 }

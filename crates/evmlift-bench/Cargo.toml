@@ -9,6 +9,7 @@ description = "Replays real Ethereum mainnet transactions and compares them with
 [dependencies]
 alloy-consensus = { version = "2.4", default-features = false, features = ["std", "k256"] }
 alloy-eips = { version = "2.4", default-features = false }
+evmlift = { path = "../evmlift" }
 liblzma = { version = "0.4", default-features = false, features = ["static"] }
 revm = { version = "42", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
