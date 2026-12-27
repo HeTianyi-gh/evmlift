@@ -119,8 +119,10 @@ Depth at every point is known relative to the function's entry.
 
 **EVM memory.** The embedder owns it: each execution gets one contiguous region, and evmlift allocates none. Nested
 calls share the region. A callee's EVM memory starts where its caller's ends, so its base never moves. Accesses check
-bounds, unless an earlier check or access on every path already covers them. A helper grows it, charges for expansion
-and clears the new part.
+bounds, unless an earlier check or access on every path already covers them. For `MSTORE` and `MSTORE8`, generated code
+grows it and charges for expansion. A helper does so for other instructions, and when more has to be cleared. evmlift
+keeps the bytes just beyond the used part zero: it clears ahead in the region, and a call clears what it used when it
+ends.
 
 **Deploy-time values.** Each deployment has a table of them, already in native limb order. The `PUSH` of such
 a value is a read-only load from it.

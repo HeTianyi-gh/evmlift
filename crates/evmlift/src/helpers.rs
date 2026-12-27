@@ -139,9 +139,12 @@ impl<'a, H> Ctx<'a, H> {
 }
 
 fn run<H>(ctx: &mut Ctx<H>, mut gas: u64, helper: impl FnOnce(&mut Ctx<H>, &mut u64) -> Result<(), Status>) -> u64 {
+    // Generated code may have grown EVM memory, and the host may run another contract in the same region.
+    ctx.memory.start_nested_calls_at_end();
     if let Err(status) = helper(ctx, &mut gas) {
         ctx.status = status;
     }
+    ctx.memory.check_nested_calls_ended();
     gas
 }
 
@@ -207,8 +210,8 @@ fn account_access(is_cold: bool) -> u128 {
     if is_cold { COLD_ACCOUNT } else { WARM }
 }
 
-fn memory_cost(words: u128) -> u128 {
-    3 * words + words * words / 512
+fn memory_cost(words: u64) -> u128 {
+    3 * u128::from(words) + u128::from(words) * u128::from(words) / 512
 }
 
 /// Cost and refund: EIP-2200 with the changes of EIP-2929 and EIP-3529.
@@ -310,10 +313,13 @@ fn grow(memory: &mut CallMemory, gas: &mut u64, end: u64) -> Result<(), Status> 
     if end <= memory.size() as u64 {
         return Ok(());
     }
-    let (old, new) = (words(memory.size() as u64), words(end));
+    let new = end.div_ceil(32);
     // Paid first, so that a call which cannot pay ends as in the EVM, however small the region is.
-    charge(gas, memory_cost(new) - memory_cost(old))?;
-    memory.grow(new as usize).ok_or(Status::OutOfMemory)
+    let cost = memory_cost(new);
+    charge(gas, cost - u128::from(memory.gas))?;
+    memory.grow(new as usize).ok_or(Status::OutOfMemory)?;
+    memory.gas = cost as u64;
+    Ok(())
 }
 
 /// Grow EVM memory to cover an operand.
@@ -871,6 +877,8 @@ pub(crate) mod tests {
         /// Least native stack left when asked.
         pub(crate) native_stack: usize,
         pub(crate) asked: Vec<Asked>,
+        /// Runs whenever the mock is asked something.
+        pub(crate) nested: Option<Box<dyn FnMut()>>,
     }
 
     /// The value of everything that is read, except code sizes and code.
@@ -879,8 +887,15 @@ pub(crate) mod tests {
     const CODE_BYTE: u8 = 0xc0;
 
     impl Mock {
-        fn answer<T>(&mut self, asked: Asked, answer: T) -> Option<T> {
+        fn ask(&mut self, asked: Asked) {
             self.asked.push(asked);
+            if let Some(run) = &mut self.nested {
+                run();
+            }
+        }
+
+        fn answer<T>(&mut self, asked: Asked, answer: T) -> Option<T> {
+            self.ask(asked);
             self.native_stack = self.native_stack.min(native_stack_left());
             if self.fails_at != Some(self.asked.len() - 1) {
                 return Some(answer);
@@ -901,14 +916,14 @@ pub(crate) mod tests {
             self.answer(Asked::Sstore(*address, key, value), stored)
         }
         fn tload(&mut self, address: &Address, key: U256) -> U256 {
-            self.asked.push(Asked::Tload(*address, key));
+            self.ask(Asked::Tload(*address, key));
             ANSWER
         }
         fn tstore(&mut self, address: &Address, key: U256, value: U256) {
-            self.asked.push(Asked::Tstore(*address, key, value));
+            self.ask(Asked::Tstore(*address, key, value));
         }
         fn log(&mut self, address: &Address, topics: &[U256], data: &[u8]) {
-            self.asked.push(Asked::Log(*address, topics.to_vec(), data.to_vec()));
+            self.ask(Asked::Log(*address, topics.to_vec(), data.to_vec()));
         }
         fn balance(&mut self, account: &Address) -> Option<(U256, bool)> {
             self.answer(Asked::Balance(*account), (ANSWER, self.is_cold))
@@ -927,7 +942,7 @@ pub(crate) mod tests {
             self.answer(Asked::BlockHash(number), ANSWER)
         }
         fn blob_hash(&mut self, index: U256) -> U256 {
-            self.asked.push(Asked::BlobHash(index));
+            self.ask(Asked::BlobHash(index));
             ANSWER
         }
         fn call_target(&mut self, account: &Address) -> Option<CallTarget> {
@@ -936,11 +951,11 @@ pub(crate) mod tests {
         }
         fn call(&mut self, r: &CallRequest) -> CallResult {
             let accounts = [r.code_address, r.address, r.caller];
-            self.asked.push(Asked::Call(r.kind, r.gas, accounts, r.value, r.input.to_vec(), r.is_static));
+            self.ask(Asked::Call(r.kind, r.gas, accounts, r.value, r.input.to_vec(), r.is_static));
             self.result.clone()
         }
         fn create(&mut self, r: &CreateRequest) -> (CallResult, Option<Address>) {
-            self.asked.push(Asked::Create(r.gas, r.caller, r.value, r.init_code.to_vec(), r.salt));
+            self.ask(Asked::Create(r.gas, r.caller, r.value, r.init_code.to_vec(), r.salt));
             (self.result.clone(), self.created)
         }
         fn selfdestruct(&mut self, address: &Address, target: &Address) -> Option<Destroyed> {
@@ -999,6 +1014,7 @@ pub(crate) mod tests {
             panics: false,
             native_stack: usize::MAX,
             asked: Vec::new(),
+            nested: None,
         }
     }
 

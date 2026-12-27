@@ -394,6 +394,116 @@ mod tests {
         assert_eq!(program.call(&mut mock(), &memory, &frame(env)).outcome, Outcome::Success);
     }
 
+    /// Writes to three words of EVM memory, then runs `end`.
+    fn fill_and(end: &str) -> Program<Mock> {
+        let store = [0, 0x20, 0x40].map(|offset| format!("PUSH0 NOT 0x{offset:x} MSTORE "));
+        let code = asm(&format!("{} {end}", store.concat())).0;
+        compile_code(&code, &[]).bind(&code).unwrap()
+    }
+
+    /// Returns 0x100 bytes of EVM memory, which it grows without a helper.
+    fn read_all() -> Program<Mock> {
+        let code = asm("0xe0 MLOAD POP 0x100 PUSH0 RETURN").0;
+        compile_code(&code, &[]).bind(&code).unwrap()
+    }
+
+    #[test]
+    fn a_call_finds_zeros_however_the_one_before_ended() {
+        let env = &Env::default();
+        let refused = {
+            let code = asm("PUSH0 MLOAD STOP").0;
+            let options = Options { host_native_stack: usize::MAX, ..Options::default() };
+            Artifact::from_bytecode(&code, &[], &[], &options).unwrap().bind(&code).unwrap()
+        };
+        let filled = CallResult { outcome: Outcome::Success, gas_left: 0, refund: 0, output: vec![0xff; 0x60] };
+        let ends = [
+            (fill_and("STOP"), 100_000, Outcome::Success),
+            (fill_and("0x60 PUSH0 RETURN"), 100_000, Outcome::Success),
+            (fill_and("0x60 PUSH0 REVERT"), 100_000, Outcome::Revert),
+            (fill_and("INVALID"), 100_000, Outcome::Halt),
+            // In the growth itself, without a helper and in one. The three words cost 3 * (2 + 3 + 3 + 3) + 9.
+            (fill_and("0x80 MLOAD STOP"), 43 + 9, Outcome::Halt),
+            (fill_and("0xffffffff MLOAD STOP"), 100_000, Outcome::Halt),
+            (fill_and("0x20 0x80 LOG0 STOP"), 43 + 400, Outcome::Halt),
+            (fill_and("0x1000 MLOAD STOP"), 100_000, Outcome::OutOfMemory),
+            (fill_and("PUSH0 SLOAD STOP"), 100_000, Outcome::InternalError),
+            (refused, 100_000, Outcome::InternalError),
+        ];
+        for (i, (program, gas, outcome)) in ends.iter().enumerate() {
+            let mut region = [0xff; 0x200 + 31];
+            let memory = EvmMemory::new(&mut region);
+            // The second time, the region is as the first one left it.
+            for _ in 0..2 {
+                let host = &mut Mock { fails_at: Some(0), ..mock() };
+                let result = program.call(host, &memory, &Frame { gas: *gas, ..frame(env) });
+                assert_eq!(result.outcome, *outcome, "{i}");
+                if i == 1 || i == 2 {
+                    assert_eq!(result.output, filled.output);
+                }
+                let after = read_all().call(&mut mock(), &memory, &frame(env));
+                assert_eq!((after.outcome, after.output), (Outcome::Success, vec![0; 0x100]), "{i}");
+            }
+        }
+        // A host that panics.
+        let mut region = [0xff; 0x200 + 31];
+        let memory = EvmMemory::new(&mut region);
+        let mut host = Mock { fails_at: Some(0), panics: true, ..mock() };
+        let program = fill_and("PUSH0 SLOAD STOP");
+        let call = std::panic::AssertUnwindSafe(|| program.call(&mut host, &memory, &frame(env)));
+        assert!(std::panic::catch_unwind(call).is_err());
+        assert_eq!(read_all().call(&mut mock(), &memory, &frame(env)).output, [0; 0x100]);
+    }
+
+    #[test]
+    fn a_nested_call_leaves_its_caller_zeros() {
+        // A host may run another contract whenever it is asked something.
+        let questions = [
+            "PUSH0 SLOAD",
+            "PUSH0 PUSH0 SSTORE",
+            "PUSH0 TLOAD",
+            "PUSH0 PUSH0 TSTORE",
+            "PUSH0 BALANCE",
+            "SELFBALANCE",
+            "PUSH0 EXTCODESIZE",
+            "PUSH0 EXTCODEHASH",
+            "PUSH0 PUSH0 PUSH0 PUSH0 EXTCODECOPY",
+            "PUSH0 BLOCKHASH",
+            "PUSH0 BLOBHASH",
+            "PUSH0 PUSH0 LOG0",
+            "PUSH0 PUSH0 PUSH0 PUSH0 PUSH0 PUSH0 PUSH0 CALL",
+            "PUSH0 PUSH0 PUSH0 PUSH0 PUSH0 PUSH0 STATICCALL",
+            "PUSH0 PUSH0 PUSH0 CREATE",
+        ];
+        let env: &Env = Box::leak(Box::default());
+        for end in ["0x60 PUSH0 RETURN", "INVALID"] {
+            let callee: &Program<Mock> = Box::leak(Box::new(fill_and(end)));
+            for question in questions {
+                let memory: &EvmMemory = Box::leak(Box::new(EvmMemory::new(vec![0xff; 0x400].leak())));
+                let nested = move || {
+                    callee.call(&mut mock(), memory, &frame(env));
+                };
+                let mut host = Mock { nested: Some(Box::new(nested)), ..mock() };
+                let caller = fill_and(&format!("{question} 0x100 MLOAD POP 0x120 PUSH0 RETURN"));
+                let output = caller.call(&mut host, memory, &frame(env)).output;
+                assert!(!host.asked.is_empty());
+                assert_eq!(output, [[0xff; 0x60].as_slice(), &[0; 0xc0]].concat(), "{question}, {end}");
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "calls end innermost first")]
+    fn a_nested_call_that_does_not_end_is_noticed() {
+        let memory: &EvmMemory = Box::leak(Box::new(EvmMemory::new(vec![0; 0x400].leak())));
+        let nested = move || {
+            let mut call = memory.start_call();
+            call.grow(1).unwrap();
+            std::mem::forget(call);
+        };
+        let mut host = Mock { nested: Some(Box::new(nested)), ..mock() };
+        fill_and("PUSH0 SLOAD STOP").call(&mut host, memory, &frame(&Env::default()));
+    }
+
     #[test]
     fn threads_can_share_a_program() {
         let code = asm("CALLDATASIZE PUSH0 MSTORE 0x20 PUSH0 RETURN").0;

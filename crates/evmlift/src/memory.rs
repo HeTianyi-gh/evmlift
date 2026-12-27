@@ -12,8 +12,12 @@ use std::ops::Range;
 /// An execution that is suspended, for example by a host that switches fibers, still needs its region: another one must
 /// not use it until the first has ended.
 pub struct EvmMemory<'a> {
-    /// From here to `end`, the region belongs to no running call.
+    /// From here to `end`, the region belongs to no running call. Generated code grows EVM memory without updating
+    /// this, so `helpers::run` does it before the host can start a nested call.
     first_free_byte: Cell<*mut u8>,
+    /// From `first_free_byte` to here, all bytes are zero. A call clears all it used once, when it ends, so that
+    /// nothing has to be cleared each time it grows.
+    zero_end: Cell<*mut u8>,
     end: *mut u8,
     region: PhantomData<&'a mut [u8]>,
 }
@@ -22,31 +26,46 @@ pub struct EvmMemory<'a> {
 /// that the contract aligned is also aligned for the CPU.
 const WORD: usize = 32;
 
+/// Generated code computes the gas for EVM memory with 64 bits. That is enough for at most this many bytes: the square
+/// of the number of words, which is the largest number in it, is then at most 2^62.
+const MAX_REGION: usize = 1 << 36;
+
 // SAFETY: it has exclusive access to the region, like the `&mut [u8]` it was made from.
 unsafe impl Send for EvmMemory<'_> {}
 
 impl<'a> EvmMemory<'a> {
     /// The region's contents do not matter. If it does not start at a multiple of 32, the bytes up to there are not
-    /// used.
+    /// used, and neither is what lies beyond 64 GiB.
     pub fn new(region: &'a mut [u8]) -> EvmMemory<'a> {
         let skipped = region.as_ptr().align_offset(WORD).min(region.len());
-        let Range { start, end } = region[skipped..].as_mut_ptr_range();
-        EvmMemory { first_free_byte: Cell::new(start), end, region: PhantomData }
+        let region = &mut region[skipped..];
+        let len = region.len().min(MAX_REGION) / WORD * WORD;
+        let Range { start, end } = region[..len].as_mut_ptr_range();
+        EvmMemory { first_free_byte: Cell::new(start), zero_end: Cell::new(start), end, region: PhantomData }
     }
 
     #[doc(hidden)]
     pub fn start_call(&self) -> CallMemory<'_> {
-        CallMemory { first_byte: self.first_free_byte.get(), size: 0, region: self }
+        let first_byte = self.first_free_byte.get();
+        let zero_len = self.zero_end.get().addr() - first_byte.addr();
+        CallMemory { first_byte, size: 0, zero_len, gas: 0, region: self }
     }
 }
 
 /// The EVM memory of one call, empty at first. Dropping it ends the call.
-#[repr(C)] // for generated code, which reads `first_byte` and `size`
+#[repr(C)] // for generated code
 pub struct CallMemory<'m> {
     pub(crate) first_byte: *mut u8,
     pub(crate) size: usize,
+    /// How far it can grow without clearing any bytes.
+    pub(crate) zero_len: usize,
+    /// What has been charged for `size`.
+    pub(crate) gas: u64,
     region: &'m EvmMemory<'m>,
 }
+
+/// If more has to be cleared, then at least this much, so that it is rare.
+const CLEARED_AT_ONCE: usize = 4096;
 
 impl CallMemory<'_> {
     /// In bytes.
@@ -61,42 +80,62 @@ impl CallMemory<'_> {
         unsafe { std::slice::from_raw_parts_mut(self.first_byte, self.size) }
     }
 
+    fn end(&self) -> *mut u8 {
+        self.first_byte.wrapping_add(self.size)
+    }
+
+    /// Lets nested calls start where this one ends now.
+    #[inline]
+    pub(crate) fn start_nested_calls_at_end(&self) {
+        self.region.first_free_byte.set(self.end());
+    }
+
+    /// # Panics
+    /// If a nested call still runs. This one could grow into its EVM memory.
+    #[inline]
+    pub(crate) fn check_nested_calls_ended(&self) {
+        assert!(self.region.first_free_byte.get() == self.end(), "calls end innermost first");
+    }
+
     /// Grow to `words` words, the new ones zero. `None` if the region is full. Not while a nested call runs.
     #[inline]
     pub fn grow(&mut self, words: usize) -> Option<()> {
-        let first_new_byte = self.region.first_free_byte.get();
-        assert!(first_new_byte == self.first_byte.wrapping_add(self.size), "calls end innermost first");
+        self.check_nested_calls_ended();
         let size = words.checked_mul(WORD)?;
-        let new = size.checked_sub(self.size).expect("EVM memory never shrinks");
-        if new > self.region.end.addr() - first_new_byte.addr() {
-            return None;
-        }
-        // SAFETY: these bytes are within the region, and no call uses them yet.
-        unsafe {
-            match new {
-                WORD => first_new_byte.write_bytes(0, WORD),
-                _ => clear(first_new_byte, new),
-            }
+        assert!(size >= self.size, "EVM memory never shrinks");
+        if size > self.zero_len {
+            self.clear_more(size)?;
         }
         self.size = size;
-        self.region.first_free_byte.set(first_new_byte.wrapping_add(new));
+        self.start_nested_calls_at_end();
+        Some(())
+    }
+
+    /// Raises `zero_len` to at least `len`. `None` if the region is too small.
+    #[cold]
+    fn clear_more(&mut self, len: usize) -> Option<()> {
+        let most = self.region.end.addr() - self.first_byte.addr();
+        if len > most {
+            return None;
+        }
+        let zero_end = self.region.zero_end.get();
+        self.zero_len = zero_end.addr() - self.first_byte.addr();
+        // Not if a nested call has cleared enough meanwhile.
+        if len > self.zero_len {
+            let new = len.max(self.zero_len + CLEARED_AT_ONCE).min(most) - self.zero_len;
+            // SAFETY: these bytes are within the region, and no call uses them yet.
+            unsafe { zero_end.write_bytes(0, new) };
+            self.region.zero_end.set(zero_end.wrapping_add(new));
+            self.zero_len += new;
+        }
         Some(())
     }
 }
 
-/// EVM memory mostly grows by one word, which takes two stores. Not inlined, because the compiler would then merge that
-/// case with this one, and call `memset` for both.
-///
-/// # Safety
-/// As for `write_bytes`.
-#[inline(never)]
-unsafe fn clear(start: *mut u8, len: usize) {
-    // SAFETY: the caller's.
-    unsafe { start.write_bytes(0, len) }
-}
-
 impl Drop for CallMemory<'_> {
     fn drop(&mut self) {
+        // SAFETY: within the region, and no call uses these bytes any more.
+        unsafe { self.first_byte.write_bytes(0, self.size) };
         self.region.first_free_byte.set(self.first_byte);
     }
 }
@@ -147,6 +186,28 @@ mod tests {
         caller.grow(3).unwrap();
         assert_eq!(bytes(&mut caller)[..64], [1; 64]);
         assert_eq!(bytes(&mut caller)[64..], [0; 32]);
+    }
+
+    #[test]
+    fn what_a_callee_clears_is_zero_for_its_caller() {
+        const WORDS: usize = 3 * CLEARED_AT_ONCE / WORD;
+        let mut region = Region([0xff; WORDS * WORD]);
+        let memory = EvmMemory::new(&mut region.0);
+        let mut caller = memory.start_call();
+        caller.grow(1).unwrap();
+        bytes(&mut caller).fill(1);
+        // The callee clears more of the region than its caller knows of.
+        let mut callee = memory.start_call();
+        callee.grow(WORDS - 1).unwrap();
+        assert!(bytes(&mut callee).iter().all(|b| *b == 0));
+        bytes(&mut callee).fill(2);
+        drop(callee);
+        for words in [2, CLEARED_AT_ONCE / WORD, CLEARED_AT_ONCE / WORD + 1, WORDS] {
+            caller.grow(words).unwrap();
+            assert_eq!(bytes(&mut caller)[..WORD], [1; WORD]);
+            assert!(bytes(&mut caller)[WORD..].iter().all(|b| *b == 0), "{words}");
+        }
+        assert!(caller.grow(WORDS + 1).is_none());
     }
 
     #[test]

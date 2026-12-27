@@ -667,6 +667,10 @@ impl<'a, 'b> Generator<'a, 'b> {
         let ended = self.ended_block();
         let next = self.b.create_block();
         self.b.ins().brif(status, ended, &[], next, &[]);
+        // A cold path that calls a helper stays cold up to where it joins the others.
+        if self.b.func.layout.is_cold(self.b.current_block().unwrap()) {
+            self.b.set_cold_block(next);
+        }
         self.b.switch_to_block(next);
         self.b.seal_block(next);
     }
@@ -1014,8 +1018,8 @@ impl<'a, 'b> Generator<'a, 'b> {
     /// Grows EVM memory if it does not hold `len` bytes from `start` on. Returns the instruction with the constant
     /// `len`.
     fn check_evm_memory(&mut self, instruction: Instruction, start: Option<Word>, len: u64, holds_start: bool) -> Inst {
-        let (grow, next) = (self.b.create_block(), self.b.create_block());
-        self.b.set_cold_block(grow);
+        let (next, grow_with_helper) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(grow_with_helper);
         let len = self.b.ins().iconst(I64, len as i64);
         let mut end = len;
         let mut is_far = None;
@@ -1024,16 +1028,26 @@ impl<'a, 'b> Generator<'a, 'b> {
             if !holds_start {
                 let far = clif::emit_is_far(&mut self.b, start);
                 let near = self.b.create_block();
-                self.b.ins().brif(far, grow, &[], near, &[]);
+                self.b.ins().brif(far, grow_with_helper, &[], near, &[]);
                 self.b.switch_to_block(near);
                 is_far = Some(far);
             }
         }
         let size = self.load_from_ctx(offset_of!(Ctx<()>, memory.size));
         let must_grow = self.b.ins().icmp(IntCC::UnsignedGreaterThan, end, size);
-        self.b.ins().brif(must_grow, grow, &[], next, &[]);
+        if instruction == Instruction::MLOAD {
+            // Contracts read what they have written, so this hardly ever grows EVM memory, even with the later accesses
+            // that share this check.
+            self.b.ins().brif(must_grow, grow_with_helper, &[], next, &[]);
+        } else {
+            let grow = self.b.create_block();
+            self.b.ins().brif(must_grow, grow, &[], next, &[]);
+            self.b.switch_to_block(grow);
+            self.grow_evm_memory(end, grow_with_helper);
+            self.b.ins().jump(next, &[]);
+        }
 
-        self.b.switch_to_block(grow);
+        self.b.switch_to_block(grow_with_helper);
         if let Some(far) = is_far {
             // No gas pays for this much, so this ends the contract.
             let highest = self.b.ins().iconst(I64, -1);
@@ -1043,6 +1057,35 @@ impl<'a, 'b> Generator<'a, 'b> {
         self.b.ins().jump(next, &[]);
         self.b.switch_to_block(next);
         self.b.func.dfg.value_def(len).unwrap_inst()
+    }
+
+    /// Grows EVM memory to `end` bytes and charges the same as `helpers::grow`. Goes to `grow_with_helper` instead if
+    /// that is beyond what is zero already. Contracts grow it often, so this is inline.
+    fn grow_evm_memory(&mut self, end: Value, grow_with_helper: Block) {
+        // Does not wrap around: `end` is less than 2^63 + 2^31. `start` in `check_evm_memory` is below 2^63, since it
+        // is not far, or was not when it was checked before. `len` is a `small` constant and the length of an access.
+        let rounded_up = self.b.ins().iadd_imm_s(end, 31);
+        let size = self.b.ins().band_imm_s(rounded_up, -32);
+        let zero_len = self.load_from_ctx(offset_of!(Ctx<()>, memory.zero_len));
+        let is_beyond = self.b.ins().icmp(IntCC::UnsignedGreaterThan, size, zero_len);
+        let within = self.b.create_block();
+        self.b.ins().brif(is_beyond, grow_with_helper, &[], within, &[]);
+
+        self.b.switch_to_block(within);
+        // Does not overflow either, see `memory::MAX_REGION`.
+        let words = self.b.ins().ushr_imm_u(size, 5);
+        let linear = self.b.ins().imul_imm_s(words, 3);
+        let square = self.b.ins().imul(words, words);
+        let quadratic = self.b.ins().ushr_imm_u(square, 9);
+        let total = self.b.ins().iadd(linear, quadratic);
+        let paid = self.load_from_ctx(offset_of!(Ctx<()>, memory.gas));
+        let cost = self.b.ins().isub(total, paid);
+        let gas = self.b.use_var(self.gas);
+        let (left, is_short) = self.b.ins().usub_overflow(gas, cost);
+        self.halt_if(is_short, Status::OutOfGas);
+        self.b.def_var(self.gas, left);
+        self.store_in_ctx(offset_of!(Ctx<()>, memory.gas), total);
+        self.store_in_ctx(offset_of!(Ctx<()>, memory.size), size);
     }
 
     fn calldataload(&mut self) -> SlotValue {
@@ -1442,6 +1485,43 @@ mod tests {
     }
 
     #[test]
+    fn evm_memory_growth_at_every_size() {
+        // Two accesses, at offsets that are only known at run time, so each has its own check. MSTORE grows
+        // EVM memory without the helper, except the first time and from 4096 bytes on. MLOAD must do the same.
+        let cost = |words: u64| 3 * words + words * words / 512;
+        let sizes = [1, 2, 15, 16, 22, 23, 32, 33, 127, 128, 129, 200, 255, 256, 257, 600];
+        let pairs = sizes.into_iter().flat_map(|a| sizes.map(|b| (a, b)));
+        let accesses = [("MLOAD POP", 3 + 2), ("PUSH0 SWAP1 MSTORE", 2 + 3 + 3)];
+        for ((first, second), (access, access_cost)) in pairs.flat_map(|pair| accesses.map(|access| (pair, access))) {
+            let offset = |words: u64| at_run_time(&word(32 * words - 32 - 31 * (words % 2) * (words > 1) as u64));
+            let src =
+                format!("@back {} {} @f JUMP back: STOP f: {access} {access} JUMP", offset(second), offset(first));
+            let contract = compile_asm(&src, &[("f", 2, 0)]);
+            let words = first.max(second);
+            // The jumps, the offsets, and the accesses.
+            let fixed = 3 + 2 * (3 + 3 + 3 + 3) + 3 + 8 + 1 + 1 + 2 * access_cost + 8;
+            // With 2 less, a growth cannot be paid: the last JUMPDEST, which costs 1, comes after it.
+            for missing in [0, 2] {
+                let memory: &EvmMemory = Box::leak(Box::new(EvmMemory::new(vec![0xff; 32 * 700].leak())));
+                with_ctx(|ctx| {
+                    ctx.memory = memory.start_call();
+                    let left = contract.run(ctx, fixed + cost(words) - missing);
+                    let end = if missing == 0 { (Status::Success, 0) } else { (Status::OutOfGas, left) };
+                    assert_eq!((ctx.status, left), end, "{first} {second}");
+                    // What was not paid for has not grown.
+                    let paid = match missing {
+                        0 => words,
+                        _ if first < second => first,
+                        _ => 0,
+                    };
+                    assert_eq!((ctx.memory.size() as u64, ctx.memory.gas), (32 * paid, cost(paid)), "{first} {second}");
+                    assert!(unsafe { ctx.memory.bytes() }.iter().all(|b| *b == 0));
+                });
+            }
+        }
+    }
+
+    #[test]
     fn several_accesses_from_one_pointer() {
         // One check may cover all accesses before the contract observes gas or size. `f` gets the pointer.
         let call = |pointer: U256, f: &str| format!("@back {} @f JUMP back: STOP f: {f} JUMP", at_run_time(&pointer));
@@ -1584,11 +1664,17 @@ mod tests {
                 compile_asm(&format!("{constant} {end}"), &[]),
                 compile_asm(&format!("{argument} {end} {f}"), &[("f", 1, 1)]),
             ] {
-                let end = run_with(&contract, GAS, |ctx| {
+                with_ctx(|ctx| {
                     ctx.memory = memory.start_call();
                     ctx.memory.size = SIZE;
+                    contract.run(ctx, GAS);
+                    let stored = [Asked::Sstore(ADDRESS, word(0), x), Asked::Sstore(ADDRESS, word(1), word(0))];
+                    assert_eq!(ctx.host.asked, stored, "{offset}");
+                    // Clears by hand what the contract wrote, because the call would clear all 4 GiB.
+                    let bytes = unsafe { ctx.memory.bytes() };
+                    bytes[offset as usize..][..32].fill(0);
+                    ctx.memory.size = 0;
                 });
-                assert_eq!(end.stored, [(0, x), (1, word(0))], "{offset}");
             }
         }
     }
