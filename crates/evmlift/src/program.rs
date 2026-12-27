@@ -188,9 +188,10 @@ impl<H: Host> Program<H> {
     ///
     /// A host that runs a nested call this way passes on the same `memory`.
     ///
-    /// The outcome is `InternalError` if too little native stack is left, see `Options::host_native_stack`. On the main
-    /// thread of a Linux process, how much is left is only an estimate, so an overflow could still abort the process:
-    /// use a spawned thread. On Linux and macOS, the native stack of a fiber counts as full.
+    /// The outcome is `InternalError` if the frame has more gas than an `i64` can hold, or if too little native stack
+    /// is left, see `Options::host_native_stack`. On the main thread of a Linux process, how much is left is only an
+    /// estimate, so an overflow could still abort the process: use a spawned thread. On Linux and macOS, the native
+    /// stack of a fiber counts as full.
     ///
     /// # Panics
     /// If the host does. `self` and `memory` stay usable.
@@ -207,7 +208,7 @@ impl<H: Host> Program<H> {
             | Status::ReturnDataOutOfBounds
             | Status::InitCodeTooLarge => Outcome::Halt,
             Status::OutOfMemory => Outcome::OutOfMemory,
-            // Native code never returns while it is still running.
+            // Never `Running`, see `NativeCode::run`.
             Status::InternalError | Status::Running => Outcome::InternalError,
         };
         if !matches!(outcome, Outcome::Success | Outcome::Revert) {

@@ -6,7 +6,7 @@ use crate::analysis::{
     CallGraph, EVM_STACK_LIMIT, GasSegment, Maxima, always_fails, evm_memory_at_entry, fold, gas_segments, limbs,
 };
 use crate::clif::{self, Word};
-use crate::helpers::{self, Ctx, Helper, Operands, Purpose, Status};
+use crate::helpers::{self, Ctx, ENDED, Helper, Operands, Purpose, Status};
 use crate::host::{Env, Host};
 use crate::lift::{AV, Copy, Edge, Exit, Insn, Lifted, LiftedFn, Limbs, small};
 use crate::native_stack::native_stack_left;
@@ -39,8 +39,8 @@ pub struct NativeCode<H> {
 }
 
 impl<H> NativeCode<H> {
-    /// Runs the contract with `gas`. `ctx.status` must be `Running`, and then tells how it ended. Returns the gas left,
-    /// which means nothing after a halt. A panic of the host passes through.
+    /// Runs the contract with `gas`. `ctx.status` must be `Running`, and tells how it ended afterwards. Returns the gas
+    /// left, which means nothing after a halt. A panic of the host passes through.
     ///
     /// # Panics
     /// If `ctx.deploy_values` lacks a value for a `DeployValue::id` that the contract was lifted with.
@@ -50,11 +50,18 @@ impl<H> NativeCode<H> {
         // Not in the native frames of generated code, so that what it spills stays within reach of short instructions.
         let mut operands = MaybeUninit::uninit();
         ctx.operands = operands.as_mut_ptr();
-        if native_stack_left() < self.required_native_stack {
+        // Generated code reads the gas left as a signed number.
+        if native_stack_left() < self.required_native_stack || gas > i64::MAX as u64 {
             ctx.status = Status::InternalError;
             return 0;
         }
-        (self.entry)(ctx, gas)
+        ctx.gas_left_at_end = 0;
+        (self.entry)(ctx, gas);
+        // Generated code returns without a status when a loop or a call finds too little gas.
+        if ctx.status == Status::Running || ctx.gas_left_at_end < 0 {
+            ctx.status = Status::OutOfGas;
+        }
+        ctx.gas_left_at_end as u64
     }
 }
 
@@ -210,8 +217,8 @@ fn helper_signature(helper: &Helper, convention: CallConv) -> Signature {
     signature
 }
 
-/// A callee may have ended the contract, which `Ctx::status` tells. Then its results mean nothing, and the caller has
-/// to return as well.
+/// A callee may have ended the contract. Then it returns `ENDED` as the gas left, its other results mean nothing, and
+/// the caller has to return as well. So it does if the gas left is negative for lack of gas.
 struct Interface {
     /// How many limbs of each parameter are passed. The others are zero.
     params: Vec<usize>,
@@ -304,7 +311,7 @@ struct Generator<'a, 'b> {
     blocks: Vec<Block>,
     evm_stack: Vec<SlotValue>,
     halts: Vec<(Status, Block)>,
-    /// Block that returns to our caller after a callee has ended the contract.
+    /// Block that returns to our caller after the contract has ended, or has run out of gas.
     ended: Option<Block>,
     scratch_slot: Option<StackSlot>,
     /// EVM memory is known to have at least this many bytes.
@@ -424,6 +431,10 @@ impl<'a, 'b> Generator<'a, 'b> {
             assert_ne!(evm_memory_at_entry[i], u64::MAX, "the lifter only makes copies that another one leads to");
             g.evm_memory_end = evm_memory_at_entry[i];
             g.current_copy = i;
+            // It may be the start of a loop, which would go on forever without gas.
+            if last_predecessor[i] > i {
+                g.return_if_ended();
+            }
             let next_block = g.b.func.dfg.num_blocks();
             g.block_copy(copy);
             if always_fails[i] {
@@ -442,7 +453,7 @@ impl<'a, 'b> Generator<'a, 'b> {
         }
         if let Some(block) = g.ended {
             g.b.switch_to_block(block);
-            g.return_without_results();
+            g.return_ended();
         }
         g.b.seal_all_blocks();
         let config = g.module.target_config();
@@ -618,11 +629,12 @@ impl<'a, 'b> Generator<'a, 'b> {
         self.b.ins().return_(&values);
     }
 
+    /// The gas left may become negative. Then the contract runs on, but no further than the next loop, helper or end,
+    /// so the host sees nothing of it. It cannot go below the lowest `i64`: no instruction costs more than 32,000, so a
+    /// path to there would need 2^48 of them.
     fn charge(&mut self, cost: u64) {
         let gas = self.b.use_var(self.gas);
-        let cost = self.b.ins().iconst(I64, cost as i64);
-        let (left, is_short) = self.b.ins().usub_overflow(gas, cost);
-        self.halt_if(is_short, Status::OutOfGas);
+        let left = self.b.ins().iadd_imm_s(gas, -(cost as i64));
         self.b.def_var(self.gas, left);
     }
 
@@ -652,21 +664,24 @@ impl<'a, 'b> Generator<'a, 'b> {
     fn end_contract(&mut self, status: Status) {
         let status = self.b.ins().iconst(I64, status as i64);
         self.store_in_ctx(offset_of!(Ctx<()>, status), status);
-        self.return_without_results();
+        let gas = self.b.use_var(self.gas);
+        self.store_in_ctx(offset_of!(Ctx<()>, gas_left_at_end), gas);
+        self.return_ended();
     }
 
-    fn return_without_results(&mut self) {
-        let zero = self.b.ins().iconst(I64, 0);
-        let results = vec![zero; self.callees.functions[self.current_function].1.result_registers()];
+    fn return_ended(&mut self) {
+        let ended = self.b.ins().iconst(I64, ENDED as i64);
+        self.b.def_var(self.gas, ended); // `return_` returns it
+        let results = vec![ended; self.callees.functions[self.current_function].1.result_registers()];
         self.return_(&results);
     }
 
     fn return_if_ended(&mut self) {
-        const { assert!(Status::Running as u64 == 0) };
-        let status = self.load_from_ctx(offset_of!(Ctx<()>, status));
+        let gas = self.b.use_var(self.gas);
+        let has_ended = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, gas, 0);
         let ended = self.ended_block();
         let next = self.b.create_block();
-        self.b.ins().brif(status, ended, &[], next, &[]);
+        self.b.ins().brif(has_ended, ended, &[], next, &[]);
         self.b.switch_to_block(next);
         self.b.seal_block(next);
     }
@@ -1208,6 +1223,7 @@ mod tests {
     // Contracts report values with SSTORE, which the mock host records. It says that every slot is warm and zero.
 
     const GAS: u64 = 1_000_000;
+    const MOST_GAS: u64 = i64::MAX as u64;
 
     /// Name, arguments and results.
     type Function = (&'static str, u16, u16);
@@ -1471,7 +1487,7 @@ mod tests {
         let wraps = word(u64::MAX - 31);
         for offset in [0, 32, 64] {
             let contract = compile_asm(&call(wraps, &format!("{} POP", at(offset))), functions);
-            assert_eq!(run(&contract, u64::MAX).status, Status::OutOfGas, "{offset}");
+            assert_eq!(run(&contract, MOST_GAS).status, Status::OutOfGas, "{offset}");
         }
     }
 
@@ -1561,12 +1577,12 @@ mod tests {
                 let constant = format!("0x{offset:x} {access} STOP");
                 let argument = format!("@back {} @f JUMP back: STOP f: {access} STOP", at_run_time(&offset));
                 for contract in [compile_asm(&constant, &[]), compile_asm(&argument, &[("f", 1, 0)])] {
-                    assert_eq!(run(&contract, u64::MAX).status, Status::OutOfGas, "{offset} {access}");
+                    assert_eq!(run(&contract, MOST_GAS).status, Status::OutOfGas, "{offset} {access}");
                 }
             }
         }
         // The mock's region is much smaller than what the gas pays for.
-        assert_eq!(run(&compile_asm("0x100000 MLOAD STOP", &[]), u64::MAX).status, Status::OutOfMemory);
+        assert_eq!(run(&compile_asm("0x100000 MLOAD STOP", &[]), MOST_GAS).status, Status::OutOfMemory);
     }
 
     #[test]
@@ -2335,7 +2351,7 @@ mod tests {
                 let (status, calls, native_stack) = on_native_stack_of(size, || {
                     let mut end = None;
                     with_ctx(|ctx| {
-                        compile_asm(src, functions).run(ctx, u64::MAX);
+                        compile_asm(src, functions).run(ctx, MOST_GAS);
                         end = Some((ctx.status, ctx.host.asked.len(), ctx.host.native_stack));
                     });
                     end.unwrap()
@@ -2352,6 +2368,89 @@ mod tests {
         let options = &Options { host_native_stack: usize::MAX, ..Options::default() };
         let contract = compile_checked(&lift(&[], &[], &[], options).unwrap(), options);
         assert_eq!(run(&contract, GAS).status, Status::InternalError);
+    }
+
+    #[test]
+    fn the_most_gas() {
+        let contract = compile_asm("GAS POP STOP", &[]);
+        assert_eq!(run(&contract, MOST_GAS), End { status: Status::Success, gas_left: MOST_GAS - 4, stored: vec![] });
+        assert_eq!(run(&contract, MOST_GAS + 1).status, Status::InternalError);
+    }
+
+    #[test]
+    fn gas_ends_cycles_without_helpers() {
+        for (src, functions) in [
+            ("again: @again JUMP", &[][..]),
+            ("@again JUMP again: @on JUMP on: @again JUMP", &[]),
+            ("again: CALLVALUE @again JUMPI STOP", &[]),
+            // Uses neither the native stack nor the EVM stack.
+            ("@m @f JUMP m: STOP f: @f JUMP", &[("f", 0, 0)]),
+            ("@m @f JUMP m: STOP f: @g JUMP g: @f JUMP", &[("f", 0, 0), ("g", 0, 0)]),
+            // Uses the native stack only.
+            ("@m @f JUMP m: STOP f: POP @m2 @f JUMP m2: STOP", &[("f", 0, 0)]),
+        ] {
+            assert_eq!(run(&compile_asm(src, functions), 20_000).status, Status::OutOfGas, "{src}");
+        }
+    }
+
+    #[test]
+    fn any_lack_of_gas_is_found() {
+        let word = "0x0 CALLDATALOAD";
+        for (src, functions) in [
+            // Results take all registers, on x86-64 and on ARM.
+            (format!("@m @f JUMP m: STOP f: {word} {word} SWAP2 JUMP"), &[("f", 0, 2)][..]),
+            (format!("@m @f JUMP m: STOP f: {word} {word} 0x80 SHR SWAP2 JUMP"), &[("f", 0, 2)]),
+            // Never returns to `f`, which was called.
+            ("@m @f JUMP m: STOP f: @n @g JUMP n: JUMP g: CALLER POP STOP".into(), &[("f", 0, 0), ("g", 0, 0)]),
+            // A tail call to `g`.
+            ("@m @f JUMP m: STOP f: CALLER POP @g JUMP g: CALLER POP STOP".into(), &[("f", 0, 0), ("g", 0, 0)]),
+            ("@m @f JUMP m: STOP f: CALLER POP @g JUMP g: CALLER POP JUMP".into(), &[("f", 0, 0), ("g", 0, 0)]),
+        ] {
+            let contract = compile_asm(&src, functions);
+            let needed = GAS - run(&contract, GAS).gas_left;
+            for gas in 0..needed {
+                assert_eq!(run(&contract, gas).status, Status::OutOfGas, "{src} {gas}");
+            }
+            assert_eq!(run(&contract, needed), End { status: Status::Success, gas_left: 0, stored: vec![] }, "{src}");
+        }
+    }
+
+    #[test]
+    fn a_context_can_be_used_again() {
+        let (ends, fails) = (compile_asm("STOP", &[]), compile_asm("CALLER POP STOP", &[]));
+        with_ctx(|ctx| {
+            fails.run(ctx, 1);
+            assert_eq!(ctx.status, Status::OutOfGas);
+            ctx.status = Status::Running;
+            ends.run(ctx, 1);
+            assert_eq!(ctx.status, Status::Success);
+            ctx.status = Status::Running;
+            fails.run(ctx, 1);
+            ctx.status = Status::Running;
+            ctx.host.fails_at = Some(0);
+            compile_asm("0x7 SLOAD STOP", &[]).run(ctx, GAS);
+            assert_eq!(ctx.status, Status::InternalError);
+        });
+    }
+
+    #[test]
+    fn the_host_sees_nothing_without_gas() {
+        // The arguments cost 2 or 3 each, which is more than there is.
+        for src in [
+            "PUSH0 SLOAD",
+            "PUSH0 PUSH0 SSTORE",
+            "PUSH0 PUSH0 LOG0",
+            "PUSH0 PUSH0 PUSH0 CREATE",
+            "PUSH0 PUSH0 PUSH0 PUSH0 PUSH0 0x7 GAS CALL",
+            // What GAS says is wrong by now, but nobody learns of it.
+            "GAS PUSH0 SSTORE",
+        ] {
+            let contract = compile_asm(&format!("{src} STOP"), &[]);
+            with_ctx(|ctx| {
+                contract.run(ctx, 1);
+                assert_eq!((ctx.status, ctx.host.asked.len()), (Status::OutOfGas, 0), "{src}");
+            });
+        }
     }
 
     /// Calls `f` when at most `free` bytes of native stack are left, and little less.

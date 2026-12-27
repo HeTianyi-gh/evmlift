@@ -1,9 +1,9 @@
 //! Functions that generated code calls for what it does not do inline.
 //!
 //! A helper that costs gas takes the gas left and returns what remains. If the contract must end, it sets
-//! `Ctx::status`, which the caller checks, and the gas it returns means nothing. Operands, topmost first, are passed in
-//! an array, where the result replaces the first. Where offsets and lengths come first, they are passed as numbers
-//! instead, which spares storing and reloading 256 bits for each.
+//! `Ctx::status` and returns `ENDED`. Operands, topmost first, are passed in an array, where the result replaces the
+//! first. Where offsets and lengths come first, they are passed as numbers instead, which spares storing and reloading
+//! 256 bits for each.
 //!
 //! The host may panic: "C-unwind" lets a panic pass through.
 
@@ -61,12 +61,18 @@ impl<T> Deref for FixedLayoutSlice<'_, T> {
     }
 }
 
+/// Returned instead of the gas left when the contract has ended. As an `i64` it is negative, like the gas left when
+/// there was too little, so that generated code needs one check for both.
+pub const ENDED: u64 = -1i64 as u64;
+
 /// What a running contract call consists of, besides the values that generated code holds itself.
 #[repr(C)] // so that the host's type does not change the layout
 pub struct Ctx<'a, H> {
     pub status: Status,
     /// Where a lifted function returns the gas left if its results take all registers.
     pub gas_left: u64,
+    /// The gas left when `STOP`, `RETURN` or the like ended the contract. If negative, it has run out of gas before.
+    pub gas_left_at_end: i64,
     pub host: &'a mut H,
     pub memory: CallMemory<'a>,
     /// Whose storage and balance the contract uses.
@@ -109,6 +115,7 @@ impl<'a, H> Ctx<'a, H> {
         Ctx {
             status: Status::Running,
             gas_left: 0,
+            gas_left_at_end: 0,
             host,
             memory,
             address: frame.address,
@@ -139,8 +146,14 @@ impl<'a, H> Ctx<'a, H> {
 }
 
 fn run<H>(ctx: &mut Ctx<H>, mut gas: u64, helper: impl FnOnce(&mut Ctx<H>, &mut u64) -> Result<(), Status>) -> u64 {
+    // Generated code only subtracts. The host must not see that there was too little.
+    if (gas as i64) < 0 {
+        ctx.status = Status::OutOfGas;
+        return ENDED;
+    }
     if let Err(status) = helper(ctx, &mut gas) {
         ctx.status = status;
+        gas = ENDED;
     }
     gas
 }
@@ -399,7 +412,8 @@ fn settle<H>(ctx: &mut Ctx<H>, gas: &mut u64, result: &CallResult) -> Result<boo
     };
     // Only wrong numbers from the host can overflow.
     ctx.refund = ctx.refund.checked_add(refund).ok_or(Status::InternalError)?;
-    *gas = gas.checked_add(result.gas_left).ok_or(Status::InternalError)?;
+    let left = gas.checked_add(result.gas_left).filter(|&gas| gas <= i64::MAX as u64);
+    *gas = left.ok_or(Status::InternalError)?;
     Ok(result.outcome == Outcome::Success)
 }
 
@@ -1615,7 +1629,7 @@ pub(crate) mod tests {
             (6400, ALL, 6300),
             (6400, U256::from(1u128 << 64), 6300),
             (6400, word(6301), 6300),
-            (1 << 63, ALL, (1 << 63) - (1 << 57)),
+            (1 << 62, ALL, (1 << 62) - (1 << 56)),
             (6400, word(6299), 6299),
             (127, ALL, 126),
             (63, ALL, 63),
@@ -1813,7 +1827,7 @@ pub(crate) mod tests {
                 });
             }
             // Numbers that no callee can leave.
-            for (gas_left, refund) in [(u64::MAX, 0), (0, i64::MAX)] {
+            for (gas_left, refund) in [(u64::MAX, 0), (i64::MAX as u64, 0), (0, i64::MAX)] {
                 with_ctx(|ctx| {
                     (ctx.host.result.gas_left, ctx.host.result.refund, ctx.refund) = (gas_left, refund, 1);
                     call(ctx, GAS);
