@@ -288,6 +288,14 @@ fn abs_i256(x: U256) -> U256 {
     if is_negative_i256(x) { x.wrapping_neg() } else { x }
 }
 
+/// Zero if `y` is. In most divisions, both values fit in 128 bits, which is faster.
+fn quotient(x: U256, y: U256) -> U256 {
+    match (u128::try_from(x), u128::try_from(y)) {
+        (Ok(x), Ok(y)) => U256::from(x.checked_div(y).unwrap_or(0)),
+        _ => x.checked_div(y).unwrap_or(U256::ZERO),
+    }
+}
+
 /// The contract's EVM memory. Takes only that part of `Ctx`, so that the host can be used meanwhile.
 fn bytes<'c>(memory: &'c mut CallMemory) -> &'c mut [u8] {
     // SAFETY: generated code waits while a helper has it. A nested call may run while a helper still holds it, since
@@ -658,7 +666,7 @@ helpers! {
     }
 
     fn div(a: 2) {
-        a[0] = a[0].checked_div(a[1]).unwrap_or(U256::ZERO);
+        a[0] = quotient(a[0], a[1]);
     }
 
     /// `MOD`, which is a keyword in Rust.
@@ -667,8 +675,8 @@ helpers! {
     }
 
     fn sdiv(a: 2) {
-        let quotient = abs_i256(a[0]).checked_div(abs_i256(a[1])).unwrap_or(U256::ZERO);
-        a[0] = if is_negative_i256(a[0]) != is_negative_i256(a[1]) { quotient.wrapping_neg() } else { quotient };
+        let magnitude = quotient(abs_i256(a[0]), abs_i256(a[1]));
+        a[0] = if is_negative_i256(a[0]) != is_negative_i256(a[1]) { magnitude.wrapping_neg() } else { magnitude };
     }
 
     /// The result has the sign of the dividend.
