@@ -1,0 +1,16 @@
+[package]
+name = "evmlift-bench"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Replays real Ethereum mainnet transactions and compares them with the chain"
+
+[dependencies]
+alloy-consensus = { version = "2.4", default-features = false, features = ["std", "k256"] }
+alloy-eips = { version = "2.4", default-features = false }
+liblzma = { version = "0.4", default-features = false, features = ["static"] }
+revm = { version = "42", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tar = { version = "0.4", default-features = false }
