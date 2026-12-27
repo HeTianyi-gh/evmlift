@@ -197,7 +197,9 @@ struct Callees {
 
 fn helper_signature(helper: &Helper, convention: CallConv) -> Signature {
     let mut signature = Signature::new(convention);
-    signature.params = vec![AbiParam::new(I64); 1 + helper.takes_ctx as usize + helper.takes_gas as usize];
+    let words = (helper.words > 0) as usize;
+    let params = helper.takes_ctx as usize + helper.takes_gas as usize + helper.numbers + words;
+    signature.params = vec![AbiParam::new(I64); params];
     signature.returns = vec![AbiParam::new(I64); helper.takes_gas as usize];
     signature
 }
@@ -387,7 +389,7 @@ impl<'a, 'b> Generator<'a, 'b> {
         // These include every function that can recurse. For the others, the check in `NativeCode::run` is enough.
         if graph.checks_evm_stack_limit[current_function] {
             let required = g.load_from_ctx(offset_of!(Ctx<()>, required_native_stack));
-            g.call_helper(Purpose::NativeStackCheck, required);
+            g.call_helper(Purpose::NativeStackCheck, &[required]);
         }
         match g.blocks.first() {
             Some(&first) => _ = g.b.ins().jump(first, &[]),
@@ -742,6 +744,7 @@ impl<'a, 'b> Generator<'a, 'b> {
                 self.u64_in_ctx(offset_of!(Ctx<()>, memory.size))
             }
             Instruction::CALLDATASIZE => self.u64_in_ctx(offset_of!(Ctx<()>, input.len)),
+            Instruction::RETURNDATASIZE => self.u64_in_ctx(offset_of!(Ctx<()>, returndata_len)),
             Instruction::CODESIZE => self.u64_in_ctx(offset_of!(Ctx<()>, code.len)),
 
             Instruction::ADDRESS => self.evm_address_in(self.ctx, offset_of!(Ctx<()>, address)),
@@ -785,7 +788,6 @@ impl<'a, 'b> Generator<'a, 'b> {
             | Instruction::CODECOPY
             | Instruction::EXTCODESIZE
             | Instruction::EXTCODECOPY
-            | Instruction::RETURNDATASIZE
             | Instruction::RETURNDATACOPY
             | Instruction::EXTCODEHASH
             | Instruction::BLOCKHASH
@@ -809,7 +811,7 @@ impl<'a, 'b> Generator<'a, 'b> {
                 if info.outputs == 0 {
                     return;
                 }
-                self.word_in(result, 0)
+                self.word_in(result.unwrap(), 0)
             }
         };
         self.evm_stack.push(result);
@@ -835,22 +837,28 @@ impl<'a, 'b> Generator<'a, 'b> {
     }
 
     /// Returns a pointer to the result, if there is one.
-    fn pop_and_call_helper(&mut self, info: &OpInfo) -> Value {
-        let words = self.callees.helpers[&info.instruction.into()].1.words;
-        assert_eq!(words, info.inputs.max(info.outputs) as usize);
-        let operands: Vec<Word> = (0..info.inputs).map(|_| self.pop_word()).collect();
-        self.call_helper_on_words(info.instruction, &operands)
-    }
-
-    /// Returns a pointer to the result, which replaces the first operand.
-    fn call_helper_on_words(&mut self, instruction: Instruction, operands: &[Word]) -> Value {
-        let pointer = self.scratch(self.callees.helpers[&instruction.into()].1.words);
-        self.store_words(pointer, operands);
-        self.call_helper(instruction, pointer);
+    fn pop_and_call_helper(&mut self, info: &OpInfo) -> Option<Value> {
+        let Helper { numbers, words, takes_ctx, .. } = self.callees.helpers[&info.instruction.into()].1;
+        assert_eq!(words, (info.inputs as usize - numbers).max(info.outputs as usize));
+        let mut arguments = Vec::new();
+        for _ in 0..numbers {
+            let operand = self.pop_word();
+            arguments.push(clif::emit_u64_saturating(&mut self.b, operand));
+        }
+        let operands: Vec<Word> = (numbers..info.inputs as usize).map(|_| self.pop_word()).collect();
+        let pointer = (words > 0).then(|| self.scratch(words));
+        match pointer {
+            Some(pointer) if takes_ctx => self.store_words_in_pairs(pointer, &operands),
+            Some(pointer) => self.store_words(pointer, &operands),
+            None => {}
+        }
+        arguments.extend(pointer);
+        self.call_helper(info.instruction, &arguments);
         pointer
     }
 
-    fn call_helper(&mut self, purpose: impl Into<Purpose>, last_argument: Value) {
+    /// `last_arguments` follow `Ctx` and the gas left.
+    fn call_helper(&mut self, purpose: impl Into<Purpose>, last_arguments: &[Value]) {
         let (id, helper) = &self.callees.helpers[&purpose.into()];
         let f = self.module.declare_func_in_func(*id, self.b.func);
         let mut arguments = Vec::new();
@@ -860,7 +868,7 @@ impl<'a, 'b> Generator<'a, 'b> {
         if helper.takes_gas {
             arguments.push(self.b.use_var(self.gas));
         }
-        arguments.push(last_argument);
+        arguments.extend(last_arguments);
         let call = self.b.ins().call(f, &arguments);
         if helper.takes_gas {
             let left = self.b.inst_results(call)[0];
@@ -952,7 +960,7 @@ impl<'a, 'b> Generator<'a, 'b> {
             let highest = self.b.ins().iconst(I64, -1);
             end = self.b.ins().select(far, highest, end);
         }
-        self.call_helper(instruction, end);
+        self.call_helper(instruction, &[end]);
         self.b.ins().jump(next, &[]);
         self.b.switch_to_block(next);
         self.b.func.dfg.value_def(len).unwrap_inst()
@@ -983,7 +991,9 @@ impl<'a, 'b> Generator<'a, 'b> {
         self.b.ins().jump(next, &word.map(Into::into));
 
         self.b.switch_to_block(past_input);
-        let address = self.call_helper_on_words(Instruction::CALLDATALOAD, &[offset]);
+        let address = self.scratch(1);
+        self.store_words(address, &[offset]);
+        self.call_helper(Instruction::CALLDATALOAD, &[address]);
         let word = self.load_word(address, 0);
         self.b.ins().jump(next, &word.map(Into::into));
 
@@ -1054,7 +1064,7 @@ impl<'a, 'b> Generator<'a, 'b> {
 
     /// Only valid until the next call of this function, because all callers share one native stack slot.
     fn scratch(&mut self, words: usize) -> Value {
-        let new = || ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 0, 3);
+        let new = || ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 0, 4); // for `store_words_in_pairs`
         let slot = *self.scratch_slot.get_or_insert_with(|| self.b.create_sized_stack_slot(new()));
         let size = &mut self.b.func.sized_stack_slots[slot].size;
         *size = (*size).max(32 * words as u32);
@@ -1073,6 +1083,19 @@ impl<'a, 'b> Generator<'a, 'b> {
     fn store_limbs(&mut self, address: Value, index: usize, limbs: &[Value]) {
         for (i, limb) in limbs.iter().enumerate() {
             self.b.ins().store(MemFlagsData::trusted(), *limb, address, (32 * index + 8 * i) as i32);
+        }
+    }
+
+    /// Two limbs per store, for helpers that pass words on to the host: Rust copies them by 16 bytes. A CPU forwards a
+    /// store to a later load only if it covers the whole load. Otherwise the load waits until everything before the
+    /// stores has finished.
+    fn store_words_in_pairs(&mut self, address: Value, words: &[Word]) {
+        for (i, pair) in words.as_flattened().chunks(2).enumerate() {
+            let mut limbs = self.b.ins().scalar_to_vector(I64X2, pair[0]); // the other limb is zero
+            if clif::constant(&self.b, pair[1]) != Some(0) {
+                limbs = self.b.ins().insertlane(limbs, pair[1], 1);
+            }
+            self.b.ins().store(MemFlagsData::trusted(), limbs, address, 16 * i as i32);
         }
     }
 
@@ -1669,6 +1692,59 @@ mod tests {
             let end = run_with(&contract, GAS, |ctx| ctx.host.result.output = b"returned".to_vec());
             assert_eq!(end.stored, [(0, expected)], "{src}");
         }
+    }
+
+    #[test]
+    fn offsets_and_lengths_have_256_bits() {
+        let ends = |status| (status, vec![]);
+        let goes_on = |value| (Status::Success, vec![(0, value)]);
+        for bit in [64, 128, 192, 255] {
+            let huge = &format!("0x{:x}", (U256::ONE << bit) + U256::ONE)[..];
+            for (operands, instruction, expected) in [
+                (&[huge, "0x1", "0x0"][..], "KECCAK256", ends(Status::OutOfGas)),
+                (&["0x0", huge, "0x0"][..], "KECCAK256", ends(Status::OutOfGas)),
+                (&[huge, "0x1", "0x0"][..], "RETURN", ends(Status::OutOfGas)),
+                (&["0x0", huge, "0x0"][..], "REVERT", ends(Status::OutOfGas)),
+                (&[huge, "0x1", "0x0"][..], "LOG1", ends(Status::OutOfGas)),
+                (&["0x0", huge, "0x0"][..], "LOG0", ends(Status::OutOfGas)),
+                (&[huge, "0x0", "0x1"][..], "CALLDATACOPY", ends(Status::OutOfGas)),
+                (&["0x0", "0x0", huge][..], "CODECOPY", ends(Status::OutOfGas)),
+                (&["0x0", huge, "0x1"][..], "MCOPY", ends(Status::OutOfGas)),
+                (&["0x0", huge, "0x0"][..], "RETURNDATACOPY", ends(Status::ReturnDataOutOfBounds)),
+                (&["0x7", huge, "0x0", "0x1"][..], "EXTCODECOPY", ends(Status::OutOfGas)),
+                (&["0x7", "0x0", "0x0", huge][..], "EXTCODECOPY", ends(Status::OutOfGas)),
+                (&["0x0", huge, "0x1"][..], "CREATE", ends(Status::OutOfGas)),
+                (&["0x0", "0x0", huge][..], "CREATE", ends(Status::InitCodeTooLarge)),
+                (&["0x9", "0x7", "0x0", huge, "0x1", "0x0", "0x0"][..], "CALL", ends(Status::OutOfGas)),
+                (&["0x9", "0x7", "0x0", "0x0", huge, "0x0", "0x0"][..], "CALL", ends(Status::OutOfGas)),
+                (&["0x9", "0x7", "0x0", "0x0", "0x0", huge, "0x1"][..], "CALL", ends(Status::OutOfGas)),
+                (&["0x9", "0x7", "0x0", "0x0", "0x0", "0x0", huge][..], "CALL", ends(Status::OutOfGas)),
+                // The mock has the byte 0xc0 at every offset.
+                (&["0x7", "0x0", huge, "0x20"][..], "EXTCODECOPY", goes_on(U256::from_be_bytes([0xc0; 32]))),
+                // These read zeros, or nothing at all.
+                (&["0x0", huge, "0x20"][..], "CALLDATACOPY", goes_on(word(0))),
+                (&["0x0", huge, "0x20"][..], "CODECOPY", goes_on(word(0))),
+                (&[huge, huge, "0x0"][..], "MCOPY", goes_on(U256::MAX)),
+                (&["0x9", "0x7", "0x0", huge, "0x0", huge, "0x0"][..], "CALL", goes_on(U256::MAX)),
+            ] {
+                let pushes = operands.iter().rev().copied().collect::<Vec<_>>().join(" ");
+                let rest = format!("{instruction} 0x0 MLOAD 0x0 SSTORE STOP");
+                let constant = format!("PUSH0 NOT 0x0 MSTORE {pushes} {rest}");
+                let at_run_time = format!("PUSH0 NOT 0x0 MSTORE @back {pushes} @f JUMP back: STOP f: {rest}");
+                for (src, functions) in [(constant, &[][..]), (at_run_time, &[("f", operands.len() as u16, 0)])] {
+                    let end = run(&compile_asm(&src, functions), GAS);
+                    assert_eq!((end.status, end.stored), expected, "{src}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn returndatasize_changes_with_a_call() {
+        let src =
+            "RETURNDATASIZE PUSH0 PUSH0 PUSH0 PUSH0 0x7 0x9 STATICCALL POP RETURNDATASIZE 0x0 SSTORE 0x1 SSTORE STOP";
+        let end = run_with(&compile_asm(src, &[]), GAS, |ctx| ctx.host.result.output = b"returned".to_vec());
+        assert_eq!(end.stored, [(0, word(8)), (1, word(0))]);
     }
 
     #[test]

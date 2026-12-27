@@ -62,20 +62,37 @@ impl CallMemory<'_> {
     }
 
     /// Grow to `words` words, the new ones zero. `None` if the region is full. Not while a nested call runs.
+    #[inline]
     pub fn grow(&mut self, words: usize) -> Option<()> {
         let first_new_byte = self.region.first_free_byte.get();
-        assert_eq!(first_new_byte, self.first_byte.wrapping_add(self.size), "calls end innermost first");
+        assert!(first_new_byte == self.first_byte.wrapping_add(self.size), "calls end innermost first");
         let size = words.checked_mul(WORD)?;
         let new = size.checked_sub(self.size).expect("EVM memory never shrinks");
         if new > self.region.end.addr() - first_new_byte.addr() {
             return None;
         }
         // SAFETY: these bytes are within the region, and no call uses them yet.
-        unsafe { first_new_byte.write_bytes(0, new) };
+        unsafe {
+            match new {
+                WORD => first_new_byte.write_bytes(0, WORD),
+                _ => clear(first_new_byte, new),
+            }
+        }
         self.size = size;
         self.region.first_free_byte.set(first_new_byte.wrapping_add(new));
         Some(())
     }
+}
+
+/// EVM memory mostly grows by one word, which takes two stores. Not inlined, because the compiler would then merge that
+/// case with this one, and call `memset` for both.
+///
+/// # Safety
+/// As for `write_bytes`.
+#[inline(never)]
+unsafe fn clear(start: *mut u8, len: usize) {
+    // SAFETY: the caller's.
+    unsafe { start.write_bytes(0, len) }
 }
 
 impl Drop for CallMemory<'_> {

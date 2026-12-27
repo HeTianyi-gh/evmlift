@@ -2,7 +2,8 @@
 //!
 //! A helper that costs gas takes the gas left and returns what remains. If the contract must end, it sets
 //! `Ctx::status`, which the caller checks, and the gas it returns means nothing. Operands, topmost first, are passed in
-//! an array, where the result replaces the first.
+//! an array, where the result replaces the first. Where offsets and lengths come first, they are passed as numbers
+//! instead, which spares storing and reloading 256 bits for each.
 //!
 //! The host may panic: "C-unwind" lets a panic pass through.
 
@@ -77,8 +78,10 @@ pub struct Ctx<'a, H> {
     pub code: FixedLayoutSlice<'a, u8>,
     /// Indexed by `DeployValue::id`.
     pub deploy_values: FixedLayoutSlice<'a, U256>,
-    /// Of the last nested call or creation.
+    /// Of the last nested call or creation. Changes only with `returndata_len`.
     pub returndata: Vec<u8>,
+    /// For generated code, since Rust does not say how it lays out a `Vec`.
+    pub returndata_len: usize,
     /// Where `RETURN` or `REVERT` found the output in EVM memory.
     pub output: Range<usize>,
     /// How much native stack must be free when a function checks it. `NativeCode::run` sets it.
@@ -108,9 +111,15 @@ impl<'a, H> Ctx<'a, H> {
             code: code.into(),
             deploy_values: deploy_values.into(),
             returndata: Vec::new(),
+            returndata_len: 0,
             output: 0..0,
             required_native_stack: 0,
         }
+    }
+
+    fn set_returndata(&mut self, data: Vec<u8>) {
+        self.returndata_len = data.len();
+        self.returndata = data;
     }
 
     fn require_non_static_call(&self) -> Result<(), Status> {
@@ -148,9 +157,20 @@ macro_rules! helper {
             run(ctx, gas, |$ctx, $gas| $body)
         }
     };
-    ($(#[$doc:meta])* fn $name:ident($ctx:pat, $gas:pat, $number:ident: u64) $body:block) => {
+    ($(#[$doc:meta])* fn $name:ident($ctx:pat, $gas:pat, [$($number:ident),+]) $body:block) => {
         $(#[$doc])*
-        pub extern "C-unwind" fn $name<H: Host>(ctx: &mut Ctx<H>, gas: u64, $number: u64) -> u64 {
+        pub extern "C-unwind" fn $name<H: Host>(ctx: &mut Ctx<H>, gas: u64, $($number: u64),+) -> u64 {
+            run(ctx, gas, |$ctx, $gas| $body)
+        }
+    };
+    ($(#[$doc:meta])* fn $name:ident($ctx:pat, $gas:pat, [$($number:ident),+], $a:ident: $n:literal) $body:block) => {
+        $(#[$doc])*
+        pub extern "C-unwind" fn $name<H: Host>(
+            ctx: &mut Ctx<H>,
+            gas: u64,
+            $($number: u64,)+
+            $a: &mut [U256; $n],
+        ) -> u64 {
             run(ctx, gas, |$ctx, $gas| $body)
         }
     };
@@ -181,11 +201,11 @@ fn memory_cost(words: u128) -> u128 {
 }
 
 /// Cost and refund: EIP-2200 with the changes of EIP-2929 and EIP-3529.
-fn sstore_cost(Stored { original, previous, is_cold }: Stored, new: U256) -> (u128, i64) {
+fn sstore_cost(Stored { original, previous, is_cold }: &Stored, new: &U256) -> (u128, i64) {
     const SET: u128 = 20_000;
     const RESET: u128 = 5000 - COLD_SLOT;
     const CLEARED: i64 = 4800;
-    let cold = if is_cold { COLD_SLOT } else { 0 };
+    let cold = if *is_cold { COLD_SLOT } else { 0 };
     if new == previous {
         return (cold + WARM, 0);
     }
@@ -216,21 +236,27 @@ fn all_but_one_64th(gas: u64) -> u64 {
     gas - gas / 64
 }
 
-/// For offsets and lengths: no gas can pay for more than `u64`.
-fn to_u64(v: U256) -> Result<u64, Status> {
-    u64::try_from(v).map_err(|_| Status::OutOfGas)
+/// For offsets and lengths, like `clif::emit_u64_saturating`. The highest `u64` can stand for everything beyond: no gas
+/// pays for that much EVM memory, and nothing that is copied from is that long.
+fn saturated(v: &U256) -> u64 {
+    let [low, a, b, c] = *v.as_limbs();
+    if a | b | c == 0 { low } else { u64::MAX }
 }
 
-fn to_address(word: U256) -> Address {
-    word.to_be_bytes::<32>()[12..].try_into().unwrap()
+fn to_address(word: &U256) -> Address {
+    let [low, middle, high, _] = *word.as_limbs();
+    let mut address = [0; 20];
+    address[..4].copy_from_slice(&(high as u32).to_be_bytes());
+    address[4..12].copy_from_slice(&middle.to_be_bytes());
+    address[12..].copy_from_slice(&low.to_be_bytes());
+    address
 }
 
 /// The offset of an empty operand does not matter.
-fn range(offset: U256, len: U256) -> Result<Range<usize>, Status> {
-    if len.is_zero() {
+fn range(offset: u64, len: u64) -> Result<Range<usize>, Status> {
+    if len == 0 {
         return Ok(0..0);
     }
-    let (offset, len) = (to_u64(offset)?, to_u64(len)?);
     let end = offset.checked_add(len).ok_or(Status::OutOfGas)?;
     Ok(offset as usize..end as usize)
 }
@@ -259,34 +285,37 @@ fn bytes<'c>(memory: &'c mut CallMemory) -> &'c mut [u8] {
 }
 
 /// Grow EVM memory to at least `end` bytes.
+#[inline(always)]
 fn grow(memory: &mut CallMemory, gas: &mut u64, end: u64) -> Result<(), Status> {
-    let (old, new) = (words(memory.size() as u64), words(end));
-    if new <= old {
+    // The size is a multiple of a word, so this compares whole words.
+    if end <= memory.size() as u64 {
         return Ok(());
     }
+    let (old, new) = (words(memory.size() as u64), words(end));
     // Paid first, so that a call which cannot pay ends as in the EVM, however small the region is.
     charge(gas, memory_cost(new) - memory_cost(old))?;
     memory.grow(new as usize).ok_or(Status::OutOfMemory)
 }
 
 /// Grow EVM memory to cover an operand.
-fn operand(memory: &mut CallMemory, gas: &mut u64, offset: U256, len: U256) -> Result<Range<usize>, Status> {
+#[inline(always)]
+fn operand(memory: &mut CallMemory, gas: &mut u64, offset: u64, len: u64) -> Result<Range<usize>, Status> {
     let range = range(offset, len)?;
     grow(memory, gas, range.end as u64)?;
     Ok(range)
 }
 
 /// Fill `to` from `source`, which reads as zero beyond its end.
-fn read(source: &[u8], from: U256, to: &mut [u8]) {
-    let source = usize::try_from(from).ok().and_then(|from| source.get(from..)).unwrap_or(&[]);
+fn read(source: &[u8], from: u64, to: &mut [u8]) {
+    let source = source.get(from as usize..).unwrap_or(&[]);
     let (copied, rest) = to.split_at_mut(source.len().min(to.len()));
     copied.copy_from_slice(&source[..copied.len()]);
     rest.fill(0);
 }
 
 /// Copy from `source` to EVM memory.
-fn copy(memory: &mut CallMemory, gas: &mut u64, source: &[u8], [to, from, len]: [U256; 3]) -> Result<(), Status> {
-    charge(gas, 3 * words(to_u64(len)?))?;
+fn copy(memory: &mut CallMemory, gas: &mut u64, source: &[u8], [to, from, len]: [u64; 3]) -> Result<(), Status> {
+    charge(gas, 3 * words(len))?;
     let to = operand(memory, gas, to, len)?;
     read(source, from, &mut bytes(memory)[to]);
     Ok(())
@@ -324,12 +353,11 @@ pub fn keccak(bytes: &[u8]) -> [u8; 32] {
     hash
 }
 
-/// `a`: offset and length of the data, then the topics.
-fn log<H: Host>(ctx: &mut Ctx<H>, gas: &mut u64, a: &[U256]) -> Result<(), Status> {
+fn log<H: Host>(ctx: &mut Ctx<H>, gas: &mut u64, offset: u64, len: u64, topics: &[U256]) -> Result<(), Status> {
     ctx.require_non_static_call()?;
-    charge(gas, 8 * u128::from(to_u64(a[1])?))?;
-    let data = operand(&mut ctx.memory, gas, a[0], a[1])?;
-    ctx.host.log(&ctx.address, &a[2..], &bytes(&mut ctx.memory)[data]);
+    charge(gas, 8 * u128::from(len))?;
+    let data = operand(&mut ctx.memory, gas, offset, len)?;
+    ctx.host.log(&ctx.address, topics, &bytes(&mut ctx.memory)[data]);
     Ok(())
 }
 
@@ -347,20 +375,25 @@ fn settle<H>(ctx: &mut Ctx<H>, gas: &mut u64, result: &CallResult) -> Result<boo
     Ok(result.outcome == Outcome::Success)
 }
 
-/// `a`: gas, whose code, then offset and length of the input and of the output. Returns what the instruction pushes.
+/// `a`: gas and whose code first, offset and length of the input and of the output last. Returns whether the call
+/// succeeded.
 fn call_with<H: Host>(
     ctx: &mut Ctx<H>,
     gas: &mut u64,
     kind: CallKind,
     value: U256,
-    a: [U256; 6],
-) -> Result<U256, Status> {
+    a: &[U256],
+) -> Result<bool, Status> {
+    let ([requested_gas, code_address, ..], [.., input_offset, input_len, output_offset, output_len]) = (a, a) else {
+        unreachable!("a call has at least six operands")
+    };
     let sends = !value.is_zero();
     if kind == CallKind::Call && sends {
         ctx.require_non_static_call()?;
     }
-    let (input, output) = (range(a[2], a[3])?, range(a[4], a[5])?);
-    let code_address = to_address(a[1]);
+    let input = range(saturated(input_offset), saturated(input_len))?;
+    let output = range(saturated(output_offset), saturated(output_len))?;
+    let code_address = to_address(code_address);
     let target = ctx.host.call_target(&code_address).ok_or(Status::InternalError)?;
     let adds_account = kind == CallKind::Call && sends && target.is_empty;
     let cost = account_access(target.is_cold)
@@ -371,7 +404,7 @@ fn call_with<H: Host>(
     // Growing EVM memory comes last and once, since out of gas goes before out of memory.
     grow(&mut ctx.memory, gas, input.end.max(output.end) as u64)?;
 
-    let passed = all_but_one_64th(*gas).min(a[0].saturating_to());
+    let passed = all_but_one_64th(*gas).min(saturated(requested_gas));
     *gas -= passed;
     let (address, caller, value) = match kind {
         CallKind::Call | CallKind::StaticCall => (code_address, ctx.address, value),
@@ -391,19 +424,19 @@ fn call_with<H: Host>(
     let succeeded = settle(ctx, gas, &result)?;
     let len = output.len().min(result.output.len());
     bytes(&mut ctx.memory)[output.start..][..len].copy_from_slice(&result.output[..len]);
-    ctx.returndata = result.output;
-    Ok(U256::from(succeeded))
+    ctx.set_returndata(result.output);
+    Ok(succeeded)
 }
 
 /// Returns what the instruction pushes.
 fn create_with<H: Host>(ctx: &mut Ctx<H>, gas: &mut u64, a: [U256; 3], salt: Option<U256>) -> Result<U256, Status> {
     ctx.require_non_static_call()?;
-    let [value, offset, len] = a;
-    if len > U256::from(MAX_INIT_CODE) {
+    let (value, offset, len) = (a[0], saturated(&a[1]), saturated(&a[2]));
+    if len > MAX_INIT_CODE {
         return Err(Status::InitCodeTooLarge);
     }
     // EIP-3860, and hashing the code for CREATE2.
-    charge(gas, words(to_u64(len)?) * if salt.is_some() { 2 + 6 } else { 2 })?;
+    charge(gas, words(len) * if salt.is_some() { 2 + 6 } else { 2 })?;
     let init_code = operand(&mut ctx.memory, gas, offset, len)?;
     let passed = all_but_one_64th(*gas);
     *gas -= passed;
@@ -413,23 +446,23 @@ fn create_with<H: Host>(ctx: &mut Ctx<H>, gas: &mut u64, a: [U256; 3], salt: Opt
     let created = address.filter(|_| result.outcome == Outcome::Success);
     settle(ctx, gas, &result)?;
     // The output of a creation that succeeded is the contract's code.
-    ctx.returndata = if created.is_some() { Vec::new() } else { result.output };
+    ctx.set_returndata(if created.is_some() { Vec::new() } else { result.output });
     Ok(created.map_or(U256::ZERO, |address| U256::from_be_slice(&address)))
 }
 
 helpers! {
-    fn grow_memory(ctx, gas, end: u64) {
+    fn grow_memory(ctx, gas, [end]) {
         grow(&mut ctx.memory, gas, end)
     }
 
     /// Ends the contract if less than `required` bytes of native stack are left.
-    fn check_native_stack(_, _, required: u64) {
+    fn check_native_stack(_, _, [required]) {
         if native_stack_left() < required as usize { Err(Status::InternalError) } else { Ok(()) }
     }
 
-    fn keccak256(ctx, gas, a: 2) {
-        charge(gas, 6 * words(to_u64(a[1])?))?;
-        let data = operand(&mut ctx.memory, gas, a[0], a[1])?;
+    fn keccak256(ctx, gas, [offset, len], a: 1) {
+        charge(gas, 6 * words(len))?;
+        let data = operand(&mut ctx.memory, gas, offset, len)?;
         a[0] = U256::from_be_bytes(keccak(&bytes(&mut ctx.memory)[data]));
         Ok(())
     }
@@ -440,48 +473,44 @@ helpers! {
         Ok(())
     }
 
-    fn calldatacopy(ctx, gas, a: 3) {
-        copy(&mut ctx.memory, gas, &ctx.input, *a)
+    fn calldatacopy(ctx, gas, [to, from, len]) {
+        copy(&mut ctx.memory, gas, &ctx.input, [to, from, len])
     }
 
-    fn codecopy(ctx, gas, a: 3) {
-        copy(&mut ctx.memory, gas, &ctx.code, *a)
+    fn codecopy(ctx, gas, [to, from, len]) {
+        copy(&mut ctx.memory, gas, &ctx.code, [to, from, len])
     }
 
-    fn returndatasize(ctx, a: 1) {
-        a[0] = U256::from(ctx.returndata.len());
-    }
-
-    fn returndatacopy(ctx, gas, a: 3) {
+    fn returndatacopy(ctx, gas, [to, from, len]) {
         // Unlike other sources, this one does not read as zero beyond its end (EIP-211).
-        if a[1].checked_add(a[2]).is_none_or(|end| end > U256::from(ctx.returndata.len())) {
+        if from.checked_add(len).is_none_or(|end| end > ctx.returndata.len() as u64) {
             return Err(Status::ReturnDataOutOfBounds);
         }
-        copy(&mut ctx.memory, gas, &ctx.returndata, *a)
+        copy(&mut ctx.memory, gas, &ctx.returndata, [to, from, len])
     }
 
-    fn mcopy(ctx, gas, a: 3) {
-        let [to, from, len] = *a;
-        charge(gas, 3 * words(to_u64(len)?))?;
+    fn mcopy(ctx, gas, [to, from, len]) {
+        charge(gas, 3 * words(len))?;
         // Growing for the higher one covers both.
         let len = operand(&mut ctx.memory, gas, to.max(from), len)?.len();
         if len > 0 {
-            let (to, from) = (to_u64(to)? as usize, to_u64(from)? as usize);
+            let (to, from) = (to as usize, from as usize);
             bytes(&mut ctx.memory).copy_within(from..from + len, to);
         }
         Ok(())
     }
 
     /// The operands of `RETURN` and `REVERT`.
-    fn output(ctx, gas, a: 2) {
-        ctx.output = operand(&mut ctx.memory, gas, a[0], a[1])?;
+    fn output(ctx, gas, [offset, len]) {
+        ctx.output = operand(&mut ctx.memory, gas, offset, len)?;
         Ok(())
     }
 
     fn sload(ctx, gas, a: 1) {
-        let (value, is_cold) = ctx.host.sload(&ctx.address, a[0]).ok_or(Status::InternalError)?;
-        a[0] = value;
-        charge(gas, if is_cold { COLD_SLOT } else { WARM })
+        let answer = ctx.host.sload(&ctx.address, a[0]);
+        let Some((value, is_cold)) = &answer else { return Err(Status::InternalError) };
+        a[0] = *value;
+        charge(gas, if *is_cold { COLD_SLOT } else { WARM })
     }
 
     fn sstore(ctx, gas, a: 2) {
@@ -489,8 +518,8 @@ helpers! {
         if *gas <= SSTORE_SENTRY {
             return Err(Status::OutOfGas);
         }
-        let stored = ctx.host.sstore(&ctx.address, a[0], a[1]).ok_or(Status::InternalError)?;
-        let (cost, refund) = sstore_cost(stored, a[1]);
+        let stored = ctx.host.sstore(&ctx.address, a[0], a[1]);
+        let (cost, refund) = sstore_cost(stored.as_ref().ok_or(Status::InternalError)?, &a[1]);
         ctx.refund += refund;
         charge(gas, cost)
     }
@@ -506,28 +535,28 @@ helpers! {
         Ok(())
     }
 
-    fn log0(ctx, gas, a: 2) {
-        log(ctx, gas, a)
+    fn log0(ctx, gas, [offset, len]) {
+        log(ctx, gas, offset, len, &[])
     }
 
-    fn log1(ctx, gas, a: 3) {
-        log(ctx, gas, a)
+    fn log1(ctx, gas, [offset, len], topics: 1) {
+        log(ctx, gas, offset, len, topics)
     }
 
-    fn log2(ctx, gas, a: 4) {
-        log(ctx, gas, a)
+    fn log2(ctx, gas, [offset, len], topics: 2) {
+        log(ctx, gas, offset, len, topics)
     }
 
-    fn log3(ctx, gas, a: 5) {
-        log(ctx, gas, a)
+    fn log3(ctx, gas, [offset, len], topics: 3) {
+        log(ctx, gas, offset, len, topics)
     }
 
-    fn log4(ctx, gas, a: 6) {
-        log(ctx, gas, a)
+    fn log4(ctx, gas, [offset, len], topics: 4) {
+        log(ctx, gas, offset, len, topics)
     }
 
     fn balance(ctx, gas, a: 1) {
-        let (balance, is_cold) = ctx.host.balance(&to_address(a[0])).ok_or(Status::InternalError)?;
+        let (balance, is_cold) = ctx.host.balance(&to_address(&a[0])).ok_or(Status::InternalError)?;
         a[0] = balance;
         charge(gas, account_access(is_cold))
     }
@@ -538,26 +567,26 @@ helpers! {
     }
 
     fn extcodesize(ctx, gas, a: 1) {
-        let (size, is_cold) = ctx.host.code_size(&to_address(a[0])).ok_or(Status::InternalError)?;
+        let (size, is_cold) = ctx.host.code_size(&to_address(&a[0])).ok_or(Status::InternalError)?;
         a[0] = U256::from(size);
         charge(gas, account_access(is_cold))
     }
 
     fn extcodehash(ctx, gas, a: 1) {
-        let (hash, is_cold) = ctx.host.code_hash(&to_address(a[0])).ok_or(Status::InternalError)?;
+        let (hash, is_cold) = ctx.host.code_hash(&to_address(&a[0])).ok_or(Status::InternalError)?;
         a[0] = hash;
         charge(gas, account_access(is_cold))
     }
 
     fn extcodecopy(ctx, gas, a: 4) {
-        let [account, to, from, len] = *a;
-        let account = to_address(account);
-        charge(gas, 3 * words(to_u64(len)?))?;
+        let account = to_address(&a[0]);
+        let [to, from, len] = [&a[1], &a[2], &a[3]].map(saturated);
+        charge(gas, 3 * words(len))?;
         // Growing EVM memory comes last, since out of gas goes before out of memory.
         let (_, is_cold) = ctx.host.code_size(&account).ok_or(Status::InternalError)?;
         charge(gas, account_access(is_cold))?;
         let to = operand(&mut ctx.memory, gas, to, len)?;
-        ctx.host.code_copy(&account, from.saturating_to(), &mut bytes(&mut ctx.memory)[to]).ok_or(Status::InternalError)
+        ctx.host.code_copy(&account, from, &mut bytes(&mut ctx.memory)[to]).ok_or(Status::InternalError)
     }
 
     fn blockhash(ctx, _, a: 1) {
@@ -571,22 +600,22 @@ helpers! {
     }
 
     fn call(ctx, gas, a: 7) {
-        a[0] = call_with(ctx, gas, CallKind::Call, a[2], [a[0], a[1], a[3], a[4], a[5], a[6]])?;
+        a[0] = U256::from(call_with(ctx, gas, CallKind::Call, a[2], a)?);
         Ok(())
     }
 
     fn callcode(ctx, gas, a: 7) {
-        a[0] = call_with(ctx, gas, CallKind::CallCode, a[2], [a[0], a[1], a[3], a[4], a[5], a[6]])?;
+        a[0] = U256::from(call_with(ctx, gas, CallKind::CallCode, a[2], a)?);
         Ok(())
     }
 
     fn delegatecall(ctx, gas, a: 6) {
-        a[0] = call_with(ctx, gas, CallKind::DelegateCall, U256::ZERO, *a)?;
+        a[0] = U256::from(call_with(ctx, gas, CallKind::DelegateCall, U256::ZERO, a)?);
         Ok(())
     }
 
     fn staticcall(ctx, gas, a: 6) {
-        a[0] = call_with(ctx, gas, CallKind::StaticCall, U256::ZERO, *a)?;
+        a[0] = U256::from(call_with(ctx, gas, CallKind::StaticCall, U256::ZERO, a)?);
         Ok(())
     }
 
@@ -602,7 +631,7 @@ helpers! {
 
     fn selfdestruct(ctx, gas, a: 1) {
         ctx.require_non_static_call()?;
-        let destroyed = ctx.host.selfdestruct(&ctx.address, &to_address(a[0])).ok_or(Status::InternalError)?;
+        let destroyed = ctx.host.selfdestruct(&ctx.address, &to_address(&a[0])).ok_or(Status::InternalError)?;
         let cold = if destroyed.is_cold { COLD_ACCOUNT } else { 0 };
         let creates = destroyed.had_value && !destroyed.target_exists;
         charge(gas, cold + if creates { NEW_ACCOUNT } else { 0 })
@@ -650,7 +679,7 @@ helpers! {
 
     fn calldataload(ctx, a: 1) {
         let mut word = [0; 32];
-        read(&ctx.input, a[0], &mut word);
+        read(&ctx.input, saturated(&a[0]), &mut word);
         a[0] = U256::from_be_bytes(word);
     }
 }
@@ -671,8 +700,10 @@ impl From<Instruction> for Purpose {
 pub struct Helper {
     pub purpose: Purpose,
     pub address: *const u8,
-    /// Words that the last argument points to: the operands, or one for the result if there are none. Zero if the last
-    /// argument is a number.
+    /// How many of the operands, topmost first, are passed as numbers. The highest `u64` stands for all beyond.
+    pub numbers: usize,
+    /// Words that the last argument points to: the other operands, or one for the result if there are none. If zero,
+    /// there is no such argument.
     pub words: usize,
     pub takes_ctx: bool,
     /// Takes the gas left, and returns the gas left. It may end the contract.
@@ -682,25 +713,40 @@ pub struct Helper {
 pub fn table<H: Host>() -> Vec<Helper> {
     // The types make sure that a `Helper` describes its function.
     fn pure<const N: usize>(instruction: Instruction, f: extern "C-unwind" fn(&mut [U256; N])) -> Helper {
-        Helper { purpose: instruction.into(), address: f as *const u8, words: N, takes_ctx: false, takes_gas: false }
+        let purpose = instruction.into();
+        Helper { purpose, address: f as *const u8, numbers: 0, words: N, takes_ctx: false, takes_gas: false }
     }
     fn with_ctx<H, const N: usize>(
         instruction: Instruction,
         f: extern "C-unwind" fn(&mut Ctx<H>, &mut [U256; N]),
     ) -> Helper {
-        Helper { purpose: instruction.into(), address: f as *const u8, words: N, takes_ctx: true, takes_gas: false }
+        let purpose = instruction.into();
+        Helper { purpose, address: f as *const u8, numbers: 0, words: N, takes_ctx: true, takes_gas: false }
     }
     fn with_gas<H, const N: usize>(
         instruction: Instruction,
         f: extern "C-unwind" fn(&mut Ctx<H>, u64, &mut [U256; N]) -> u64,
     ) -> Helper {
-        Helper { purpose: instruction.into(), address: f as *const u8, words: N, takes_ctx: true, takes_gas: true }
+        on_numbers(instruction, f as *const u8, 0, N)
     }
-    fn with_gas_and_number<H>(
-        purpose: impl Into<Purpose>,
-        f: extern "C-unwind" fn(&mut Ctx<H>, u64, u64) -> u64,
-    ) -> Helper {
-        Helper { purpose: purpose.into(), address: f as *const u8, words: 0, takes_ctx: true, takes_gas: true }
+    fn on_numbers(purpose: impl Into<Purpose>, address: *const u8, numbers: usize, words: usize) -> Helper {
+        Helper { purpose: purpose.into(), address, numbers, words, takes_ctx: true, takes_gas: true }
+    }
+    type Numbers1<H> = extern "C-unwind" fn(&mut Ctx<H>, u64, u64) -> u64;
+    fn with_number<H>(purpose: impl Into<Purpose>, f: Numbers1<H>) -> Helper {
+        on_numbers(purpose, f as *const u8, 1, 0)
+    }
+    type Numbers2<H> = extern "C-unwind" fn(&mut Ctx<H>, u64, u64, u64) -> u64;
+    fn with_2_numbers<H>(instruction: Instruction, f: Numbers2<H>) -> Helper {
+        on_numbers(instruction, f as *const u8, 2, 0)
+    }
+    type Numbers3<H> = extern "C-unwind" fn(&mut Ctx<H>, u64, u64, u64, u64) -> u64;
+    fn with_3_numbers<H>(instruction: Instruction, f: Numbers3<H>) -> Helper {
+        on_numbers(instruction, f as *const u8, 3, 0)
+    }
+    type Numbers2AndWords<H, const N: usize> = extern "C-unwind" fn(&mut Ctx<H>, u64, u64, u64, &mut [U256; N]) -> u64;
+    fn with_2_numbers_and_words<H, const N: usize>(instruction: Instruction, f: Numbers2AndWords<H, N>) -> Helper {
+        on_numbers(instruction, f as *const u8, 2, N)
     }
     vec![
         pure(Instruction::DIV, div),
@@ -711,21 +757,20 @@ pub fn table<H: Host>() -> Vec<Helper> {
         pure(Instruction::MULMOD, mulmod),
         pure(Instruction::SIGNEXTEND, signextend),
         with_ctx(Instruction::CALLDATALOAD, calldataload::<H>),
-        with_ctx(Instruction::RETURNDATASIZE, returndatasize::<H>),
-        with_gas_and_number(Instruction::MLOAD, grow_memory::<H>),
-        with_gas_and_number(Instruction::MSTORE, grow_memory::<H>),
-        with_gas_and_number(Instruction::MSTORE8, grow_memory::<H>),
-        with_gas_and_number(Purpose::NativeStackCheck, check_native_stack::<H>),
+        with_number(Instruction::MLOAD, grow_memory::<H>),
+        with_number(Instruction::MSTORE, grow_memory::<H>),
+        with_number(Instruction::MSTORE8, grow_memory::<H>),
+        with_number(Purpose::NativeStackCheck, check_native_stack::<H>),
         with_gas(Instruction::EXP, exp::<H>),
         with_gas(Instruction::SLOAD, sload::<H>),
         with_gas(Instruction::SSTORE, sstore::<H>),
-        with_gas(Instruction::KECCAK256, keccak256::<H>),
+        with_2_numbers_and_words(Instruction::KECCAK256, keccak256::<H>),
         with_gas(Instruction::BALANCE, balance::<H>),
         with_gas(Instruction::SELFBALANCE, selfbalance::<H>),
-        with_gas(Instruction::CALLDATACOPY, calldatacopy::<H>),
-        with_gas(Instruction::CODECOPY, codecopy::<H>),
-        with_gas(Instruction::RETURNDATACOPY, returndatacopy::<H>),
-        with_gas(Instruction::MCOPY, mcopy::<H>),
+        with_3_numbers(Instruction::CALLDATACOPY, calldatacopy::<H>),
+        with_3_numbers(Instruction::CODECOPY, codecopy::<H>),
+        with_3_numbers(Instruction::RETURNDATACOPY, returndatacopy::<H>),
+        with_3_numbers(Instruction::MCOPY, mcopy::<H>),
         with_gas(Instruction::EXTCODESIZE, extcodesize::<H>),
         with_gas(Instruction::EXTCODECOPY, extcodecopy::<H>),
         with_gas(Instruction::EXTCODEHASH, extcodehash::<H>),
@@ -733,11 +778,11 @@ pub fn table<H: Host>() -> Vec<Helper> {
         with_gas(Instruction::BLOBHASH, blobhash::<H>),
         with_gas(Instruction::TLOAD, tload::<H>),
         with_gas(Instruction::TSTORE, tstore::<H>),
-        with_gas(Instruction::LOG0, log0::<H>),
-        with_gas(Instruction::LOG1, log1::<H>),
-        with_gas(Instruction::LOG2, log2::<H>),
-        with_gas(Instruction::LOG3, log3::<H>),
-        with_gas(Instruction::LOG4, log4::<H>),
+        with_2_numbers(Instruction::LOG0, log0::<H>),
+        with_2_numbers_and_words(Instruction::LOG1, log1::<H>),
+        with_2_numbers_and_words(Instruction::LOG2, log2::<H>),
+        with_2_numbers_and_words(Instruction::LOG3, log3::<H>),
+        with_2_numbers_and_words(Instruction::LOG4, log4::<H>),
         with_gas(Instruction::CREATE, create::<H>),
         with_gas(Instruction::CREATE2, create2::<H>),
         with_gas(Instruction::CALL, call::<H>),
@@ -745,8 +790,8 @@ pub fn table<H: Host>() -> Vec<Helper> {
         with_gas(Instruction::DELEGATECALL, delegatecall::<H>),
         with_gas(Instruction::STATICCALL, staticcall::<H>),
         with_gas(Instruction::SELFDESTRUCT, selfdestruct::<H>),
-        with_gas(Instruction::RETURN, output::<H>),
-        with_gas(Instruction::REVERT, output::<H>),
+        with_2_numbers(Instruction::RETURN, output::<H>),
+        with_2_numbers(Instruction::REVERT, output::<H>),
     ]
 }
 
@@ -941,6 +986,13 @@ pub(crate) mod tests {
         };
     }
 
+    /// The same for helpers that take numbers first.
+    macro_rules! on_range {
+        ($helper:expr, $offset:expr, $len:expr $(, $topics:expr)?) => {
+            (|ctx, gas| ($helper(ctx, gas, $offset, $len $(, &mut $topics)?), NONE)) as Call
+        };
+    }
+
     /// Runs with exactly the gas it costs, and with one less.
     fn costs(call: Call, cost: u64, set_up: impl Fn(&mut Ctx<Mock>)) {
         with_ctx(|ctx| {
@@ -987,15 +1039,15 @@ pub(crate) mod tests {
     fn copies_read_zero_beyond_the_source() {
         with_ctx(|ctx| {
             // Two words of memory, one word copied.
-            assert_eq!(calldatacopy(ctx, GAS, &mut [word(30), word(2), word(10)]), GAS - 6 - 3);
+            assert_eq!(calldatacopy(ctx, GAS, 30, 2, 10), GAS - 6 - 3);
             assert_eq!(bytes(&mut ctx.memory)[28..42], *b"\0\0put\0\0\0\0\0\0\0\0\0");
             grow_memory(ctx, GAS, 96);
-            for from in [word(4), word(5), word(1 << 32), word(u64::MAX), U256::MAX] {
+            for from in [4, 5, 1 << 32, u64::MAX] {
                 bytes(&mut ctx.memory).fill(7);
-                assert_eq!(codecopy(ctx, GAS, &mut [word(1), from, word(70)]), GAS - 9);
+                assert_eq!(codecopy(ctx, GAS, 1, from, 70), GAS - 9);
                 assert_eq!(bytes(&mut ctx.memory)[..72], [&[7][..], &[0; 70], &[7]].concat());
             }
-            assert_eq!(codecopy(ctx, GAS, &mut [word(0), word(1), word(2)]), GAS - 3);
+            assert_eq!(codecopy(ctx, GAS, 0, 1, 2), GAS - 3);
             assert_eq!(bytes(&mut ctx.memory)[..3], *b"od\0");
         });
     }
@@ -1003,25 +1055,26 @@ pub(crate) mod tests {
     #[test]
     fn returndatacopy_stays_within_the_data() {
         for (from, len, status) in [
-            (word(0), word(40), Status::Running),
-            (word(7), word(33), Status::Running),
-            (word(40), word(0), Status::Running),
-            (word(41), word(0), Status::ReturnDataOutOfBounds),
-            (word(8), word(33), Status::ReturnDataOutOfBounds),
-            (ALL, word(1), Status::ReturnDataOutOfBounds),
-            (word(1), ALL, Status::ReturnDataOutOfBounds),
+            (0, 40, Status::Running),
+            (7, 33, Status::Running),
+            (40, 0, Status::Running),
+            (41, 0, Status::ReturnDataOutOfBounds),
+            (8, 33, Status::ReturnDataOutOfBounds),
+            (u64::MAX, 0, Status::ReturnDataOutOfBounds),
+            (u64::MAX, 1, Status::ReturnDataOutOfBounds),
+            (1, u64::MAX, Status::ReturnDataOutOfBounds),
         ] {
             with_ctx(|ctx| {
                 let data: Vec<u8> = (0..40).collect();
-                ctx.returndata = data.clone();
-                let gas = returndatacopy(ctx, GAS, &mut [word(1), from, len]);
+                ctx.set_returndata(data.clone());
+                let gas = returndatacopy(ctx, GAS, 1, from, len);
                 assert_eq!((ctx.status, &ctx.returndata), (status, &data));
                 if status == Status::Running {
-                    let (from, len) = (from.to::<usize>(), len.to::<usize>());
-                    let words = (len as u64).div_ceil(32);
+                    let words = len.div_ceil(32);
                     // The copy starts at byte 1, but still ends in the same word.
                     assert_eq!(GAS - gas, 3 * words + 3 * words);
                     if len > 0 {
+                        let (from, len) = (from as usize, len as usize);
                         assert_eq!(bytes(&mut ctx.memory)[1..][..len], data[from..][..len]);
                     }
                 }
@@ -1032,13 +1085,13 @@ pub(crate) mod tests {
     #[test]
     fn mcopy_ranges_may_overlap() {
         with_ctx(|ctx| {
-            calldatacopy(ctx, GAS, &mut [word(0), word(0), word(5)]);
-            assert_eq!(mcopy(ctx, GAS, &mut [word(2), word(0), word(5)]), GAS - 3);
+            calldatacopy(ctx, GAS, 0, 0, 5);
+            assert_eq!(mcopy(ctx, GAS, 2, 0, 5), GAS - 3);
             assert_eq!(bytes(&mut ctx.memory)[..8], *b"ininput\0");
-            assert_eq!(mcopy(ctx, GAS, &mut [word(0), word(2), word(5)]), GAS - 3);
+            assert_eq!(mcopy(ctx, GAS, 0, 2, 5), GAS - 3);
             assert_eq!(bytes(&mut ctx.memory)[..8], *b"inputut\0");
             // Reading grows memory too.
-            assert_eq!(mcopy(ctx, GAS, &mut [word(30), word(40), word(1)]), GAS - 3 - 3);
+            assert_eq!(mcopy(ctx, GAS, 30, 40, 1), GAS - 3 - 3);
             assert_eq!((bytes(&mut ctx.memory)[30], ctx.memory.size()), (0, 64));
         });
     }
@@ -1046,9 +1099,9 @@ pub(crate) mod tests {
     #[test]
     fn output_covers_the_named_bytes() {
         with_ctx(|ctx| {
-            assert_eq!(output(ctx, GAS, &mut [word(31), word(2)]), GAS - 6);
+            assert_eq!(output(ctx, GAS, 31, 2), GAS - 6);
             assert_eq!((ctx.output.clone(), ctx.memory.size()), (31..33, 64));
-            output(ctx, GAS, &mut [U256::MAX, word(0)]);
+            output(ctx, GAS, u64::MAX, 0);
             assert_eq!((ctx.output.clone(), ctx.status), (0..0, Status::Running));
         });
     }
@@ -1066,12 +1119,11 @@ pub(crate) mod tests {
     fn keccak256_and_exp() {
         with_ctx(|ctx| {
             let empty = "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470".parse().unwrap();
-            let mut a = [U256::MAX, U256::ZERO];
-            assert_eq!(keccak256(ctx, GAS, &mut a), GAS);
+            let mut a = [NONE];
+            assert_eq!(keccak256(ctx, GAS, u64::MAX, 0, &mut a), GAS);
             assert_eq!((a[0], ctx.memory.size()), (empty, 0));
-            calldatacopy(ctx, GAS, &mut [word(0), word(0), word(5)]);
-            let mut a = [word(2), word(33)];
-            assert_eq!(keccak256(ctx, GAS, &mut a), GAS - 12 - 3);
+            calldatacopy(ctx, GAS, 0, 0, 5);
+            assert_eq!(keccak256(ctx, GAS, 2, 33, &mut a), GAS - 12 - 3);
             let hashed = [&b"put"[..], &[0; 30]].concat();
             assert_eq!((a[0], ctx.memory.size()), (U256::from_be_bytes(keccak(&hashed)), 64));
             for (base, exponent, result, cost) in
@@ -1182,13 +1234,13 @@ pub(crate) mod tests {
     }
 
     /// Calls a helper on the first `len` bytes of EVM memory.
-    type OnBytes = fn(&mut Ctx<Mock>, u64, U256) -> u64;
+    type OnBytes = fn(&mut Ctx<Mock>, u64, u64) -> u64;
     /// With the cost of each word.
     const PER_WORD: [(OnBytes, u64); 4] = [
-        (|ctx, gas, len| calldatacopy(ctx, gas, &mut [word(0), word(0), len]), 3),
-        (|ctx, gas, len| codecopy(ctx, gas, &mut [word(0), word(0), len]), 3),
-        (|ctx, gas, len| mcopy(ctx, gas, &mut [word(0), word(0), len]), 3),
-        (|ctx, gas, len| keccak256(ctx, gas, &mut [word(0), len]), 6),
+        (|ctx, gas, len| calldatacopy(ctx, gas, 0, 0, len), 3),
+        (|ctx, gas, len| codecopy(ctx, gas, 0, 0, len), 3),
+        (|ctx, gas, len| mcopy(ctx, gas, 0, 0, len), 3),
+        (|ctx, gas, len| keccak256(ctx, gas, 0, len, &mut [NONE]), 6),
     ];
 
     #[test]
@@ -1199,9 +1251,9 @@ pub(crate) mod tests {
                 let cost = per_word * len.div_ceil(32);
                 with_ctx(|ctx| {
                     grow_memory(ctx, GAS, region);
-                    assert_eq!((helper(ctx, cost, word(len)), ctx.status), (0, Status::Running));
+                    assert_eq!((helper(ctx, cost, len), ctx.status), (0, Status::Running));
                     if cost > 0 {
-                        helper(ctx, cost - 1, word(len));
+                        helper(ctx, cost - 1, len);
                         assert_eq!(ctx.status, Status::OutOfGas);
                     }
                 });
@@ -1210,7 +1262,7 @@ pub(crate) mod tests {
             let cost = 65 * per_word + 3 * 65 + 65 * 65 / 512;
             for (gas, status) in [(cost - 1, Status::OutOfGas), (cost, Status::OutOfMemory)] {
                 with_ctx(|ctx| {
-                    helper(ctx, gas, word(region + 1));
+                    helper(ctx, gas, region + 1);
                     assert_eq!(ctx.status, status);
                 });
             }
@@ -1220,9 +1272,8 @@ pub(crate) mod tests {
     #[test]
     fn offsets_of_empty_operands_do_not_matter() {
         with_ctx(|ctx| {
-            let (far, none) = (U256::MAX, U256::ZERO);
             for f in [calldatacopy, codecopy, mcopy] {
-                assert_eq!(f(ctx, 0, &mut [far, far, none]), 0);
+                assert_eq!(f(ctx, 0, u64::MAX, u64::MAX, 0), 0);
             }
             assert_eq!((ctx.status, ctx.memory.size()), (Status::Running, 0));
         });
@@ -1230,24 +1281,21 @@ pub(crate) mod tests {
 
     #[test]
     fn huge_operands_run_out_of_gas() {
-        let huge = [word(u64::MAX), word(u64::MAX - 31), U256::from(1u128 << 64), U256::MAX];
-        type Helper<const N: usize> = extern "C-unwind" fn(&mut Ctx<Mock>, u64, &mut [U256; N]) -> u64;
         let fails = |f: &dyn Fn(&mut Ctx<Mock>)| {
             with_ctx(|ctx| {
                 f(ctx);
                 assert_eq!((ctx.status, ctx.memory.size()), (Status::OutOfGas, 0));
             })
         };
-        for h in huge {
-            for f in [keccak256, output] as [Helper<2>; 2] {
-                fails(&|ctx| _ = f(ctx, u64::MAX, &mut [h, word(1)]));
-                fails(&|ctx| _ = f(ctx, u64::MAX, &mut [word(1), h]));
+        for h in [u64::MAX, u64::MAX - 31] {
+            for (offset, len) in [(h, 1), (0, h), (1, h)] {
+                fails(&|ctx| _ = keccak256(ctx, u64::MAX, offset, len, &mut [NONE]));
+                fails(&|ctx| _ = output(ctx, u64::MAX, offset, len));
+                for f in [calldatacopy, codecopy, mcopy] {
+                    fails(&|ctx| _ = f(ctx, u64::MAX, offset, 0, len));
+                }
             }
-            for f in [calldatacopy, codecopy, mcopy] as [Helper<3>; 3] {
-                fails(&|ctx| _ = f(ctx, u64::MAX, &mut [h, word(0), word(1)]));
-                fails(&|ctx| _ = f(ctx, u64::MAX, &mut [word(0), word(0), h]));
-            }
-            fails(&|ctx| _ = mcopy(ctx, u64::MAX, &mut [word(0), h, word(1)]));
+            fails(&|ctx| _ = mcopy(ctx, u64::MAX, 0, h, 1));
         }
     }
 
@@ -1267,13 +1315,13 @@ pub(crate) mod tests {
 
     /// What changes state: cost if warm and if cold, and what the host is asked.
     fn all_writes() -> [(Call, u64, u64, Asked); 7] {
-        let three = on!(log3, word(0), word(0), KEY, VALUE, word(3));
-        let four = on!(log4, U256::MAX, word(0), KEY, VALUE, word(3), word(4));
+        let three = on_range!(log3, 0, 0, [KEY, VALUE, word(3)]);
+        let four = on_range!(log4, u64::MAX, 0, [KEY, VALUE, word(3), word(4)]);
         [
             (on!(sstore, KEY, VALUE), 20_000, 22_100, Asked::Sstore(ADDRESS, KEY, VALUE)),
             (on!(tstore, KEY, VALUE), 0, 0, Asked::Tstore(ADDRESS, KEY, VALUE)),
-            (on!(log0, word(0), word(2)), 19, 19, Asked::Log(ADDRESS, vec![], vec![0, 0])),
-            (on!(log2, word(0), word(0), KEY, VALUE), 0, 0, Asked::Log(ADDRESS, vec![KEY, VALUE], vec![])),
+            (on_range!(log0, 0, 2), 19, 19, Asked::Log(ADDRESS, vec![], vec![0, 0])),
+            (on_range!(log2, 0, 0, [KEY, VALUE]), 0, 0, Asked::Log(ADDRESS, vec![KEY, VALUE], vec![])),
             (three, 0, 0, Asked::Log(ADDRESS, vec![KEY, VALUE, word(3)], vec![])),
             (four, 0, 0, Asked::Log(ADDRESS, vec![KEY, VALUE, word(3), word(4)], vec![])),
             (on!(selfdestruct, ACCOUNT_WORD), 0, 2600, Asked::Selfdestruct(ADDRESS, ACCOUNT)),
@@ -1380,7 +1428,7 @@ pub(crate) mod tests {
             grow_memory(ctx, 1000, 64);
             bytes(&mut ctx.memory)[30..34].copy_from_slice(b"data");
             // The second word was paid for already.
-            assert_eq!(log1(ctx, 1000, &mut [word(30), word(4), word(9)]), 1000 - 32);
+            assert_eq!(log1(ctx, 1000, 30, 4, &mut [word(9)]), 1000 - 32);
             assert_eq!(ctx.host.asked, [Asked::Log(ADDRESS, vec![word(9)], b"data".to_vec())]);
         });
     }
@@ -1416,7 +1464,7 @@ pub(crate) mod tests {
         let growing = 3 * 65 + 65 * 65 / 512;
         let calls: [(Call, u64); 2] = [
             (on!(extcodecopy, ACCOUNT_WORD, word(0), word(0), word(LEN)), 3 * 65 + 100 + growing),
-            (on!(log0, word(0), word(LEN)), 8 * LEN + growing),
+            (on_range!(log0, 0, LEN), 8 * LEN + growing),
         ];
         for (call, cost) in calls {
             for (gas, status) in [(cost - 1, Status::OutOfGas), (cost, Status::OutOfMemory)] {
@@ -1433,7 +1481,7 @@ pub(crate) mod tests {
         for h in [word(u64::MAX), U256::from(1u128 << 64), U256::MAX] {
             for (a, b) in [(h, word(1)), (word(0), h)] {
                 with_ctx(|ctx| {
-                    log0(ctx, u64::MAX, &mut [a, b]);
+                    log0(ctx, u64::MAX, saturated(&a), saturated(&b));
                     assert_eq!((ctx.status, ctx.host.asked.len()), (Status::OutOfGas, 0));
                 });
                 with_ctx(|ctx| {
@@ -1583,11 +1631,13 @@ pub(crate) mod tests {
                 with_ctx(|ctx| {
                     grow_memory(ctx, GAS, 64);
                     bytes(&mut ctx.memory).fill(9);
-                    (ctx.host.result, ctx.refund, ctx.returndata) = (result.clone(), 7, b"old".to_vec());
+                    (ctx.host.result, ctx.refund) = (result.clone(), 7);
+                    ctx.set_returndata(b"old".to_vec());
                     let mut a = [NONE, ACCOUNT_WORD, NONE, NONE, word(2), word(len)];
                     let gas = staticcall(ctx, 1000, &mut a);
                     assert_eq!((gas, a[0]), (900 + result.gas_left, U256::from(succeeded)));
                     assert_eq!((ctx.refund, &ctx.returndata), (refund, &result.output));
+                    assert_eq!(ctx.returndata_len, ctx.returndata.len());
                     let mut expected = [9; 64];
                     let written = result.output.len().min(len as usize);
                     expected[2..][..written].copy_from_slice(&result.output[..written]);
@@ -1674,7 +1724,8 @@ pub(crate) mod tests {
     fn creations_take_back_what_the_init_code_left() {
         for (result, succeeded, refund) in endings() {
             with_ctx(|ctx| {
-                (ctx.host.result, ctx.refund, ctx.returndata) = (result.clone(), 7, b"old".to_vec());
+                (ctx.host.result, ctx.refund) = (result.clone(), 7);
+                ctx.set_returndata(b"old".to_vec());
                 // Even if the host names an address after a failure.
                 ctx.host.created = Some(ACCOUNT);
                 let mut a = [NONE; 3];
@@ -1682,6 +1733,7 @@ pub(crate) mod tests {
                 assert_eq!(a[0], if succeeded { ACCOUNT_WORD << 96 >> 96 } else { NONE });
                 let returndata = if succeeded { &[][..] } else { &result.output };
                 assert_eq!((ctx.refund, &ctx.returndata[..]), (refund, returndata));
+                assert_eq!(ctx.returndata_len, ctx.returndata.len());
             });
         }
     }

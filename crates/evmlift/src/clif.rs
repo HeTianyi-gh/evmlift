@@ -387,6 +387,13 @@ pub fn emit_u256_load_evm_address(b: Builder, pointer: Value) -> Word {
     [low, middle, high, zero]
 }
 
+/// `x`, or the highest `u64` if it is beyond that.
+pub fn emit_u64_saturating(b: Builder, x: Word) -> Value {
+    let above = emit_any_bit(b, &x[1..]);
+    let highest = b.ins().iconst(I64, -1);
+    b.ins().select(above, highest, x[0])
+}
+
 /// Not zero if `offset` is at least 2^63, which is beyond the end of any memory. Below that, adding a length does not
 /// wrap around.
 pub fn emit_is_far(b: Builder, offset: Word) -> Value {
