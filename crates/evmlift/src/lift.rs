@@ -7,7 +7,8 @@
 
 use crate::Options;
 use crate::opcode::{self, OpInfo, Spec};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 pub const MAX_SHAPES_PER_BLOCK: usize = 64;
@@ -176,12 +177,6 @@ pub struct LiftedFn {
     pub copies: Vec<Copy>,
 }
 
-impl LiftedFn {
-    fn returns(&self) -> bool {
-        self.copies.iter().any(|c| matches!(c.exit, Exit::Jump(Edge::Return | Edge::TailCall { .. })))
-    }
-}
-
 /// Why the verifier rejects a contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Issue {
@@ -235,7 +230,7 @@ impl Lifted {
 struct Funcs {
     info: Vec<FunctionInfo>,
     by_entry: HashMap<u32, usize>,
-    returns: Vec<bool>,
+    returns: Vec<Cell<bool>>,
 }
 
 pub fn lift(
@@ -248,34 +243,48 @@ pub fn lift(
     let by_pc: BTreeMap<u32, FunctionInfo> = functions.iter().map(|f| (f.entry, f.clone())).collect();
     let info: Vec<FunctionInfo> = by_pc.into_values().collect();
     let by_entry = info.iter().enumerate().map(|(i, f)| (f.entry, i)).collect();
-    let mut funcs = Funcs { returns: vec![false; info.len()], info, by_entry };
+    let funcs = Funcs { returns: vec![Cell::new(false); info.len()], info, by_entry };
 
     // Least fixpoint of "can return", so that functions that only ever call each other do not. A function with issues
     // counts as not returning. If it still has them at the end, the contract is refused.
-    loop {
-        let mut changed = false;
-        let mut slots_left = options.max_tracked_evm_stack_slots;
-        for f in 0..funcs.info.len() {
-            if funcs.returns[f] {
-                continue;
-            }
-            if Analysis::run(&code, &funcs, Some(f), options.spec, &mut slots_left).is_ok_and(|l| l.returns()) {
-                funcs.returns[f] = true;
-                changed = true;
-            }
+    //
+    // What is found stays true when more functions are known to return. So an analysis goes on where a call of such a
+    // function ended it, because starting again each time could take minutes for hostile code.
+    let slots_left = Cell::new(options.max_tracked_evm_stack_slots);
+    let new = |f| Analysis::new(&code, &funcs, Some(f), options.spec, &slots_left);
+    let mut analyses: Vec<Analysis> = (0..funcs.info.len()).map(new).collect();
+    // Indexed by callee: the function and the copy that end with the call.
+    let mut calls: Vec<Vec<(usize, usize)>> = vec![Vec::new(); analyses.len()];
+    // Round by round, and in the order of their entries within a round.
+    let mut work: BTreeSet<(usize, usize)> = (0..analyses.len()).map(|f| (0, f)).collect();
+    while let Some((round, f)) = work.pop_first() {
+        let a = &mut analyses[f];
+        a.run();
+        for (callee, c) in std::mem::take(&mut a.diverges) {
+            calls[callee].push((f, c));
         }
-        if !changed {
-            break;
+        if a.returns && a.issues.is_empty() {
+            funcs.returns[f].set(true);
+            for (caller, c) in std::mem::take(&mut calls[f]) {
+                if !funcs.returns[caller].get() {
+                    analyses[caller].work.push(c);
+                    work.insert((round + (caller <= f) as usize, caller));
+                }
+            }
         }
     }
+    drop(analyses);
 
     // The dispatcher goes first, so function `f` of `funcs` is `f + 1` in edges.
     let (mut fns, mut issues) = (Vec::new(), Issues::new());
-    let mut slots_left = options.max_tracked_evm_stack_slots;
+    slots_left.set(options.max_tracked_evm_stack_slots);
     for current_function in std::iter::once(None).chain((0..funcs.info.len()).map(Some)) {
-        match Analysis::run(&code, &funcs, current_function, options.spec, &mut slots_left) {
-            Ok(f) => fns.push(f),
-            Err(found) => found.into_iter().for_each(|(kind, details)| issues.entry(kind).or_default().extend(details)),
+        let mut a = Analysis::new(&code, &funcs, current_function, options.spec, &slots_left);
+        a.run();
+        if a.issues.is_empty() {
+            fns.push(a.finish());
+        } else {
+            a.issues.into_iter().for_each(|(kind, details)| issues.entry(kind).or_default().extend(details));
         }
     }
     if !issues.is_empty() {
@@ -334,24 +343,27 @@ struct Analysis<'a> {
     spec: Spec,
     copies: Vec<Copy>,
     /// What is left of `Options::max_tracked_evm_stack_slots`.
-    slots_left: &'a mut usize,
+    slots_left: &'a Cell<usize>,
     index: HashMap<(u32, Shape), usize>,
     shapes: HashMap<u32, usize>,
     /// Blocks reported for having too many shapes.
     blew: HashSet<u32>,
     work: Vec<usize>,
+    /// Calls of functions that are not known to return: the callee, and the copy that ends with the call.
+    diverges: Vec<(usize, usize)>,
+    returns: bool,
     touches_return_address: bool,
     issues: Issues,
 }
 
 impl<'a> Analysis<'a> {
-    fn run(
+    fn new(
         code: &'a Code,
         funcs: &'a Funcs,
         current_function: Option<usize>,
         spec: Spec,
-        slots_left: &'a mut usize,
-    ) -> Result<LiftedFn, Issues> {
+        slots_left: &'a Cell<usize>,
+    ) -> Analysis<'a> {
         let mut a = Analysis {
             code,
             funcs,
@@ -363,17 +375,27 @@ impl<'a> Analysis<'a> {
             shapes: HashMap::new(),
             blew: HashSet::new(),
             work: Vec::new(),
+            diverges: Vec::new(),
+            returns: false,
             touches_return_address: false,
             issues: Issues::new(),
         };
         a.enter_function();
-        while let Some(c) = a.work.pop() {
-            a.visit(c);
+        a
+    }
+
+    fn run(&mut self) {
+        while let Some(c) = self.work.pop() {
+            self.visit(c);
         }
-        if !a.issues.is_empty() {
-            return Err(a.issues);
+    }
+
+    fn finish(self) -> LiftedFn {
+        LiftedFn {
+            info: self.info().cloned(),
+            touches_return_address: self.touches_return_address,
+            copies: self.copies,
         }
-        Ok(LiftedFn { info: a.info().cloned(), touches_return_address: a.touches_return_address, copies: a.copies })
     }
 
     fn info(&self) -> Option<&FunctionInfo> {
@@ -410,14 +432,14 @@ impl<'a> Analysis<'a> {
             return None;
         }
         let slots = st.len() + 1;
-        if slots > *self.slots_left {
+        if slots > self.slots_left.get() {
             if !self.issues.contains_key(&Issue::TooManyEvmStackSlots) {
                 self.issue(Issue::TooManyEvmStackSlots, format!("@{pc}"));
             }
             return None;
         }
         *n += 1;
-        *self.slots_left -= slots;
+        self.slots_left.set(self.slots_left.get() - slots);
         let c = self.copies.len();
         self.copies.push(Copy { block: pc, entry: st.to_vec(), insns: 0..0, exit: Exit::Halt, evm_memory_end: 0 });
         self.index.insert(key, c);
@@ -496,6 +518,12 @@ impl<'a> Analysis<'a> {
                 break self.enter(next.pc, &st).map_or(Exit::Halt, |c| Exit::Jump(Edge::Copy(c)));
             }
         };
+        match exit {
+            // Callees are numbered as in `Lifted::fns`.
+            Exit::Jump(Edge::Diverge { callee, .. }) => self.diverges.push((callee - 1, c)),
+            Exit::Jump(Edge::Return | Edge::TailCall { .. }) => self.returns = true,
+            _ => {}
+        }
         self.copies[c].insns = first..k;
         self.copies[c].exit = exit;
         self.copies[c].evm_memory_end = evm_memory_end;
@@ -541,7 +569,7 @@ impl<'a> Analysis<'a> {
                 if let Some(f) = callee {
                     let FunctionInfo { name, params, rets: r, .. } = &funcs.info[f];
                     let (p, r) = (*params as usize, *r as usize);
-                    if !funcs.returns[f] && st.len() >= p {
+                    if !funcs.returns[f].get() && st.len() >= p {
                         let args = st.len() - p;
                         if st[args..].contains(&AV::Ret) {
                             self.issue(Issue::ReturnAddressAsArgument, format!("pc={pc} callee={name}"));
@@ -801,6 +829,26 @@ pub(crate) mod tests {
              g: JUMP"
         );
         refused(&src, &[("f", 0, 0), ("g", 0, 0)], &[TooManyShapes]);
+    }
+
+    #[test]
+    fn a_chain_of_calls_next_to_long_functions() {
+        // Of f0 to f2000, each returns if the next one does. None of the 100 g returns, and each has 60 copies of a
+        // long block. Analysing them again for every link of the chain would take minutes.
+        let chain: String = (0..2000).map(|i| format!("f{i}: @f{} JUMP ", i + 1)).collect();
+        let g: String = (0..100).map(|i| format!("g{i}: @ways JUMP ")).collect();
+        let ways: String = (0..60).map(|i| format!("0x00 CALLDATALOAD @w{i} JUMPI ")).collect();
+        let shapes: String = (0..60).map(|i| format!("w{i}: @w{i} @long JUMP ")).collect();
+        let long = "CALLER POP ".repeat(1000);
+        let src =
+            format!("@back @f0 JUMP back: STOP {chain} f2000: JUMP {g} ways: {ways} STOP {shapes} long: {long} STOP");
+        let (code, labels) = asm(&src);
+        let f = (0..=2000).map(|i| format!("f{i}"));
+        let functions: Vec<_> =
+            f.chain((0..100).map(|i| format!("g{i}"))).map(|name| function(&labels, &name, 0, 0)).collect();
+        let l = lift(&code, &functions, &[], &Options::default()).unwrap();
+        assert!(matches!(l.fns[0].copies[0].exit, Exit::Jump(Edge::Call { callee: 1, .. })));
+        assert_eq!(l.fns[2002..].iter().flat_map(|g| &g.copies).filter(|c| c.insns.len() > 2000).count(), 100 * 60);
     }
 
     #[test]
