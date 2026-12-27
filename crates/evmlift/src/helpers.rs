@@ -89,7 +89,14 @@ pub struct Ctx<'a, H> {
     pub output: Range<usize>,
     /// How much native stack must be free when a function checks it. `NativeCode::run` sets it.
     pub required_native_stack: usize,
+    /// Where generated code puts operands for helpers. `NativeCode::run` sets it. Outside `Ctx`, because helpers
+    /// take references to both.
+    pub operands: *mut Operands,
 }
+
+/// 7 words for the operands of `CALL`, which has the most. Generated code stores them by 16 bytes.
+#[repr(align(16))]
+pub struct Operands(pub [U256; 7]);
 
 impl<'a, H> Ctx<'a, H> {
     pub fn new(
@@ -117,6 +124,7 @@ impl<'a, H> Ctx<'a, H> {
             returndata_len: 0,
             output: 0..0,
             required_native_stack: 0,
+            operands: std::ptr::null_mut(),
         }
     }
 

@@ -6,7 +6,7 @@ use crate::analysis::{
     CallGraph, EVM_STACK_LIMIT, GasSegment, Maxima, always_fails, evm_memory_at_entry, fold, gas_segments, limbs,
 };
 use crate::clif::{self, Word};
-use crate::helpers::{self, Ctx, Helper, Purpose, Status};
+use crate::helpers::{self, Ctx, Helper, Operands, Purpose, Status};
 use crate::host::{Env, Host};
 use crate::lift::{AV, Copy, Edge, Exit, Insn, Lifted, LiftedFn, Limbs, small};
 use crate::native_stack::native_stack_left;
@@ -26,7 +26,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, ModuleError, ModuleReloc, default_libcall_names};
 use ruint::aliases::U256;
 use std::collections::HashMap;
-use std::mem::{ManuallyDrop, offset_of};
+use std::mem::{ManuallyDrop, MaybeUninit, offset_of};
 use std::sync::{Arc, OnceLock};
 
 pub struct NativeCode<H> {
@@ -47,6 +47,9 @@ impl<H> NativeCode<H> {
     pub fn run(&self, ctx: &mut Ctx<H>, gas: u64) -> u64 {
         assert!(ctx.deploy_values.len() >= self.deploy_values, "a deploy-time value is missing");
         ctx.required_native_stack = self.required_native_stack;
+        // Not in the native frames of generated code, so that what it spills stays within reach of short instructions.
+        let mut operands = MaybeUninit::uninit();
+        ctx.operands = operands.as_mut_ptr();
         if native_stack_left() < self.required_native_stack {
             ctx.status = Status::InternalError;
             return 0;
@@ -901,7 +904,7 @@ impl<'a, 'b> Generator<'a, 'b> {
     }
 
     fn call_division_helper(&mut self, instruction: Instruction, x: Word, y: Word) -> Word {
-        let address = self.scratch(2);
+        let address = self.operands(2);
         self.store_words(address, &[x, y]);
         self.call_helper(instruction, &[address]);
         self.load_word(address, 0)
@@ -922,7 +925,7 @@ impl<'a, 'b> Generator<'a, 'b> {
             arguments.push(clif::emit_u64_saturating(&mut self.b, operand));
         }
         let operands: Vec<Word> = (numbers..info.inputs as usize).map(|_| self.pop_word()).collect();
-        let pointer = (words > 0).then(|| self.scratch(words));
+        let pointer = (words > 0).then(|| self.operands(words));
         match pointer {
             Some(pointer) if takes_ctx => self.store_words_in_pairs(pointer, &operands),
             Some(pointer) => self.store_words(pointer, &operands),
@@ -1067,7 +1070,7 @@ impl<'a, 'b> Generator<'a, 'b> {
         self.b.ins().jump(next, &word.map(Into::into));
 
         self.b.switch_to_block(past_input);
-        let address = self.scratch(1);
+        let address = self.operands(1);
         self.store_words(address, &[offset]);
         self.call_helper(Instruction::CALLDATALOAD, &[address]);
         let word = self.load_word(address, 0);
@@ -1140,11 +1143,17 @@ impl<'a, 'b> Generator<'a, 'b> {
 
     /// Only valid until the next call of this function, because all callers share one native stack slot.
     fn scratch(&mut self, words: usize) -> Value {
-        let new = || ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 0, 4); // for `store_words_in_pairs`
+        let new = || ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 0, 3);
         let slot = *self.scratch_slot.get_or_insert_with(|| self.b.create_sized_stack_slot(new()));
         let size = &mut self.b.func.sized_stack_slots[slot].size;
         *size = (*size).max(32 * words as u32);
         self.b.ins().stack_addr(I64, slot, 0)
+    }
+
+    /// Where to put this many operands for a helper, which returns its result there too. Any call may overwrite it.
+    fn operands(&mut self, words: usize) -> Value {
+        assert!(32 * words <= size_of::<Operands>());
+        self.load_from_ctx(offset_of!(Ctx<()>, operands))
     }
 
     /// The limbs above these are zero.
