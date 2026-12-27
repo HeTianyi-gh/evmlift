@@ -93,7 +93,8 @@ static. Deploy-time values are treated as unknown data, so acceptance holds for 
 **Values.** A u256 is four `i64` limbs. Limbs known to be zero on every path are not passed between blocks and
 functions. `DUP`, `SWAP` and `POP` generate no code. Simple arithmetic, comparisons, bit operations and shifts are
 inline. Dividing a product by one of its factors, as solc does to detect overflow, and dividing by a constant are inline
-while the operands are small enough. Other divisions, `EXP`, keccak and the like are runtime helpers.
+while the operands are small enough. Other divisions, `EXP`, keccak and the like are runtime helpers. Each thread
+remembers its latest keccak results, because contracts hash the same words over and over.
 
 **Functions.** Each Solidity function becomes a Cranelift function with the `Tail` calling convention. Calls and
 returns are native. When `RETURN`, `REVERT` or a halt ends the contract inside an internal function, that function
@@ -242,8 +243,10 @@ crash, hang or exhaust the host.
 - **Host panics** pass through native code as through Rust code. The compiled contract stays usable.
 - **Termination:** every loop costs gas.
 - **Isolation:** code pages are never writable and executable at once, and generated code has no global state. The one
-  exception is the optional pool of huge pages, which contracts share: while a contract is added to a page, that page is
-  writable and executable, so a stray write in the process could change code that is running.
+  exception to the rule for code pages is the optional pool of huge pages, which contracts share: while a contract is
+  added to a page, that page is writable and executable, so a stray write in the process could change code that is
+  running. A thread remembers keccak results by a hash of the input with a random key, so that in practice no contract
+  can find two inputs that are taken for the same: one execution can change how long another takes, but not its result.
 
 ## Open questions
 
