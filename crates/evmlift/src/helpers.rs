@@ -10,10 +10,10 @@ use crate::host::{Address, CallKind, CallRequest, CallResult, CreateRequest, Env
 use crate::memory::CallMemory;
 use crate::native_stack::native_stack_left;
 use crate::opcode::Instruction;
+use keccak::Keccak;
 use ruint::aliases::U256;
 use std::marker::PhantomData;
 use std::ops::{Deref, Range};
-use tiny_keccak::{Hasher, Keccak};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
@@ -292,10 +292,35 @@ fn copy(memory: &mut CallMemory, gas: &mut u64, source: &[u8], [to, from, len]: 
     Ok(())
 }
 
+/// Keccak-256. The input goes straight into the state, not through a hasher's buffer, which takes a noticeable share of
+/// the time for the one or two words that contracts usually hash.
 pub fn keccak(bytes: &[u8]) -> [u8; 32] {
-    let (mut hasher, mut hash) = (Keccak::v256(), [0; 32]);
-    hasher.update(bytes);
-    hasher.finalize(&mut hash);
+    /// In bytes. The rest of the state never meets the input.
+    const RATE: usize = 136;
+    fn add(state: &mut [u64; 25], lanes: &[[u8; 8]]) {
+        for (lane, bytes) in state.iter_mut().zip(lanes) {
+            *lane ^= u64::from_le_bytes(*bytes);
+        }
+    }
+
+    let mut state = [0; 25];
+    Keccak::new().with_f1600(|permute| {
+        let (blocks, end) = bytes.as_chunks::<RATE>();
+        for block in blocks {
+            add(&mut state, block.as_chunks().0);
+            permute(&mut state);
+        }
+        let (lanes, rest) = end.as_chunks();
+        add(&mut state, lanes);
+        let padded = rest.iter().rfold(1, |lane, byte| lane << 8 | u64::from(*byte));
+        state[lanes.len()] ^= padded;
+        state[RATE / 8 - 1] ^= 1 << 63;
+        permute(&mut state);
+    });
+    let mut hash = [0; 32];
+    for (bytes, lane) in hash.as_chunks_mut().0.iter_mut().zip(state) {
+        *bytes = lane.to_le_bytes();
+    }
     hash
 }
 
@@ -1026,6 +1051,15 @@ pub(crate) mod tests {
             output(ctx, GAS, &mut [U256::MAX, word(0)]);
             assert_eq!((ctx.output.clone(), ctx.status), (0..0, Status::Running));
         });
+    }
+
+    #[test]
+    fn hashes_inputs_of_any_length() {
+        // Up to two whole blocks: a block has 136 bytes.
+        let input: Vec<u8> = (0..=272).map(|i| i as u8).collect();
+        for len in 0..=input.len() {
+            assert_eq!(keccak(&input[..len]), revm::primitives::keccak256(&input[..len]).0, "{len}");
+        }
     }
 
     #[test]

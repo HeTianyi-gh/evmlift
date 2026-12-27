@@ -1502,12 +1502,12 @@ dependencies = [
  "cranelift-jit",
  "cranelift-module",
  "cranelift-native",
+ "keccak",
  "libc",
  "revm",
  "ruint",
  "serde",
  "serde_json",
- "tiny-keccak",
  "wasmtime-internal-jit-icache-coherence",
 ]
 
