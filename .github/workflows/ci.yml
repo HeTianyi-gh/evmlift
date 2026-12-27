@@ -41,7 +41,8 @@ jobs:
       - name: Unit tests
         run: cargo test --locked --workspace --lib --bins
       - name: Integration tests
-        run: cargo test --locked --workspace --test '*'
+        # Compiling every recipe takes minutes in a debug build.
+        run: cargo test --locked --release --workspace --test '*'
 
   benchmark:
     name: benchmark, ${{ matrix.arch }}
@@ -70,5 +71,10 @@ jobs:
         run: taskset -c 1 target/release/evmlift-bench bench --recipes corpus/recipes --runs 20 $BATCH | tee after.txt
       - name: Report
         run: |
-          { echo "## Benchmark on ${{ matrix.arch }}"; python3 tools/bench_report.py ../before/before.txt after.txt; } \
-            | tee -a "$GITHUB_STEP_SUMMARY"
+          {
+            echo "## Benchmark on ${{ matrix.arch }}"
+            # GitHub does not always provide the same one, so only results from the same CPU can be compared.
+            echo "CPU: $(lscpu | sed -n 's/^Model name: *//p')"
+            echo
+            python3 tools/bench_report.py ../before/before.txt after.txt
+          } | tee -a "$GITHUB_STEP_SUMMARY"
