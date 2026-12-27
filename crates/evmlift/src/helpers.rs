@@ -7,6 +7,7 @@
 //!
 //! The host may panic: "C-unwind" lets a panic pass through.
 
+use crate::hash_cache::cached_keccak;
 use crate::host::{Address, CallKind, CallRequest, CallResult, CreateRequest, Env, Frame, Host, Outcome, Stored};
 use crate::memory::CallMemory;
 use crate::native_stack::native_stack_left;
@@ -463,7 +464,7 @@ helpers! {
     fn keccak256(ctx, gas, [offset, len], a: 1) {
         charge(gas, 6 * words(len))?;
         let data = operand(&mut ctx.memory, gas, offset, len)?;
-        a[0] = U256::from_be_bytes(keccak(&bytes(&mut ctx.memory)[data]));
+        a[0] = U256::from_be_bytes(cached_keccak(&bytes(&mut ctx.memory)[data]));
         Ok(())
     }
 

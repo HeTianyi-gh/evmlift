@@ -17,6 +17,7 @@ pub mod clif;
 mod code_pool;
 #[doc(hidden)]
 pub mod codegen;
+mod hash_cache;
 #[doc(hidden)]
 pub mod helpers;
 pub mod host;
