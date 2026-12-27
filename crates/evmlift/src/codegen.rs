@@ -11,15 +11,17 @@ use crate::native_stack::native_stack_left;
 use crate::opcode::{self, Instruction, OpInfo};
 use crate::unwind::{self, UnwindTable};
 use cranelift_codegen::CompiledCode;
+use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{self, AbiParam, Block, InstBuilder, MemFlagsData, Signature, StackSlot, Value, types::*};
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{FuncId, Linkage, Module, ModuleError, default_libcall_names};
+use cranelift_module::{FuncId, Linkage, Module, ModuleError, ModuleReloc, default_libcall_names};
 use std::collections::HashMap;
 use std::mem::{ManuallyDrop, offset_of};
+use std::sync::{Arc, OnceLock};
 
 pub struct NativeCode<H> {
     entry: extern "C-unwind" fn(&mut Ctx<H>, u64) -> u64,
@@ -81,12 +83,16 @@ pub fn compile_and_inspect<H: Host>(
     }
     let isa = cranelift_native::builder()?.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())?;
     let mut jit = JITBuilder::with_isa(isa, default_libcall_names());
+    let code_size = Arc::new(OnceLock::new());
+    if let Some(pool) = &options.code_pool {
+        jit.memory_provider(Box::new(pool.memory(code_size.clone())));
+    }
     let helpers = helpers::table::<H>();
     for h in &helpers {
         jit.symbol(format!("{:?}", h.purpose), h.address);
     }
     let mut module = OwnedModule(ManuallyDrop::new(JITModule::new(jit)));
-    let defined = define_functions(lifted, helpers, &mut module.0, inspect).map_err(|e| format!("{e:?}"))?;
+    let defined = define_functions(lifted, helpers, &mut module.0, &code_size, inspect).map_err(|e| format!("{e:?}"))?;
     // SAFETY: `NativeCode` drops the tables before the module.
     let unwind_tables = defined.unwinding.into_iter().map(|d| unsafe { UnwindTable::register(&module.0, d) });
     let unwind_tables = unwind_tables.collect::<Result<_, _>>().map_err(|e| format!("{e:?}"))?;
@@ -112,6 +118,7 @@ fn define_functions(
     lifted: &Lifted,
     helpers: Vec<Helper>,
     module: &mut JITModule,
+    code_size: &OnceLock<usize>,
     mut inspect: impl FnMut(&ir::Function),
 ) -> Result<Defined, ModuleError> {
     let graph = CallGraph::new(lifted);
@@ -135,6 +142,7 @@ fn define_functions(
     }
     let mut context = module.make_context();
     let mut builder = FunctionBuilderContext::new();
+    let mut code = Vec::new();
     let mut unwinding = Vec::new();
     let mut native_frames = vec![0; lifted.fns.len()];
     for f in (0..lifted.fns.len()).filter(|&f| graph.reachable[f]) {
@@ -142,12 +150,24 @@ fn define_functions(
         context.func.signature = module.declarations().get_function_decl(id).signature.clone();
         let b = FunctionBuilder::new(&mut context.func, &mut builder);
         Generator::generate(lifted, &graph, &callees, f, module, b);
-        module.define_function(id, &mut context)?;
+        context.compile(module.isa(), &mut Default::default())?;
         inspect(&context.func);
         let compiled = context.compiled_code().unwrap();
+        let relocations = compiled.buffer.relocs().iter().map(|r| ModuleReloc::from_mach_reloc(r, &context.func, id));
+        code.push((id, compiled.buffer.min_alignment as u64, compiled.code_buffer().to_vec(), relocations.collect()));
         native_frames[f] = native_frame(compiled, &context.func);
         unwinding.push(unwind::Definition::new(module, id, compiled)?);
         module.clear_context(&mut context);
+    }
+    // Only now, so that a `CodePool` knows the size, and is writable for a short time only.
+    // For each call that is relative, cranelift-jit adds 16 bytes, in case that the callee is too far away.
+    let size = code.iter().fold(0usize, |end, (_, align, bytes, relocations): &(_, u64, Vec<u8>, Vec<ModuleReloc>)| {
+        let relative = relocations.iter().filter(|r| r.kind != Reloc::Abs8).count();
+        end.next_multiple_of(*align as usize) + bytes.len() + 16 * relative
+    });
+    code_size.set(size).unwrap();
+    for (id, align, bytes, relocations) in &code {
+        module.define_function_bytes(*id, *align, bytes, relocations)?;
     }
     module.finalize_definitions()?;
     let native_stack = graph.native_stack_before_check(&native_frames);

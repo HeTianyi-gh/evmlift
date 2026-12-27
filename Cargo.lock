@@ -1508,6 +1508,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tiny-keccak",
+ "wasmtime-internal-jit-icache-coherence",
 ]
 
 [[package]]

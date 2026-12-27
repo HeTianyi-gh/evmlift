@@ -237,7 +237,9 @@ crash, hang or exhaust the host.
   checks it again on entry. Without enough, the execution aborts with `InternalError`.
 - **Host panics** pass through native code as through Rust code. The compiled contract stays usable.
 - **Termination:** every loop costs gas.
-- **Isolation:** code pages are never writable and executable at once, and generated code has no global state.
+- **Isolation:** code pages are never writable and executable at once, and generated code has no global state. The one
+  exception is the optional pool of huge pages, which contracts share: while a contract is added to a page, that page is
+  writable and executable, so a stray write in the process could change code that is running.
 
 ## Open questions
 

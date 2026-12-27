@@ -14,6 +14,7 @@ mod test_utils;
 pub mod analysis;
 #[doc(hidden)]
 pub mod clif;
+mod code_pool;
 #[doc(hidden)]
 pub mod codegen;
 #[doc(hidden)]
@@ -34,6 +35,7 @@ mod unwind;
 #[doc(hidden)]
 pub mod validate;
 
+pub use code_pool::CodePool;
 pub use cranelift_codegen::settings::OptLevel;
 pub use lift::{DeployValue, FunctionInfo, Issue, Issues};
 pub use memory::EvmMemory;
@@ -55,6 +57,9 @@ pub struct Options {
     /// helpers need up to 40 KiB in a debug build, and 3 KiB when optimized. An execution without that much ends with
     /// `InternalError`.
     pub host_native_stack: usize,
+    /// Where to put the code. Without a pool, each contract gets memory of its own, in normal pages. If the pool is
+    /// full, or the contract larger than a huge page, compiling fails with `Error::Codegen`.
+    pub code_pool: Option<CodePool>,
 }
 
 impl Default for Options {
@@ -65,6 +70,7 @@ impl Default for Options {
             max_tracked_evm_stack_slots: 65536,
             opt_level: OptLevel::Speed,
             host_native_stack: 256 << 10,
+            code_pool: None,
         }
     }
 }
