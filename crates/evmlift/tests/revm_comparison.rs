@@ -119,6 +119,37 @@ impl Writer<'_> {
         self.height += 1;
     }
 
+    /// Puts a word on top that fits few limbs, made from the topmost one. What native code knows about the size of
+    /// words only matters for such words, and random ones are rarely small.
+    fn narrow(&mut self) {
+        let bits = self.random.pick(&[1, 8, 32, 63, 64, 65, 128, 160, 192]);
+        if self.random.one_in(3) {
+            self.write(&format!("0x{:x} SHR", 256 - bits));
+        } else {
+            self.write(&format!("0x{:x} AND", U256::MAX >> (256 - bits)));
+        }
+    }
+
+    /// Replaces the two topmost words by one that depends on both, and stays small if they are.
+    fn combine(&mut self) {
+        let instruction = self.random.pick(&["ADD", "MUL", "SUB", "DIV", "MOD", "AND", "OR", "XOR", "LT", "GT", "EQ"]);
+        self.narrow();
+        self.write("SWAP1");
+        self.narrow();
+        self.write(instruction);
+        self.height -= 1;
+    }
+
+    /// A condition whose outcome tells something about words that stay on the EVM stack.
+    fn compare(&mut self) {
+        let instruction = self.random.pick(&["LT", "GT", "EQ", "SUB", "XOR", "AND", "OR"]);
+        self.write(&format!("DUP2 DUP2 {instruction}"));
+        for _ in 0..self.random.below(3) {
+            self.write("ISZERO");
+        }
+        self.height += 1;
+    }
+
     /// Leaves `height` slots with data, so that two ways to a block agree.
     fn adjust_height(&mut self, height: usize) {
         while self.height > height {
@@ -242,7 +273,19 @@ impl Writer<'_> {
         self.height += 1;
     }
 
+    /// Ends with the topmost words as output, so that an error in one of them shows.
+    fn return_words(&mut self) {
+        let words = self.height.min(8);
+        for i in 0..words {
+            self.write(&format!("0x{:x} MSTORE", 32 * i));
+        }
+        self.write(&format!("0x{:x} 0x0 RETURN", 32 * words));
+    }
+
     fn end_contract(&mut self) {
+        if self.random.one_in(2) {
+            return self.return_words();
+        }
         let len = self.random.below(70);
         match self.random.below(17) {
             0 => self.write("INVALID"),
@@ -264,6 +307,12 @@ impl Writer<'_> {
     /// `current` is the function that the statements are in. `depth` counts the branches and loops around them.
     fn statements(&mut self, n: usize, current: Option<usize>, depth: usize) {
         for _ in 0..n {
+            if self.height > 0 && self.random.one_in(4) {
+                self.narrow();
+            }
+            if self.height > 1 && self.random.one_in(8) {
+                self.combine();
+            }
             match self.random.below(if depth < 3 { 32 } else { 25 }) {
                 0..3 => self.push_word(),
                 3 | 4 if self.height > 0 => {
@@ -333,6 +382,9 @@ impl Writer<'_> {
 
     fn branch(&mut self, current: Option<usize>, depth: usize) {
         let (other, join) = (self.label(), self.label());
+        if self.height > 1 && self.random.one_in(2) {
+            self.compare();
+        }
         self.write(&format!("@{other} JUMPI"));
         self.height -= 1;
         let before = self.height;

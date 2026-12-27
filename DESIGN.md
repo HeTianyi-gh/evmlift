@@ -90,8 +90,9 @@ static. Deploy-time values are treated as unknown data, so acceptance holds for 
 
 ## Lowering
 
-**Values.** A u256 is four `i64` limbs. `DUP`, `SWAP` and `POP` generate no code. Simple arithmetic, comparisons, bit
-operations and shifts are inline; division, `EXP`, keccak and the like are runtime helpers.
+**Values.** A u256 is four `i64` limbs. Limbs known to be zero on every path are not passed between blocks and
+functions. `DUP`, `SWAP` and `POP` generate no code. Simple arithmetic, comparisons, bit operations and shifts are
+inline; division, `EXP`, keccak and the like are runtime helpers.
 
 **Functions.** Each Solidity function becomes a Cranelift function with the `Tail` calling convention. Calls and
 returns are native. When `RETURN`, `REVERT` or a halt ends the contract inside an internal function, that function
@@ -246,5 +247,4 @@ crash, hang or exhaust the host.
 ## Open questions
 
 Decided by benchmark:
-- whether narrowing limbs known to be zero pays off;
 - whether `specialize` is worth building.

@@ -2,7 +2,7 @@
 //! on becomes a block parameter.
 
 use crate::Options;
-use crate::analysis::{CallGraph, EVM_STACK_LIMIT, GasSegment, evm_memory_at_entry, gas_segments};
+use crate::analysis::{CallGraph, EVM_STACK_LIMIT, GasSegment, Maxima, evm_memory_at_entry, fold, gas_segments, limbs};
 use crate::clif::{self, Word};
 use crate::helpers::{self, Ctx, Helper, Purpose, Status};
 use crate::host::{Env, Host};
@@ -22,6 +22,7 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, ModuleError, ModuleReloc, default_libcall_names};
+use ruint::aliases::U256;
 use std::collections::HashMap;
 use std::mem::{ManuallyDrop, offset_of};
 use std::sync::{Arc, OnceLock};
@@ -126,6 +127,7 @@ fn define_functions(
 ) -> Result<Defined, ModuleError> {
     let graph = CallGraph::new(lifted);
     let c_convention = module.isa().default_call_conv();
+    let maxima = Maxima::new(lifted, &graph.reachable);
     let mut callees = Callees { functions: Vec::new(), helpers: HashMap::new() };
     for h in helpers {
         let id = module.declare_function(
@@ -137,7 +139,7 @@ fn define_functions(
     }
     for (f, function) in lifted.fns.iter().enumerate() {
         let is_dispatcher = f == lifted.dispatcher;
-        let interface = Interface::new(function, graph.needs_evm_stack_base[f] && !is_dispatcher);
+        let interface = Interface::new(function, &maxima, f, graph.needs_evm_stack_base[f] && !is_dispatcher);
         // Rust calls the dispatcher, and Rust has no `Tail` convention.
         let convention = if is_dispatcher { c_convention } else { CallConv::Tail };
         let id = module.declare_function(&format!("f{f}"), Linkage::Local, &interface.signature(convention))?;
@@ -153,7 +155,7 @@ fn define_functions(
         let id = callees.functions[f].0;
         context.func.signature = module.declarations().get_function_decl(id).signature.clone();
         let b = FunctionBuilder::new(&mut context.func, &mut builder);
-        Generator::generate(lifted, &graph, &callees, &evm_memory[f], f, module, b);
+        Generator::generate(lifted, &graph, &callees, &maxima.at_entry[f], &evm_memory[f], f, module, b);
         context.compile(module.isa(), &mut Default::default())?;
         inspect(&context.func);
         let compiled = context.compiled_code().unwrap();
@@ -202,10 +204,11 @@ fn helper_signature(helper: &Helper, convention: CallConv) -> Signature {
 
 /// A callee may have ended the contract, which `Ctx::status` tells. Then its results mean nothing, and the caller has
 /// to return as well.
-#[derive(Clone, std::marker::Copy)]
 struct Interface {
-    params: usize,
-    results: usize,
+    /// How many limbs of each parameter are passed. The others are zero.
+    params: Vec<usize>,
+    /// How many limbs of each result are returned. The others are zero.
+    results: Vec<usize>,
     takes_evm_stack_base: bool,
 }
 
@@ -220,31 +223,42 @@ impl Interface {
     /// too low, more results than necessary would go through memory.
     const RESULT_REGISTERS: usize = if cfg!(target_arch = "aarch64") { 6 } else { 8 };
 
-    fn new(f: &LiftedFn, takes_evm_stack_base: bool) -> Interface {
-        let (params, results) = f.info.as_ref().map_or((0, 0), |i| (i.params as usize, i.rets as usize));
-        Interface { params, results, takes_evm_stack_base }
+    fn new(f: &LiftedFn, maxima: &Maxima, index: usize, takes_evm_stack_base: bool) -> Interface {
+        let limbs = |maxima: &[U256]| maxima.iter().map(|max| limbs(*max)).collect();
+        let params = match (&f.info, maxima.at_entry[index].first()) {
+            (Some(_), Some(slots)) => limbs(&slots[1..]), // slot 0 is the return address
+            _ => Vec::new(),
+        };
+        Interface { params, results: limbs(&maxima.results[index]), takes_evm_stack_base }
     }
 
+    /// How many results fit in registers, all limbs of each.
     fn register_results(&self) -> usize {
-        self.results.min(Self::RESULT_REGISTERS / 4)
+        let mut free = Self::RESULT_REGISTERS;
+        self.results.iter().take_while(|&&limbs| free.checked_sub(limbs).map(|left| free = left).is_some()).count()
+    }
+
+    fn result_registers(&self) -> usize {
+        self.results[..self.register_results()].iter().sum()
     }
 
     /// These do not fit in registers. They go to native stack that the caller provides.
     fn memory_results(&self) -> usize {
-        self.results - self.register_results()
+        self.results.len() - self.register_results()
     }
 
     /// If the results need all registers, the gas left is returned in `Ctx::gas_left` instead.
     fn returns_gas(&self) -> bool {
-        4 * self.register_results() < Self::RESULT_REGISTERS
+        self.result_registers() < Self::RESULT_REGISTERS
     }
 
     /// Takes `Ctx`, the gas left, the EVM stack base, the address for `memory_results`, and the arguments.
     fn signature(&self, convention: CallConv) -> Signature {
-        let params = 2 + self.takes_evm_stack_base as usize + (self.memory_results() > 0) as usize + 4 * self.params;
+        let params = 2 + self.takes_evm_stack_base as usize + (self.memory_results() > 0) as usize;
+        let params = params + self.params.iter().sum::<usize>();
         let mut signature = Signature::new(convention);
         signature.params = vec![AbiParam::new(I64); params];
-        signature.returns = vec![AbiParam::new(I64); self.returns_gas() as usize + 4 * self.register_results()];
+        signature.returns = vec![AbiParam::new(I64); self.returns_gas() as usize + self.result_registers()];
         signature
     }
 }
@@ -275,6 +289,9 @@ struct Generator<'a, 'b> {
     evm_stack_base: Option<Value>,
     result_address: Option<Value>,
     slots_at_entry: Vec<[Variable; 4]>,
+    /// Indexed by copy and slot. Only limbs that may differ from zero have their variables defined.
+    maxima_at_entry: &'a [Vec<U256>],
+    current_copy: usize,
     /// Indexed like `LiftedFn::copies`.
     blocks: Vec<Block>,
     evm_stack: Vec<SlotValue>,
@@ -309,13 +326,14 @@ impl<'a, 'b> Generator<'a, 'b> {
         lifted: &'a Lifted,
         graph: &'a CallGraph,
         callees: &'a Callees,
+        maxima_at_entry: &'a [Vec<U256>],
         evm_memory_at_entry: &[u64],
         current_function: usize,
         module: &'a mut JITModule,
         mut b: FunctionBuilder<'b>,
     ) {
         let copies = &lifted.fns[current_function].copies;
-        let interface = callees.functions[current_function].1;
+        let interface = &callees.functions[current_function].1;
         let start = b.create_block();
         b.append_block_params_for_function_params(start);
         b.switch_to_block(start);
@@ -335,8 +353,10 @@ impl<'a, 'b> Generator<'a, 'b> {
         let slots_at_entry: Vec<[Variable; 4]> =
             (0..slots).map(|_| std::array::from_fn(|_| b.declare_var(I64))).collect();
         // Slot 0 is the return address.
-        for limb in slots_at_entry.iter().skip(1).take(interface.params).flatten() {
-            b.def_var(*limb, param());
+        for (slot, limbs) in slots_at_entry.iter().skip(1).zip(&interface.params) {
+            for limb in &slot[..*limbs] {
+                b.def_var(*limb, param());
+            }
         }
 
         let blocks: Vec<Block> = copies.iter().map(|_| b.create_block()).collect();
@@ -352,6 +372,8 @@ impl<'a, 'b> Generator<'a, 'b> {
             evm_stack_base,
             result_address,
             slots_at_entry,
+            maxima_at_entry,
+            current_copy: 0,
             blocks,
             evm_stack: Vec::new(),
             halts: Vec::new(),
@@ -375,6 +397,7 @@ impl<'a, 'b> Generator<'a, 'b> {
             g.b.switch_to_block(g.blocks[i]);
             assert_ne!(evm_memory_at_entry[i], u64::MAX, "the lifter only makes copies that another one leads to");
             g.evm_memory_end = evm_memory_at_entry[i];
+            g.current_copy = i;
             g.block_copy(copy);
         }
         for (status, block) in std::mem::take(&mut g.halts) {
@@ -445,6 +468,10 @@ impl<'a, 'b> Generator<'a, 'b> {
             }
             Edge::TailCall { callee } => {
                 // Same results as ours, so the callee can write them for us.
+                assert_eq!(
+                    self.callees.functions[callee].1.results, self.callees.functions[self.current_function].1.results,
+                    "a tail call returns to our caller"
+                );
                 let args = self.arguments(callee, 0, self.result_address);
                 let f = self.module.declare_func_in_func(self.callees.functions[callee].0, self.b.func);
                 self.b.ins().return_call(f, &args);
@@ -455,13 +482,16 @@ impl<'a, 'b> Generator<'a, 'b> {
                 self.b.ins().jump(ended, &[]);
             }
             Edge::Return => {
-                let results: Vec<Word> = self.evm_stack.clone().into_iter().map(|v| self.word(v)).collect();
-                let (registers, memory) =
-                    results.split_at(self.callees.functions[self.current_function].1.register_results());
-                if let Some(address) = self.result_address {
-                    self.store_words(address, memory);
+                let interface = &self.callees.functions[self.current_function].1;
+                let mut results = Vec::new();
+                for (v, limbs) in self.evm_stack.clone().into_iter().zip(&interface.results) {
+                    results.push(self.word(v)[..*limbs].to_vec());
                 }
-                self.return_(registers);
+                let memory = results.split_off(interface.register_results());
+                for (i, limbs) in memory.iter().enumerate() {
+                    self.store_limbs(self.result_address.unwrap(), i, limbs);
+                }
+                self.return_(&results.concat());
             }
         }
     }
@@ -473,38 +503,52 @@ impl<'a, 'b> Generator<'a, 'b> {
 
     fn define_slots_at_entry(&mut self, next: &[usize]) {
         let copies = &self.lifted.fns[self.current_function].copies;
-        let mut words = Vec::new();
+        let mut limbs_to_define = Vec::new();
         for (i, v) in self.evm_stack.clone().into_iter().enumerate() {
-            let is_variable = next.iter().any(|&copy| copies[copy].entry[i] == AV::V);
-            if is_variable && !matches!(v, SlotValue::AtEntry(j) if j == i) {
-                words.push((i, self.word(v)));
+            let needed = next.iter().filter(|&&copy| copies[copy].entry[i] == AV::V);
+            let needed = needed.map(|&copy| limbs(self.maxima_at_entry[copy][i])).max().unwrap_or(0);
+            // A variable keeps its value.
+            let defined = if matches!(v, SlotValue::AtEntry(j) if j == i) { self.limbs_at_entry(i) } else { 0 };
+            if defined < needed {
+                let word = self.word(v);
+                limbs_to_define.extend((defined..needed).map(|limb| (self.slots_at_entry[i][limb], word[limb])));
             }
         }
         // Only now, because `word` reads these variables.
-        for (i, word) in words {
-            for (variable, limb) in self.slots_at_entry[i].into_iter().zip(word) {
-                self.b.def_var(variable, limb);
-            }
+        for (variable, limb) in limbs_to_define {
+            self.b.def_var(variable, limb);
         }
+    }
+
+    /// How many limbs of a slot may differ from zero where the current block starts.
+    fn limbs_at_entry(&self, slot: usize) -> usize {
+        limbs(self.maxima_at_entry[self.current_copy][slot])
     }
 
     fn call(&mut self, callee: usize, base: usize) {
         let (registers, address) = self.call_function(callee, base as isize);
         self.return_if_ended();
         self.evm_stack.truncate(base);
-        self.evm_stack.extend(registers.chunks(4).map(|word| SlotValue::Word(word.try_into().unwrap())));
-        for i in 0..self.callees.functions[callee].1.memory_results() {
-            let word = self.load_word(address.unwrap(), i);
+        let interface = &self.callees.functions[callee].1;
+        let (in_registers, in_memory) = interface.results.split_at(interface.register_results());
+        let mut registers = registers.into_iter();
+        for limbs in in_registers {
+            let word = self.word_of_limbs(&registers.by_ref().take(*limbs).collect::<Vec<_>>());
+            self.evm_stack.push(SlotValue::Word(word));
+        }
+        for (i, limbs) in in_memory.iter().enumerate() {
+            let word = self.load_limbs(address.unwrap(), i, *limbs);
+            let word = self.word_of_limbs(&word);
             self.evm_stack.push(SlotValue::Word(word));
         }
     }
 
     fn call_function(&mut self, callee: usize, base: isize) -> (Vec<Value>, Option<Value>) {
-        let (id, interface) = self.callees.functions[callee];
+        let (id, interface) = &self.callees.functions[callee];
         let in_memory = interface.memory_results();
         let address = (in_memory > 0).then(|| self.scratch(in_memory));
         let args = self.arguments(callee, base, address);
-        let f = self.module.declare_func_in_func(id, self.b.func);
+        let f = self.module.declare_func_in_func(*id, self.b.func);
         let call = self.b.ins().call(f, &args);
         let mut registers = self.b.inst_results(call).to_vec();
         let gas = match interface.returns_gas() {
@@ -522,13 +566,14 @@ impl<'a, 'b> Generator<'a, 'b> {
             args.push(self.b.ins().iadd_imm_s(self.evm_stack_base.unwrap(), base as i64));
         }
         args.extend(result_address);
-        for v in self.evm_stack[(base + 1) as usize..].to_vec() {
-            args.extend(self.word(v));
+        let limbs = &self.callees.functions[callee].1.params;
+        for (v, limbs) in self.evm_stack[(base + 1) as usize..].to_vec().into_iter().zip(limbs) {
+            args.extend(&self.word(v)[..*limbs]);
         }
         args
     }
 
-    fn return_(&mut self, register_results: &[Word]) {
+    fn return_(&mut self, register_results: &[Value]) {
         let gas = self.b.use_var(self.gas);
         let mut values = Vec::new();
         if self.callees.functions[self.current_function].1.returns_gas() {
@@ -536,7 +581,7 @@ impl<'a, 'b> Generator<'a, 'b> {
         } else {
             self.store_in_ctx(offset_of!(Ctx<()>, gas_left), gas);
         }
-        values.extend(register_results.as_flattened());
+        values.extend(register_results);
         self.b.ins().return_(&values);
     }
 
@@ -578,7 +623,7 @@ impl<'a, 'b> Generator<'a, 'b> {
 
     fn return_without_results(&mut self) {
         let zero = self.b.ins().iconst(I64, 0);
-        let results = vec![[zero; 4]; self.callees.functions[self.current_function].1.register_results()];
+        let results = vec![zero; self.callees.functions[self.current_function].1.result_registers()];
         self.return_(&results);
     }
 
@@ -603,6 +648,11 @@ impl<'a, 'b> Generator<'a, 'b> {
         let Some(info) = opcode::info(ins.op, self.lifted.spec) else {
             return self.halt(Status::InvalidOpcode);
         };
+        if let Some(result) = self.fold(info) {
+            self.evm_stack.truncate(self.evm_stack.len() - info.inputs as usize);
+            self.evm_stack.push(SlotValue::Constant(result.into_limbs()));
+            return;
+        }
         let result = match info.instruction {
             Instruction::STOP => return self.end_contract(Status::Success),
             Instruction::RETURN | Instruction::SELFDESTRUCT => {
@@ -763,6 +813,15 @@ impl<'a, 'b> Generator<'a, 'b> {
             }
         };
         self.evm_stack.push(result);
+    }
+
+    fn fold(&self, info: &OpInfo) -> Option<U256> {
+        let operands = self.evm_stack[self.evm_stack.len() - info.inputs as usize..].iter().rev();
+        let constant = |v: &SlotValue| match v {
+            SlotValue::Constant(c) => Some(U256::from_limbs(*c)),
+            _ => None,
+        };
+        fold(info.instruction, &operands.map(constant).collect::<Option<Vec<_>>>()?)
     }
 
     fn binary(&mut self, emit: impl FnOnce(&mut FunctionBuilder<'b>, Word, Word) -> Word) -> SlotValue {
@@ -980,8 +1039,14 @@ impl<'a, 'b> Generator<'a, 'b> {
                 clif::emit_u256_from_flag(&mut self.b, flag)
             }
             SlotValue::AtEntry(i) => {
-                let read = |limb: Variable| self.b.use_var(limb);
-                *self.words_at_entry.entry(i).or_insert_with(|| self.slots_at_entry[i].map(read))
+                if let Some(word) = self.words_at_entry.get(&i) {
+                    return *word;
+                }
+                let limbs = self.slots_at_entry[i][..self.limbs_at_entry(i)].to_vec();
+                let limbs: Vec<Value> = limbs.into_iter().map(|limb| self.b.use_var(limb)).collect();
+                let word = self.word_of_limbs(&limbs);
+                self.words_at_entry.insert(i, word);
+                word
             }
             SlotValue::ReturnAddress => unreachable!("the lifter refuses return addresses as data"),
         }
@@ -996,15 +1061,28 @@ impl<'a, 'b> Generator<'a, 'b> {
         self.b.ins().stack_addr(I64, slot, 0)
     }
 
+    /// The limbs above these are zero.
+    fn word_of_limbs(&mut self, limbs: &[Value]) -> Word {
+        std::array::from_fn(|i| limbs.get(i).copied().unwrap_or_else(|| self.b.ins().iconst(I64, 0)))
+    }
+
     fn store_words(&mut self, address: Value, words: &[Word]) {
-        for (i, limb) in words.as_flattened().iter().enumerate() {
-            self.b.ins().store(MemFlagsData::trusted(), *limb, address, 8 * i as i32);
+        words.iter().enumerate().for_each(|(i, word)| self.store_limbs(address, i, word));
+    }
+
+    fn store_limbs(&mut self, address: Value, index: usize, limbs: &[Value]) {
+        for (i, limb) in limbs.iter().enumerate() {
+            self.b.ins().store(MemFlagsData::trusted(), *limb, address, (32 * index + 8 * i) as i32);
         }
     }
 
     fn load_word(&mut self, address: Value, index: usize) -> Word {
+        self.load_limbs(address, index, 4).try_into().unwrap()
+    }
+
+    fn load_limbs(&mut self, address: Value, index: usize, limbs: usize) -> Vec<Value> {
         let offset = |limb| (32 * index + 8 * limb) as i32;
-        std::array::from_fn(|limb| self.b.ins().load(I64, MemFlagsData::trusted(), address, offset(limb)))
+        (0..limbs).map(|i| self.b.ins().load(I64, MemFlagsData::trusted(), address, offset(i))).collect()
     }
 }
 
@@ -1417,7 +1495,9 @@ mod tests {
             ("BASEFEE", env.base_fee),
             ("BLOBBASEFEE", env.blob_base_fee),
         ] {
-            let end = run_with(&compile_asm(&format!("{instruction} 0x0 SSTORE STOP"), &[]), GAS, |ctx| {
+            // Through a function, which only passes the limbs that it takes to be more than zero.
+            let src = format!("@back {instruction} @f JUMP back: 0x0 SSTORE STOP f: SWAP1 JUMP");
+            let end = run_with(&compile_asm(&src, &[("f", 1, 1)]), GAS, |ctx| {
                 (ctx.caller, ctx.value, ctx.env, ctx.code) = (address(60), wide(900), env, [0; 77][..].into());
             });
             assert_eq!(end.stored, [(0, expected)], "{instruction}");
@@ -1427,13 +1507,13 @@ mod tests {
     #[test]
     fn deploy_time_values() {
         // Two sites share a value. The bytes in the code do not count.
-        let (code, _) = asm("0xaaaa 0x0 SSTORE 0xbbbb 0x1 SSTORE 0xcccc 0x2 SSTORE STOP");
-        let sites = [(1, 1), (7, 0), (13, 1)].map(|(start, id)| DeployValue { id, start, len: 2 });
+        let (code, _) = asm("0xaaaa 0xbbbb 0xcccc @next JUMP next: 0x2 SSTORE 0x1 SSTORE 0x0 SSTORE STOP");
+        let sites = [(1, 1), (4, 0), (7, 1)].map(|(start, id)| DeployValue { id, start, len: 2 });
         let options = &Options::default();
         let contract = compile_checked(&lift(&code, &[], &sites, options).unwrap(), options);
         let values: &[U256] = vec![wide(10), wide(20)].leak();
         let end = run_with(&contract, GAS, |ctx| ctx.deploy_values = values.into());
-        assert_eq!(end.stored, [(0, wide(20)), (1, wide(10)), (2, wide(20))]);
+        assert_eq!(end.stored, [(2, wide(20)), (1, wide(10)), (0, wide(20))]);
     }
 
     #[test]
@@ -1599,11 +1679,17 @@ mod tests {
             ("0x7 TLOAD", ANSWER),
             ("RETURNDATASIZE", word(0)),
             ("PUSH0 PUSH0 PUSH0 PUSH0 0x7 0x9 STATICCALL", word(1)),
-            ("PUSH0 PUSH0 PUSH0 CREATE", word(0xc0)),
+            ("PUSH0 PUSH0 PUSH0 CREATE", U256::from_be_slice(&CALLER)),
+            ("PUSH0 PUSH0 PUSH0 PUSH0 CREATE2", U256::from_be_slice(&CALLER)),
+            ("0x7 EXTCODESIZE", word(0xc0de)),
+            ("0x20 MLOAD POP MSIZE", word(64)),
+            ("CALLDATASIZE", word(5)),
+            ("GAS", word(10 * GAS - 3 - 3 - 2)),
         ] {
-            let contract = compile_asm(&format!("0x99 {src} 0x0 SSTORE 0x1 SSTORE STOP"), &[]);
+            let src = format!("0x99 @back {src} @f JUMP back: 0x0 SSTORE 0x1 SSTORE STOP f: SWAP1 JUMP");
+            let contract = compile_asm(&src, &[("f", 1, 1)]);
             // The mock's callee uses up what it gets, which is all but 1/64.
-            let end = run_with(&contract, 10 * GAS, |ctx| ctx.host.created = Some(low_address(0xc0)));
+            let end = run_with(&contract, 10 * GAS, |ctx| ctx.host.created = Some(CALLER));
             assert_eq!(end.stored, [(0, expected), (1, word(0x99))], "{src}");
         }
     }
@@ -1767,6 +1853,23 @@ mod tests {
     }
 
     #[test]
+    fn a_chain_of_tail_calls() {
+        // Whatever order the functions are in.
+        for functions in
+            ["f: @g JUMP g: @h JUMP h: PUSH0 NOT SWAP1 JUMP", "h: PUSH0 NOT SWAP1 JUMP g: @h JUMP f: @g JUMP"]
+        {
+            let src = format!("@back @f JUMP back: 0x0 SSTORE STOP {functions}");
+            assert_eq!(stored(&src, &[("f", 0, 1), ("g", 0, 1), ("h", 0, 1)]), [(0, U256::MAX)]);
+        }
+    }
+
+    #[test]
+    fn a_tail_call_from_a_function_that_nobody_calls() {
+        let src = "@back @g JUMP back: 0x0 SSTORE STOP f: @g JUMP g: PUSH0 NOT SWAP1 JUMP";
+        assert_eq!(stored(src, &[("f", 0, 1), ("g", 0, 1)]), [(0, U256::MAX)]);
+    }
+
+    #[test]
     fn functions_that_never_return() {
         // The first call gives no return address, the second does.
         for call in ["0x7 @f JUMP", "0x5 @back 0x7 @f JUMP back: STOP"] {
@@ -1817,6 +1920,129 @@ mod tests {
             let inside = GAS - 14 - 3;
             let after = inside - 3 - 20_000 - 6 * results as u64 - 8 - 3;
             assert_eq!(stored(&src, &[("f", 0, results as u16)]), [(1, word(inside)), (0, word(after))], "{results}");
+        }
+    }
+
+    #[test]
+    fn small_and_large_words_from_different_ways() {
+        // Each gets the word of the first way and of the second, and is told by the call data which way to go.
+        let paths: [(fn(&str, &str) -> String, &[Function]); 6] = [
+            (|x, y| format!("@second JUMPI {x} @join JUMP second: {y} join: 0x0 SSTORE STOP"), &[]),
+            (
+                |x, y| {
+                    format!(
+                        "@second JUMPI @back {x} @f JUMP second: @back {y} @f JUMP back: STOP \
+                         f: 0x0 SSTORE JUMP"
+                    )
+                },
+                &[("f", 1, 0)],
+            ),
+            // Without a return address. The other argument has another size.
+            (
+                |x, y| format!("@second JUMPI 0x0 {x} @f JUMP second: 0x0 {y} @f JUMP f: SWAP1 SSTORE STOP"),
+                &[("f", 2, 0)],
+            ),
+            (
+                |x, y| {
+                    format!(
+                        "@back SWAP1 @f JUMP back: 0x0 SSTORE STOP \
+                         f: @second JUMPI {x} SWAP1 JUMP second: {y} SWAP1 JUMP"
+                    )
+                },
+                &[("f", 1, 1)],
+            ),
+            // One way is a tail call, and `g` is also called by itself, where its result is not used.
+            (
+                |x, y| {
+                    format!(
+                        "@back SWAP1 @f JUMP back: @end @g JUMP end: POP 0x0 SSTORE STOP \
+                         f: @second JUMPI @g JUMP second: {y} SWAP1 JUMP g: {x} SWAP1 JUMP"
+                    )
+                },
+                &[("f", 1, 1), ("g", 0, 1)],
+            ),
+            // The second way comes after the first, in a loop.
+            (
+                |x, y| {
+                    format!(
+                        "{x} loop: SWAP1 @second JUMPI 0x0 SSTORE STOP \
+                         second: POP 0x0 {y} @loop JUMP"
+                    )
+                },
+                &[],
+            ),
+        ];
+        let words = [word(0), word(7), U256::ONE << 64, U256::ONE << 159, wide(10)];
+        for (path, functions) in paths {
+            for (x, y) in words.iter().flat_map(|x| words.iter().map(move |y| (x, y))) {
+                let src = path(&format!("0x{x:x}"), &format!("0x{y:x}"));
+                let contract = compile_asm(&format!("0x0 CALLDATALOAD {src}"), functions);
+                for (input, expected) in [(&[0; 32], x), (&[1; 32], y)] {
+                    let end = run_with(&contract, GAS, |ctx| ctx.input = input[..].into());
+                    assert_eq!(end.stored, [(0, *expected)], "{src}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_word_in_a_slot_that_held_a_large_one() {
+        // The slot has a large word, then 1 in `small`, which `join` takes over as it is. It gets a large one as well.
+        let large = at_run_time(&wide(10));
+        let src = format!(
+            "{large} @first JUMP first: POP {} 0x1 AND @small JUMP \
+             small: 0x100 CALLDATALOAD @other JUMPI @join JUMP other: POP {large} @join JUMP \
+             join: 0x0 SSTORE STOP",
+            at_run_time(&word(1))
+        );
+        assert_eq!(stored(&src, &[]), [(0, word(1))]);
+    }
+
+    #[test]
+    fn an_offset_after_an_access() {
+        // That the access did not end the contract limits the offset, to more than the largest one here.
+        let offset = word(32 * 40);
+        let src = format!("{} DUP1 MLOAD POP @next JUMP next: 0x0 SSTORE STOP", at_run_time(&offset));
+        assert_eq!(stored(&src, &[]), [(0, offset)]);
+    }
+
+    #[test]
+    fn words_that_grow() {
+        let expected = [(0, U256::ONE << 200)];
+        let recursion = "@back 0x5 @f JUMP back: 0x0 SSTORE STOP
+                         f: DUP1 @more JUMPI POP 0x1 SWAP1 JUMP
+                         more: @back2 SWAP1 0x1 SWAP1 SUB @f JUMP back2: 0x10000000000 MUL SWAP1 JUMP";
+        assert_eq!(stored(recursion, &[("f", 1, 1)]), expected);
+        let in_a_loop = "0x1 0x5 loop: SWAP1 0x10000000000 MUL SWAP1 0x1 SWAP1 SUB DUP1 @loop JUMPI
+                         POP 0x0 SSTORE STOP";
+        assert_eq!(stored(in_a_loop, &[]), expected);
+    }
+
+    #[test]
+    fn words_after_a_branch_that_compares_them() {
+        let largest = [word(1), word(u64::MAX), U256::MAX];
+        let values = [word(0), word(1), word(u64::MAX), U256::ONE << 64, U256::MAX];
+        let all = |numbers: &[U256]| -> Vec<[U256; 2]> {
+            numbers.iter().flat_map(|x| numbers.iter().map(|y| [*x, *y])).collect()
+        };
+        const COMPARISONS: [&str; 4] = ["LT", "GT", "EQ", "XOR"];
+        for n in 0..64 {
+            let (one, other) = (COMPARISONS[n % 4], COMPARISONS[n / 4 % 4]);
+            let (both, negation) = (["AND", "OR"][n / 16 % 2], ["", "ISZERO"][n / 32]);
+            for max in all(&largest) {
+                let src = format!(
+                    "0x0 CALLDATALOAD 0x{:x} AND 0x20 CALLDATALOAD 0x{:x} AND
+                     DUP2 DUP2 {one} DUP3 DUP3 {other} {both} {negation} @other JUMPI
+                     0x1 SSTORE 0x0 SSTORE STOP other: 0x1 SSTORE 0x0 SSTORE STOP",
+                    max[0], max[1]
+                );
+                let contract = compile_asm(&src, &[]);
+                for x in all(&values) {
+                    let input = x.map(|x| x.to_be_bytes::<32>()).concat().leak();
+                    let end = run_with(&contract, GAS, |ctx| ctx.input = (&*input).into());
+                    assert_eq!(end.stored, [(1, x[1] & max[1]), (0, x[0] & max[0])], "{src} {x:?}");
+                }
+            }
         }
     }
 
@@ -1933,7 +2159,8 @@ mod tests {
             compile_asm(&format!("@m @f JUMP m: STOP f: {g} g: {} JUMP", "POP ".repeat(100)), functions)
                 .required_native_stack
         };
-        let push = "PUSH0 ".repeat(100);
+        // Not PUSH0: limbs that are known to be zero are not passed.
+        let push = "PUSH0 NOT ".repeat(100);
         let bytes_of_100_words = 8 * 4 * 100;
         // Both frames have room for g's arguments: f's for the tail call, though f also waits for h.
         let tail_call =

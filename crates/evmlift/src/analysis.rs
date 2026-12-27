@@ -1,8 +1,9 @@
 //! What code generation needs beyond the lifted functions: gas segments, and which functions must check the
 //! EVM stack limit at run time.
 
-use crate::lift::{Copy, Edge, Exit, Lifted};
-use crate::opcode;
+use crate::lift::{AV, Copy, Edge, Exit, Insn, Lifted, LiftedFn};
+use crate::opcode::{self, Instruction, Spec};
+use ruint::aliases::U256;
 use std::ops::Range;
 
 pub const EVM_STACK_LIMIT: usize = 1024;
@@ -153,6 +154,284 @@ pub fn evm_memory_at_entry(l: &Lifted) -> Vec<Vec<u64>> {
     at
 }
 
+/// The result of an instruction with constant operands, topmost first. solc writes masks this way, `(1 << 160) - 1` for
+/// example, because that is shorter than the constant.
+pub fn fold(instruction: Instruction, operands: &[U256]) -> Option<U256> {
+    let amount = |n: U256| n.saturating_to::<usize>().min(256);
+    Some(match (instruction, operands) {
+        (Instruction::ADD, [x, y]) => x.wrapping_add(*y),
+        (Instruction::SUB, [x, y]) => x.wrapping_sub(*y),
+        (Instruction::MUL, [x, y]) => x.wrapping_mul(*y),
+        (Instruction::AND, [x, y]) => x & y,
+        (Instruction::OR, [x, y]) => x | y,
+        (Instruction::XOR, [x, y]) => x ^ y,
+        (Instruction::NOT, [x]) => !x,
+        (Instruction::SHL, [n, x]) => *x << amount(*n),
+        (Instruction::SHR, [n, x]) => *x >> amount(*n),
+        _ => return None,
+    })
+}
+
+/// How large the words that functions and blocks pass on can be, so that limbs which are always zero need not be
+/// passed.
+pub struct Maxima {
+    /// Indexed by function, copy of a block, and EVM stack slot where the copy starts.
+    pub at_entry: Vec<Vec<Vec<U256>>>,
+    /// Indexed by function and result.
+    pub results: Vec<Vec<U256>>,
+}
+
+impl Maxima {
+    /// Starts with zeros, and raises them until they hold on every path. `reachable` is that of `CallGraph`.
+    pub fn new(l: &Lifted, reachable: &[bool]) -> Maxima {
+        let zeros = |c: &Copy| vec![U256::ZERO; c.entry.len()];
+        let mut at_entry: Vec<Vec<_>> = l.fns.iter().map(|f| f.copies.iter().map(zeros).collect()).collect();
+        let rets = |f: &LiftedFn| f.info.as_ref().map_or(0, |i| i.rets as usize);
+        let mut results: Vec<_> = l.fns.iter().map(|f| vec![U256::ZERO; rets(f)]).collect();
+
+        // The lifter only makes copies that another one leads to, so all of them run if their function does.
+        let mut work: Vec<(usize, usize)> = Vec::new();
+        for f in (0..l.fns.len()).rev().filter(|&f| reachable[f]) {
+            work.extend((0..l.fns[f].copies.len()).rev().map(|c| (f, c)));
+        }
+        let mut waits: Vec<Vec<bool>> = l.fns.iter().map(|f| vec![true; f.copies.len()]).collect();
+
+        // The callee of a tail call returns to our caller, so both must return the same limbs. Functions with the same
+        // number here share the bounds of their results.
+        let mut group: Vec<usize> = (0..l.fns.len()).collect();
+        for &(f, c) in &work {
+            if let Exit::Jump(Edge::TailCall { callee }) = l.fns[f].copies[c].exit
+                && group[f] != group[callee]
+            {
+                let (old, new) = (group[f], group[callee]);
+                group.iter_mut().filter(|g| **g == old).for_each(|g| *g = new);
+            }
+        }
+        let mut callers: Vec<Vec<(usize, usize)>> = vec![Vec::new(); l.fns.len()];
+        for &(f, c) in &work {
+            if let Exit::Jump(Edge::Call { callee, .. }) = l.fns[f].copies[c].exit {
+                callers[group[callee]].push((f, c));
+            }
+        }
+
+        let size = |c: &Copy| c.insns.len() + c.entry.len();
+        let total: usize = work.iter().map(|&(f, c)| size(&l.fns[f].copies[c])).sum();
+        let mut steps = 0;
+        while let Some((f, c)) = work.pop() {
+            waits[f][c] = false;
+            let copy = &l.fns[f].copies[c];
+            steps += size(copy);
+            let give_up = steps > MAX_STEPS * total;
+            let mut words = Words::at_entry(copy, &at_entry[f][c]);
+            for ins in &l.code.insns[copy.insns.clone()] {
+                words.step(ins, l.spec);
+            }
+            let mut visit = |f: usize, c: usize| {
+                if !std::mem::replace(&mut waits[f][c], true) {
+                    work.push((f, c));
+                }
+            };
+            let mut enter = |f: usize, c: usize, from: Vec<U256>| {
+                if raise(&mut at_entry[f][c], &from, give_up) {
+                    visit(f, c);
+                }
+            };
+            match copy.exit {
+                Exit::Halt => {}
+                Exit::Branch { taken, fall } => {
+                    let condition = words.stack.pop().unwrap();
+                    let mut otherwise = words.clone();
+                    words.assume(condition, true);
+                    otherwise.assume(condition, false);
+                    enter(f, taken, words.maxima());
+                    enter(f, fall, otherwise.maxima());
+                }
+                Exit::Jump(Edge::Copy(copy)) => enter(f, copy, words.maxima()),
+                Exit::Jump(Edge::Call { callee, base, cont }) => {
+                    let mut slots = words.maxima();
+                    enter(callee, 0, slots.split_off(base));
+                    slots.extend(&results[group[callee]]);
+                    enter(f, cont, slots);
+                }
+                Exit::Jump(Edge::Diverge { callee, base }) => {
+                    // Without a return address, our frame lacks the callee's first slot.
+                    let mut slots = words.maxima();
+                    let arguments = slots.split_off((base + 1) as usize);
+                    enter(callee, 0, [U256::ZERO].into_iter().chain(arguments).collect());
+                }
+                Exit::Jump(Edge::TailCall { callee }) => enter(callee, 0, words.maxima()),
+                Exit::Jump(Edge::Return) => {
+                    if raise(&mut results[group[f]], &words.maxima(), give_up) {
+                        callers[group[f]].iter().for_each(|&(f, c)| visit(f, c));
+                    }
+                }
+            }
+        }
+        Maxima { at_entry, results: group.iter().map(|&g| results[g].clone()).collect() }
+    }
+}
+
+/// How often `Maxima::new` may go over the whole contract, on average, before it gives up on bounds that still rise.
+/// Otherwise hostile code could keep the compiler busy. Contracts need about 2, and at most 7 in the corpus.
+const MAX_STEPS: usize = 16;
+
+/// How many limbs hold every number up to `max`.
+pub fn limbs(max: U256) -> usize {
+    max.bit_len().div_ceil(64)
+}
+
+/// Whether anything has changed. With `give_up`, everything rises at once.
+fn raise(maxima: &mut [U256], to: &[U256], give_up: bool) -> bool {
+    assert_eq!(maxima.len(), to.len());
+    let mut changed = false;
+    for (old, new) in maxima.iter_mut().zip(to).filter(|(old, new)| *new > &**old) {
+        // In few steps, so that a loop that counts does not take long.
+        let steps = [1, 32, 63, 64, 128, 160, 192];
+        let step = steps.into_iter().map(|bits| (U256::ONE << bits) - U256::ONE).find(|step| step >= new);
+        *old = step.unwrap_or(U256::MAX);
+        changed = true;
+    }
+    if changed && give_up {
+        maxima.fill(U256::MAX);
+    }
+    changed
+}
+
+/// What is known about the words on the EVM stack while a block runs.
+#[derive(Clone)]
+struct Words {
+    words: Vec<KnownWord>,
+    /// Indices in `words`: slots with the same index hold the same word.
+    stack: Vec<usize>,
+}
+
+#[derive(Clone)]
+struct KnownWord {
+    max: U256,
+    is_constant: bool,
+    from: From,
+}
+
+/// How a word was made, if knowing whether it is zero tells something about its operands.
+#[derive(Clone, std::marker::Copy)]
+enum From {
+    Greater(usize, usize),
+    Equal(usize, usize),
+    IsZero(usize),
+    /// Zero if and only if the operands are equal.
+    Difference(usize, usize),
+    And(usize, usize),
+    Or(usize, usize),
+    Other,
+}
+
+/// EVM memory, call data and the like are in one allocation each, which cannot be larger.
+const MAX_SIZE: U256 = U256::from_limbs([isize::MAX as u64, 0, 0, 0]);
+
+impl Words {
+    fn at_entry(copy: &Copy, maxima: &[U256]) -> Words {
+        let word = |(v, max): (&AV, &U256)| match *v {
+            AV::Const(c) => KnownWord { max: U256::from_limbs(c), is_constant: true, from: From::Other },
+            AV::Label(pc) => KnownWord { max: U256::from(pc), is_constant: true, from: From::Other },
+            AV::Ret | AV::V => KnownWord { max: *max, is_constant: false, from: From::Other },
+        };
+        let words: Vec<_> = copy.entry.iter().zip(maxima).map(word).collect();
+        Words { stack: (0..words.len()).collect(), words }
+    }
+
+    fn maxima(&self) -> Vec<U256> {
+        self.stack.iter().map(|&w| self.words[w].max).collect()
+    }
+
+    fn lower(&mut self, word: usize, max: U256) {
+        self.words[word].max = self.words[word].max.min(max);
+    }
+
+    /// `word` is not zero, or it is.
+    fn assume(&mut self, word: usize, is_set: bool) {
+        if !is_set {
+            self.lower(word, U256::ZERO);
+        }
+        match (self.words[word].from, is_set) {
+            (From::Greater(x, y), true) => self.lower(y, self.words[x].max.saturating_sub(U256::ONE)),
+            (From::Greater(x, y), false) => self.lower(x, self.words[y].max),
+            (From::Equal(x, y), true) | (From::Difference(x, y), false) => {
+                self.lower(x, self.words[y].max);
+                self.lower(y, self.words[x].max);
+            }
+            (From::IsZero(x), is_set) => self.assume(x, !is_set),
+            (From::And(x, y), true) | (From::Or(x, y), false) => {
+                self.assume(x, is_set);
+                self.assume(y, is_set);
+            }
+            _ => {}
+        }
+    }
+
+    /// Of a JUMPI, this only pops the target.
+    fn step(&mut self, ins: &Insn, spec: Spec) {
+        use Instruction::*;
+        let Some(info) = opcode::info(ins.op, spec) else { return };
+        let (top, inputs) = (self.stack.len(), info.inputs as usize);
+        match info.instruction {
+            DUP => return self.stack.push(self.stack[top - inputs]),
+            SWAP => return self.stack.swap(top - 1, top - inputs),
+            JUMPI => return self.stack.truncate(top - 1),
+            _ => {}
+        }
+        let operand = |i: usize| self.stack[top - 1 - i];
+        let max = |i: usize| self.words[operand(i)].max;
+        let constant = |i: usize| self.words[operand(i)].is_constant.then(|| max(i));
+        let all_bits = |max: U256| U256::MAX >> (256 - max.bit_len());
+        let from = match info.instruction {
+            GT => From::Greater(operand(0), operand(1)),
+            LT => From::Greater(operand(1), operand(0)),
+            EQ => From::Equal(operand(0), operand(1)),
+            ISZERO => From::IsZero(operand(0)),
+            SUB | XOR => From::Difference(operand(0), operand(1)),
+            AND => From::And(operand(0), operand(1)),
+            OR => From::Or(operand(0), operand(1)),
+            _ => From::Other,
+        };
+        let result = match info.instruction {
+            PUSH | PUSH0 if ins.deploy_value.is_none() => U256::from_limbs(ins.imm),
+            ADD => max(0).saturating_add(max(1)),
+            MUL => max(0).saturating_mul(max(1)),
+            DIV => constant(1).and_then(|y| max(0).checked_div(y)).unwrap_or(max(0)),
+            MOD => max(0).min(max(1).saturating_sub(U256::ONE)),
+            ADDMOD | MULMOD => max(2).saturating_sub(U256::ONE),
+            AND => max(0).min(max(1)),
+            OR | XOR => all_bits(max(0).max(max(1))),
+            SHL => match constant(0) {
+                Some(n) if n < U256::from(256) => max(1).checked_shl(n.to()).unwrap_or(U256::MAX),
+                Some(_) => U256::ZERO,
+                None => U256::MAX,
+            },
+            SHR => constant(0).map_or(max(1), |n| max(1) >> n.saturating_to::<usize>().min(256)),
+            LT | GT | SLT | SGT | EQ | ISZERO | CALL | CALLCODE | DELEGATECALL | STATICCALL => U256::ONE,
+            BYTE => U256::from(255),
+            CLZ => U256::from(256),
+            PC | MSIZE | CALLDATASIZE | CODESIZE | RETURNDATASIZE => MAX_SIZE,
+            GAS | EXTCODESIZE => U256::from(u64::MAX),
+            ADDRESS | ORIGIN | CALLER | COINBASE | CREATE | CREATE2 => U256::MAX >> 96,
+            _ => U256::MAX,
+        };
+        let operands: Option<Vec<U256>> = (0..inputs).map(constant).collect();
+        let folded = operands.and_then(|operands| fold(info.instruction, &operands));
+        let is_push = matches!(info.instruction, PUSH | PUSH0) && ins.deploy_value.is_none();
+        let (result, is_constant) = (folded.unwrap_or(result), is_push || folded.is_some());
+        if info.instruction.evm_memory_access().is_some() {
+            // Otherwise, it has ended the contract.
+            self.lower(operand(0), MAX_SIZE);
+        }
+        self.stack.truncate(top - inputs);
+        for _ in 0..info.outputs {
+            self.stack.push(self.words.len());
+            self.words.push(KnownWord { max: result, is_constant, from });
+        }
+    }
+}
+
 fn call_of(c: &Copy) -> Option<Call> {
     let edge = match c.exit {
         Exit::Jump(e) => e,
@@ -171,6 +450,118 @@ mod tests {
     use super::*;
     use crate::Options;
     use crate::lift::{lift, tests::lifted};
+
+    /// Every instruction whose result the analysis bounds, run on many operands: no result is above its bound.
+    #[test]
+    fn no_result_is_above_its_maximum() {
+        let n = |x: u64| U256::from(x);
+        let numbers =
+            [n(0), n(1), n(5), n(31), n(255), n(256), n(u64::MAX), n(1) << 64, U256::MAX >> 96, n(1) << 255, U256::MAX];
+        type Operation = fn(U256, U256) -> U256;
+        const SIGN: U256 = U256::from_limbs([0, 0, 0, 1 << 63]);
+        let operations: [(u8, Operation); 20] = [
+            (0x01, |x, y| x.wrapping_add(y)),
+            (0x02, |x, y| x.wrapping_mul(y)),
+            (0x03, |x, y| x.wrapping_sub(y)),
+            (0x04, |x, y| x.checked_div(y).unwrap_or_default()),
+            (0x06, |x, y| x.checked_rem(y).unwrap_or_default()),
+            (0x10, |x, y| U256::from(x < y)),
+            (0x11, |x, y| U256::from(x > y)),
+            (0x14, |x, y| U256::from(x == y)),
+            (0x16, |x, y| x & y),
+            (0x17, |x, y| x | y),
+            (0x18, |x, y| x ^ y),
+            (0x1b, |n, x| x << n.saturating_to::<usize>().min(256)),
+            (0x1c, |n, x| x >> n.saturating_to::<usize>().min(256)),
+            (0x12, |x, y| U256::from(x ^ SIGN < y ^ SIGN)),
+            (0x13, |x, y| U256::from(x ^ SIGN > y ^ SIGN)),
+            (0x15, |x, _| U256::from(x.is_zero())),
+            (0x19, |x, _| !x),
+            (
+                0x1a,
+                |i, x| if i < U256::from(32) { U256::from(x.to_be_bytes::<32>()[i.to::<usize>()]) } else { U256::ZERO },
+            ),
+            (0x1d, |n, x| x.arithmetic_shr(n.saturating_to::<usize>().min(256))),
+            (0x1e, |x, _| U256::from(x.leading_zeros())),
+        ];
+        let ins = |op| Insn { pc: 0, op, imm: [0; 4], deploy_value: None };
+        // Each operand is a constant, or anything up to a maximum.
+        for (max_x, max_y, constants) in
+            numbers.iter().flat_map(|x| numbers.iter().flat_map(move |y| (0..4).map(move |c| (*x, *y, c))))
+        {
+            let is_constant = [constants & 1 != 0, constants & 2 != 0];
+            let up_to = |max: U256, is_constant: bool| {
+                numbers.iter().copied().filter(move |v| if is_constant { *v == max } else { *v <= max })
+            };
+            for (op, run) in operations {
+                let word = |max, is_constant| KnownWord { max, is_constant, from: From::Other };
+                let words = vec![word(max_y, is_constant[1]), word(max_x, is_constant[0])];
+                let mut before = Words { words, stack: vec![0, 1] };
+                before.step(&ins(op), Spec::Osaka);
+                for (x, y) in
+                    up_to(max_x, is_constant[0]).flat_map(|x| up_to(max_y, is_constant[1]).map(move |y| (x, y)))
+                {
+                    let result = run(x, y);
+                    let bound = &before.words[2];
+                    assert!(result <= bound.max && (!bound.is_constant || result == bound.max), "{op:#x} {x} {y}");
+                    // What the result being zero or not says about the operands holds too.
+                    let mut after = before.clone();
+                    after.assume(2, !result.is_zero());
+                    assert!(x <= after.words[1].max && y <= after.words[0].max, "{op:#x} {x} {y} after a branch");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_remainder_is_below_the_modulus() {
+        let up_to = |max| KnownWord { max, is_constant: false, from: From::Other };
+        for modulus in [0, 1, 1u64 << 32].map(U256::from) {
+            for op in [0x08, 0x09] {
+                let mut words = Words { words: vec![up_to(modulus), up_to(U256::MAX)], stack: vec![0, 1, 1] };
+                words.step(&Insn { pc: 0, op, imm: [0; 4], deploy_value: None }, Spec::Osaka);
+                assert_eq!(words.maxima(), [modulus.saturating_sub(U256::ONE)]);
+            }
+        }
+    }
+
+    #[test]
+    fn many_returns_behind_a_tail_call() {
+        // Each return raises one result. Were each to double the visits of the tail call, this would not end.
+        let results = 8;
+        let (mut branches, mut returns) = (String::new(), String::new());
+        for i in 0..7 * results {
+            branches += &format!("0x{i:x} CALLDATALOAD @r{i} JUMPI ");
+            // The last return is analysed first, so it has the smallest words.
+            let rises = 7 * results - 1 - i;
+            let bits = |result: usize| [0, 1, 32, 63, 64, 128, 160, 192][(rises + results - result) / results];
+            let words: String = (0..results).map(|r| format!("0x{:x} ", (U256::ONE << bits(r)) - U256::ONE)).collect();
+            returns += &format!("r{i}: {words} SWAP{results} JUMP ");
+        }
+        let src = format!("@back @f JUMP back: STOP f: @g JUMP g: {branches} STOP {returns}");
+        let l = lifted(&src, &[("f", 0, results as u16), ("g", 0, results as u16)]);
+        let maxima = Maxima::new(&l, &[true; 3]);
+        assert_eq!(maxima.results[1], maxima.results[2]);
+        assert_eq!(maxima.results[1], [(U256::ONE << 192) - U256::ONE; 8]);
+    }
+
+    #[test]
+    fn bounds_that_rise_too_often_are_given_up() {
+        // The first slot stays 0 or 1. Each round of the loop raises one of the others.
+        let largest_first_slot = |rotate: &str| {
+            let src = format!(
+                "0x0 CALLDATALOAD ISZERO {} 0x1 @loop JUMP
+                 loop: 0x100000000 MUL {rotate} 0x0 CALLDATALOAD @loop JUMPI STOP",
+                "PUSH0 ".repeat(15)
+            );
+            let l = lifted(&src, &[]);
+            let entry = l.fns[0].copies.iter().position(|c| c.entry.len() == 17).unwrap();
+            Maxima::new(&l, &[true]).at_entry[0][entry][0]
+        };
+        assert_eq!(largest_first_slot(""), U256::ONE);
+        let rotate: String = (1..16).map(|i| format!("SWAP{i} ")).collect();
+        assert_eq!(largest_first_slot(&rotate), U256::MAX);
+    }
 
     #[test]
     fn segments_end_after_instructions_that_observe_gas() {
