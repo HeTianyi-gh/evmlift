@@ -100,8 +100,9 @@ is no hand-written assembly.
 
 **Gas.** Code is cut into gas segments, each ending after an instruction that observes gas (`GAS`, `CALL*`,
 `CREATE*`, `SSTORE`) or at the end of a block. A segment's fixed cost is charged on entry; operand-dependent costs are
-charged at the instruction. This is exact: observed values are the same, and a frame halts exceptionally in the same
-executions. It may halt earlier within the segment, but a halted frame is rolled back and its gas consumed either way.
+charged at the instruction, except that EVM memory may grow, and be paid for, at an earlier access in the segment. This
+is exact: observed values are the same, and a frame halts exceptionally in the same executions. It may halt earlier
+within the segment, but a halted frame is rolled back and its gas consumed either way.
 
 **Gas counter.** An ordinary SSA value, passed to and returned from internal functions. No register is reserved for it.
 
@@ -115,7 +116,8 @@ Depth at every point is known relative to the function's entry.
 
 **EVM memory.** The embedder owns it: each execution gets one contiguous region, and evmlift allocates none. Nested
 calls share the region. A callee's EVM memory starts where its caller's ends, so its base never moves. Accesses check
-bounds, and a helper grows it, charges for expansion and clears the new part.
+bounds, unless an earlier check or access on every path already covers them. A helper grows it, charges for expansion
+and clears the new part.
 
 **Deploy-time values.** Each deployment has a table of them, already in native limb order. The `PUSH` of such
 a value is a read-only load from it.
@@ -225,7 +227,7 @@ contracts count equally, the overall result is not a mainnet average.
 Bytecode and inputs are untrusted. Native code must not touch memory it does not own, jump anywhere unexpected, or
 crash, hang or exhaust the host.
 
-- **Data:** every access is bounds-checked with full 256-bit offsets.
+- **Data:** every access is covered by a bounds check with full 256-bit offsets.
 - **Control:** no indirect calls or jump tables. Calls go only to lifted functions and known helpers.
 - **Traps:** no trapping instructions are emitted. Code the verifier did not reach aborts with `InternalError`.
 - **EVM memory:** growth is paid for first, and never leaves the embedder's region: when that is full, the execution

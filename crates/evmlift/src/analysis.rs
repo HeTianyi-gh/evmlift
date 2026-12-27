@@ -123,6 +123,36 @@ impl CallGraph {
     }
 }
 
+/// How many bytes EVM memory has at least where each copy of a block starts, indexed by function and copy. EVM memory
+/// never shrinks, so it holds everything that was accessed on all paths there.
+pub fn evm_memory_at_entry(l: &Lifted) -> Vec<Vec<u64>> {
+    // Not reached yet.
+    const NONE: u64 = u64::MAX;
+    let mut at: Vec<Vec<u64>> = l.fns.iter().map(|f| vec![NONE; f.copies.len()]).collect();
+    if let Some(first) = at[l.dispatcher].first_mut() {
+        *first = 0;
+    }
+    let mut work = vec![(l.dispatcher, 0)];
+    while let Some((f, c)) = work.pop() {
+        let Some(copy) = l.fns[f].copies.get(c) else { continue };
+        let end = at[f][c].max(copy.evm_memory_end);
+        let next = match copy.exit {
+            Exit::Halt | Exit::Jump(Edge::Return) => [None, None],
+            Exit::Jump(Edge::Copy(copy)) => [Some((f, copy)), None],
+            Exit::Jump(Edge::Call { callee, cont, .. }) => [Some((callee, 0)), Some((f, cont))],
+            Exit::Jump(Edge::TailCall { callee } | Edge::Diverge { callee, .. }) => [Some((callee, 0)), None],
+            Exit::Branch { taken, fall } => [Some((f, taken)), Some((f, fall))],
+        };
+        for (f, c) in next.into_iter().flatten() {
+            if end < at[f][c] {
+                at[f][c] = end;
+                work.push((f, c));
+            }
+        }
+    }
+    at
+}
+
 fn call_of(c: &Copy) -> Option<Call> {
     let edge = match c.exit {
         Exit::Jump(e) => e,

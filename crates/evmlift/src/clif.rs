@@ -2,11 +2,12 @@
 //! instructions to the function being built that will, and returns the SSA values that will hold the product.
 //!
 //! `emit_u256_*` take their operands in the EVM's order, topmost first. Only `emit_u256_signextend` needs one of them
-//! to be constant. The others have no special version for that, since Cranelift folds constants.
+//! to be constant. The others leave out what limbs that are known to be zero or constant make unnecessary: Cranelift
+//! folds constants, but not where a carry or borrow is involved.
 
 use crate::lift::Limbs;
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value, types::*};
+use cranelift_codegen::ir::{InstBuilder, InstructionData, MemFlagsData, Opcode, Value, ValueDef, types::*};
 use cranelift_frontend::FunctionBuilder;
 
 /// A 256-bit word in generated code: four `I64`, least significant first.
@@ -15,6 +16,22 @@ type Builder<'a, 'b> = &'a mut FunctionBuilder<'b>;
 
 pub fn emit_u256_constant(b: Builder, limbs: Limbs) -> Word {
     limbs.map(|limb| b.ins().iconst(I64, limb as i64))
+}
+
+/// The value of a constant.
+pub fn constant(b: &FunctionBuilder, v: Value) -> Option<u64> {
+    let ValueDef::Result(inst, _) = b.func.dfg.value_def(v) else { return None };
+    match b.func.dfg.insts[inst] {
+        InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } if b.func.dfg.value_type(v) == I64 => {
+            Some(imm.bits() as u64)
+        }
+        _ => None,
+    }
+}
+
+pub fn u256_constant(b: &FunctionBuilder, x: Word) -> Option<Limbs> {
+    let [x0, x1, x2, x3] = x.map(|limb| constant(b, limb));
+    Some([x0?, x1?, x2?, x3?])
 }
 
 pub fn emit_u256_from_flag(b: Builder, flag: Value) -> Word {
@@ -28,40 +45,83 @@ pub fn emit_u256_from_u64(b: Builder, low: Value) -> Word {
 }
 
 pub fn emit_u256_and(b: Builder, x: Word, y: Word) -> Word {
-    std::array::from_fn(|i| b.ins().band(x[i], y[i]))
+    std::array::from_fn(|i| match (constant(b, x[i]), constant(b, y[i])) {
+        (Some(0), _) | (_, Some(u64::MAX)) => x[i],
+        (_, Some(0)) | (Some(u64::MAX), _) => y[i],
+        _ => b.ins().band(x[i], y[i]),
+    })
 }
 
 pub fn emit_u256_or(b: Builder, x: Word, y: Word) -> Word {
-    std::array::from_fn(|i| b.ins().bor(x[i], y[i]))
+    std::array::from_fn(|i| match (constant(b, x[i]), constant(b, y[i])) {
+        (Some(0), _) => y[i],
+        (_, Some(0)) => x[i],
+        _ => b.ins().bor(x[i], y[i]),
+    })
 }
 
 pub fn emit_u256_xor(b: Builder, x: Word, y: Word) -> Word {
-    std::array::from_fn(|i| b.ins().bxor(x[i], y[i]))
+    std::array::from_fn(|i| match (constant(b, x[i]), constant(b, y[i])) {
+        (Some(0), _) => y[i],
+        (_, Some(0)) => x[i],
+        _ => b.ins().bxor(x[i], y[i]),
+    })
 }
 
 pub fn emit_u256_not(b: Builder, x: Word) -> Word {
-    x.map(|x| b.ins().bnot(x))
+    x.map(|x| match constant(b, x) {
+        Some(x) => b.ins().iconst(I64, !x as i64),
+        None => b.ins().bnot(x),
+    })
+}
+
+/// A carry or a borrow: an `I8`, 0 or 1, or `None` if it is known to be 0.
+type Carry = Option<Value>;
+
+fn emit_add_with_carry(b: Builder, x: Value, y: Value, carry: Carry) -> (Value, Carry) {
+    let (r, carry) = match (constant(b, x), constant(b, y), carry) {
+        (Some(0), _, None) => return (y, None),
+        (_, Some(0), None) => return (x, None),
+        (Some(0), Some(0), Some(carry)) => return (b.ins().uextend(I64, carry), None),
+        (Some(0), Some(u64::MAX), Some(carry)) | (Some(u64::MAX), Some(0), Some(carry)) => {
+            let carry_word = b.ins().uextend(I64, carry);
+            return (b.ins().iadd_imm_s(carry_word, -1), Some(carry));
+        }
+        (_, _, None) => b.ins().uadd_overflow(x, y),
+        (_, _, Some(carry)) => b.ins().uadd_overflow_cin(x, y, carry),
+    };
+    (r, Some(carry))
+}
+
+fn emit_sub_with_borrow(b: Builder, x: Value, y: Value, borrow: Carry) -> (Value, Carry) {
+    let (r, borrow) = match (constant(b, x), constant(b, y), borrow) {
+        (_, Some(0), None) => return (x, None),
+        (Some(0), Some(0), Some(borrow)) => {
+            let borrow_word = b.ins().uextend(I64, borrow);
+            return (b.ins().ineg(borrow_word), Some(borrow));
+        }
+        (_, _, None) => b.ins().usub_overflow(x, y),
+        (_, _, Some(borrow)) => b.ins().usub_overflow_bin(x, y, borrow),
+    };
+    (r, Some(borrow))
 }
 
 pub fn emit_u256_add(b: Builder, x: Word, y: Word) -> Word {
-    let (r0, c) = b.ins().uadd_overflow(x[0], y[0]);
-    let (r1, c) = b.ins().uadd_overflow_cin(x[1], y[1], c);
-    let (r2, c) = b.ins().uadd_overflow_cin(x[2], y[2], c);
-    let (r3, _) = b.ins().uadd_overflow_cin(x[3], y[3], c);
-    [r0, r1, r2, r3]
-}
-
-/// The difference, and whether `x < y`.
-fn emit_u256_sub_borrow(b: Builder, x: Word, y: Word) -> (Word, Value) {
-    let (r0, c) = b.ins().usub_overflow(x[0], y[0]);
-    let (r1, c) = b.ins().usub_overflow_bin(x[1], y[1], c);
-    let (r2, c) = b.ins().usub_overflow_bin(x[2], y[2], c);
-    let (r3, c) = b.ins().usub_overflow_bin(x[3], y[3], c);
-    ([r0, r1, r2, r3], c)
+    let mut carry = None;
+    std::array::from_fn(|i| {
+        let r;
+        (r, carry) = emit_add_with_carry(b, x[i], y[i], carry);
+        r
+    })
 }
 
 pub fn emit_u256_sub(b: Builder, x: Word, y: Word) -> Word {
-    emit_u256_sub_borrow(b, x, y).0
+    let mut borrow = None;
+    std::array::from_fn(|i| {
+        let r;
+        (r, borrow) = emit_sub_with_borrow(b, x[i], y[i], borrow);
+        r
+    })
 }
 
 /// Both halves of the product, the low one first.
@@ -73,44 +133,84 @@ fn emit_u64_mul_wide(b: Builder, x: Value, y: Value) -> (Value, Value) {
 
 pub fn emit_u256_mul(b: Builder, x: Word, y: Word) -> Word {
     // Schoolbook multiplication, one limb of `y` after the other. What only affects bits above 256 is left out.
-    let (r0, h0) = emit_u64_mul_wide(b, x[0], y[0]);
-    let (l1, h1) = emit_u64_mul_wide(b, x[1], y[0]);
-    let (l2, h2) = emit_u64_mul_wide(b, x[2], y[0]);
-    let l3 = b.ins().imul(x[3], y[0]);
-    let (r1, c) = b.ins().uadd_overflow(l1, h0);
-    let (r2, c) = b.ins().uadd_overflow_cin(l2, h1, c);
-    let (r3, _) = b.ins().uadd_overflow_cin(l3, h2, c);
-
-    let (l0, h0) = emit_u64_mul_wide(b, x[0], y[1]);
-    let (l1, h1) = emit_u64_mul_wide(b, x[1], y[1]);
-    let l2 = b.ins().imul(x[2], y[1]);
-    let (r1, c) = b.ins().uadd_overflow(r1, l0);
-    let (r2, c) = b.ins().uadd_overflow_cin(r2, l1, c);
-    let (r3, _) = b.ins().uadd_overflow_cin(r3, l2, c);
-    let (r2, c) = b.ins().uadd_overflow(r2, h0);
-    let (r3, _) = b.ins().uadd_overflow_cin(r3, h1, c);
-
-    let (l0, h0) = emit_u64_mul_wide(b, x[0], y[2]);
-    let l1 = b.ins().imul(x[1], y[2]);
-    let (r2, c) = b.ins().uadd_overflow(r2, l0);
-    let (r3, _) = b.ins().uadd_overflow_cin(r3, l1, c);
-    let r3 = b.ins().iadd(r3, h0);
-
-    let l0 = b.ins().imul(x[0], y[3]);
-    [r0, r1, r2, b.ins().iadd(r3, l0)]
+    let zero = b.ins().iconst(I64, 0);
+    let mut r = [zero; 4];
+    for j in (0..4).filter(|&j| constant(b, y[j]) != Some(0)).collect::<Vec<_>>() {
+        let (mut low, mut high) = ([zero; 4], [zero; 4]);
+        for i in (0..4 - j).filter(|&i| constant(b, x[i]) != Some(0)).collect::<Vec<_>>() {
+            if i + j == 3 {
+                low[3] = b.ins().imul(x[i], y[j]);
+            } else {
+                (low[i + j], high[i + j + 1]) = emit_u64_mul_wide(b, x[i], y[j]);
+            }
+        }
+        r = emit_u256_add(b, r, low);
+        r = emit_u256_add(b, r, high);
+    }
+    r
 }
 
 // Comparisons return an `I8`, 0 or 1, which a branch can use directly.
 
 pub fn emit_u256_lt(b: Builder, x: Word, y: Word) -> Value {
-    emit_u256_sub_borrow(b, x, y).1
+    emit_less(b, &x, &y)
+}
+
+/// Whether `x < y`, for as many limbs as they have.
+fn emit_less(b: Builder, mut x: &[Value], mut y: &[Value]) -> Value {
+    let is_zero = |b: &FunctionBuilder, v: &Value| constant(b, *v) == Some(0);
+    let mut len = x.len();
+    while len > 1 && is_zero(b, &x[len - 1]) && is_zero(b, &y[len - 1]) {
+        len -= 1;
+    }
+    (x, y) = (&x[..len], &y[..len]);
+    // If the other number has a bit in limbs where this one has none, that decides.
+    let used = |b: &FunctionBuilder, v: &[Value]| v.iter().rposition(|v| !is_zero(b, v)).map_or(1, |i| i + 1);
+    let (used_x, used_y) = (used(b, x), used(b, y));
+    if used_y < len {
+        let above = emit_any_bit(b, &x[used_y..]);
+        let none_above = b.ins().icmp_imm_s(IntCC::Equal, above, 0);
+        let less = emit_less(b, &x[..used_y], &y[..used_y]);
+        return b.ins().band(none_above, less);
+    }
+    if used_x < len {
+        let above = emit_any_bit(b, &y[used_x..]);
+        let any_above = b.ins().icmp_imm_s(IntCC::NotEqual, above, 0);
+        let less = emit_less(b, &x[..used_x], &y[..used_x]);
+        return b.ins().bor(any_above, less);
+    }
+    if len == 1 {
+        return b.ins().icmp(IntCC::UnsignedLessThan, x[0], y[0]);
+    }
+    let mut borrow = None;
+    for (x, y) in x.iter().zip(y) {
+        borrow = emit_sub_with_borrow(b, *x, *y, borrow).1;
+    }
+    borrow.unwrap_or_else(|| b.ins().iconst(I8, 0))
 }
 
 pub fn emit_u256_slt(b: Builder, mut x: Word, mut y: Word) -> Value {
-    // With the sign bits flipped, unsigned order is the signed order.
-    x[3] = b.ins().bxor_imm_u(x[3], 1 << 63);
-    y[3] = b.ins().bxor_imm_u(y[3], 1 << 63);
-    emit_u256_lt(b, x, y)
+    let is_positive = |b: &FunctionBuilder, v: Value| constant(b, v).is_some_and(|v| v >> 63 == 0);
+    match (is_positive(b, x[3]), is_positive(b, y[3])) {
+        (true, true) => emit_less(b, &x, &y),
+        // A negative number is also the higher one if read as unsigned.
+        (false, true) => {
+            let negative = b.ins().icmp_imm_s(IntCC::SignedLessThan, x[3], 0);
+            let less = emit_less(b, &x, &y);
+            b.ins().bor(negative, less)
+        }
+        (true, false) => {
+            let positive = b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, y[3], 0);
+            let less = emit_less(b, &x, &y);
+            b.ins().band(positive, less)
+        }
+        (false, false) => {
+            // With the sign bits flipped, unsigned order is the signed order.
+            x[3] = b.ins().bxor_imm_u(x[3], 1 << 63);
+            y[3] = b.ins().bxor_imm_u(y[3], 1 << 63);
+            emit_less(b, &x, &y)
+        }
+    }
 }
 
 pub fn emit_u256_eq(b: Builder, x: Word, y: Word) -> Value {
@@ -119,14 +219,18 @@ pub fn emit_u256_eq(b: Builder, x: Word, y: Word) -> Value {
 }
 
 pub fn emit_u256_iszero(b: Builder, x: Word) -> Value {
-    let any = emit_any_bit(b, x);
+    let any = emit_any_bit(b, &x);
     b.ins().icmp_imm_s(IntCC::Equal, any, 0)
 }
 
-/// Not zero if any bit of the four values is set.
-pub fn emit_any_bit(b: Builder, v: [Value; 4]) -> Value {
-    let (low, high) = (b.ins().bor(v[0], v[1]), b.ins().bor(v[2], v[3]));
-    b.ins().bor(low, high)
+/// Not zero if any bit of these values is set.
+pub fn emit_any_bit(b: Builder, v: &[Value]) -> Value {
+    let mut v: Vec<Value> = v.iter().copied().filter(|&v| constant(b, v) != Some(0)).collect();
+    // In pairs, so that they do not all wait for each other.
+    while v.len() > 1 {
+        v = v.chunks(2).map(|v| if let [x, y] = *v { b.ins().bor(x, y) } else { v[0] }).collect();
+    }
+    v.pop().unwrap_or_else(|| b.ins().iconst(I64, 0))
 }
 
 pub fn emit_u256_shl(b: Builder, n: Word, x: Word) -> Word {
@@ -161,6 +265,26 @@ fn emit_u256_shift(
     forth: impl Fn(Builder, Value, Value) -> Value,
     back: impl Fn(Builder, Value, Value) -> Value,
 ) -> Word {
+    if let Some(n) = u256_constant(b, n) {
+        let [n @ 0..256, 0, 0, 0] = n else { return [fill; 4] };
+        let (limbs, bits) = (n as usize / 64, n as i64 % 64);
+        // By whole limbs.
+        let from = |i: usize| if i < limbs { fill } else { x[i - limbs] };
+        return std::array::from_fn(|i| {
+            let (this, before) = (from(i), if i == 0 { fill } else { from(i - 1) });
+            if bits == 0 || constant(b, this) == Some(0) && constant(b, before) == Some(0) {
+                return this;
+            }
+            let (forth_by, back_by) = (b.ins().iconst(I64, bits), b.ins().iconst(I64, 64 - bits));
+            let kept = forth(b, this, forth_by);
+            let received = back(b, before, back_by);
+            match (constant(b, this), constant(b, before)) {
+                (Some(0), _) => received,
+                (_, Some(0)) => kept,
+                _ => b.ins().bor(kept, received),
+            }
+        });
+    }
     // By whole limbs: by 2 if bit 7 of `n` is set, and by 1 if bit 6 is.
     let mut r = x;
     for limbs in [2, 1] {
@@ -184,7 +308,7 @@ fn emit_u256_shift(
         b.ins().bor(kept, received)
     });
     let from_256 = b.ins().ushr_imm_u(n[0], 8);
-    let all_out = emit_any_bit(b, [from_256, n[1], n[2], n[3]]);
+    let all_out = emit_any_bit(b, &[from_256, n[1], n[2], n[3]]);
     r.map(|r| b.ins().select(all_out, fill, r))
 }
 
@@ -199,7 +323,7 @@ pub fn emit_u256_byte(b: Builder, i: Word, x: Word) -> Word {
     let limb = b.ins().ushr(limb, below);
     let byte = b.ins().band_imm_u(limb, 0xff);
     let from_32 = b.ins().ushr_imm_u(i[0], 5);
-    let outside = emit_any_bit(b, [from_32, i[1], i[2], i[3]]);
+    let outside = emit_any_bit(b, &[from_32, i[1], i[2], i[3]]);
     let zero = b.ins().iconst(I64, 0);
     let byte = b.ins().select(outside, zero, byte);
     emit_u256_from_u64(b, byte)
@@ -232,22 +356,22 @@ pub fn emit_u256_clz(b: Builder, x: Word) -> Word {
 // Contracts choose the offsets into EVM memory and call data, and a `host::Address` is just bytes.
 const UNALIGNED: MemFlagsData = MemFlagsData::new().with_notrap();
 
-pub fn emit_u256_load_big_endian(b: Builder, pointer: Value) -> Word {
+pub fn emit_u256_load_big_endian(b: Builder, pointer: Value, offset: i32) -> Word {
     std::array::from_fn(|limb| {
-        let bytes = b.ins().load(I64, UNALIGNED, pointer, 24 - 8 * limb as i32);
+        let bytes = b.ins().load(I64, UNALIGNED, pointer, offset + 24 - 8 * limb as i32);
         b.ins().bswap(bytes)
     })
 }
 
-pub fn emit_u256_store_big_endian(b: Builder, pointer: Value, x: Word) {
+pub fn emit_u256_store_big_endian(b: Builder, pointer: Value, offset: i32, x: Word) {
     for (limb, value) in x.into_iter().enumerate() {
         let bytes = b.ins().bswap(value);
-        b.ins().store(UNALIGNED, bytes, pointer, 24 - 8 * limb as i32);
+        b.ins().store(UNALIGNED, bytes, pointer, offset + 24 - 8 * limb as i32);
     }
 }
 
-pub fn emit_u256_store_lowest_byte(b: Builder, pointer: Value, x: Word) {
-    b.ins().istore8(UNALIGNED, x[0], pointer, 0);
+pub fn emit_u256_store_lowest_byte(b: Builder, pointer: Value, offset: i32, x: Word) {
+    b.ins().istore8(UNALIGNED, x[0], pointer, offset);
 }
 
 /// Loads a `host::Address`, which is big-endian.
@@ -263,14 +387,14 @@ pub fn emit_u256_load_evm_address(b: Builder, pointer: Value) -> Word {
     [low, middle, high, zero]
 }
 
-/// The end of `len` bytes that start at `offset`, or the highest `u64` if it is beyond that.
-pub fn emit_end_of_access(b: Builder, offset: Word, len: u64) -> Value {
-    let len = b.ins().iconst(I64, len as i64);
-    let (end, wraps) = b.ins().uadd_overflow(offset[0], len);
-    let wraps = b.ins().uextend(I64, wraps);
-    let exceeds_u64 = emit_any_bit(b, [wraps, offset[1], offset[2], offset[3]]);
-    let highest = b.ins().iconst(I64, -1);
-    b.ins().select(exceeds_u64, highest, end)
+/// Not zero if `offset` is at least 2^63, which is beyond the end of any memory. Below that, adding a length does not
+/// wrap around.
+pub fn emit_is_far(b: Builder, offset: Word) -> Value {
+    let bit_63 = match constant(b, offset[0]) {
+        Some(low) => b.ins().iconst(I64, (low >> 63) as i64),
+        None => b.ins().ushr_imm_u(offset[0], 63),
+    };
+    emit_any_bit(b, &[bit_63, offset[1], offset[2], offset[3]])
 }
 
 #[cfg(test)]
@@ -353,19 +477,48 @@ mod tests {
         numbers().into_iter().flat_map(|x| numbers().into_iter().map(move |y| [x, y]))
     }
 
+    /// Compares `op` with `expected` while some limbs are constant, for which there is other code.
+    fn check_constants<const N: usize>(op: impl Fn(Builder, [Word; N]) -> Word, expected: impl Fn([U256; N]) -> U256) {
+        const LIMBS: [u64; 4] = [0, 1, 1 << 63, u64::MAX];
+        let digit = |n: usize, base: usize, i: usize| n / base.pow(i as u32) % base;
+        // All combinations for one operand. For two, the steps are prime, so that every limb takes every value.
+        let [step_of_constants, step_of_operands] = if N == 1 { [1, 1] } else { [389, 211] };
+        for constants in (0..5usize.pow(4 * N as u32)).step_by(step_of_constants) {
+            let constant = |i| LIMBS.get(digit(constants, 5, i)).copied();
+            let with_constants = |b: Builder, mut operands: [Word; N]| {
+                for (i, limb) in operands.as_flattened_mut().iter_mut().enumerate() {
+                    *limb = constant(i).map_or(*limb, |constant| b.ins().iconst(I64, constant as i64));
+                }
+                op(b, operands)
+            };
+            let operands = (0..4usize.pow(4 * N as u32)).step_by(step_of_operands).map(|n| {
+                let limb = |i| constant(i).unwrap_or(LIMBS[digit(n, 4, i)]);
+                std::array::from_fn(|word| U256::from_limbs(std::array::from_fn(|i| limb(4 * word + i))))
+            });
+            check(with_constants, &expected, operands);
+        }
+    }
+
+    /// Compares `op` with `expected` for operands that are only known at run time, and with constants.
+    fn check_pairs(op: impl Fn(Builder, [Word; 2]) -> Word, expected: impl Fn([U256; 2]) -> U256) {
+        check(&op, &expected, pairs());
+        check_constants(op, expected);
+    }
+
     #[test]
     fn bitwise() {
-        check(|b, [x, y]| emit_u256_and(b, x, y), |[x, y]| x & y, pairs());
-        check(|b, [x, y]| emit_u256_or(b, x, y), |[x, y]| x | y, pairs());
-        check(|b, [x, y]| emit_u256_xor(b, x, y), |[x, y]| x ^ y, pairs());
+        check_pairs(|b, [x, y]| emit_u256_and(b, x, y), |[x, y]| x & y);
+        check_pairs(|b, [x, y]| emit_u256_or(b, x, y), |[x, y]| x | y);
+        check_pairs(|b, [x, y]| emit_u256_xor(b, x, y), |[x, y]| x ^ y);
         check(|b, [x]| emit_u256_not(b, x), |[x]| !x, numbers().into_iter().map(|x| [x]));
+        check_constants(|b, [x]| emit_u256_not(b, x), |[x]| !x);
     }
 
     #[test]
     fn arithmetic() {
-        check(|b, [x, y]| emit_u256_add(b, x, y), |[x, y]| x.wrapping_add(y), pairs());
-        check(|b, [x, y]| emit_u256_sub(b, x, y), |[x, y]| x.wrapping_sub(y), pairs());
-        check(|b, [x, y]| emit_u256_mul(b, x, y), |[x, y]| x.wrapping_mul(y), pairs());
+        check_pairs(|b, [x, y]| emit_u256_add(b, x, y), |[x, y]| x.wrapping_add(y));
+        check_pairs(|b, [x, y]| emit_u256_sub(b, x, y), |[x, y]| x.wrapping_sub(y));
+        check_pairs(|b, [x, y]| emit_u256_mul(b, x, y), |[x, y]| x.wrapping_mul(y));
     }
 
     #[test]
@@ -388,10 +541,30 @@ mod tests {
             let zero = emit_u256_iszero(b, x);
             emit_u256_from_flag(b, zero)
         };
-        check(less, |[x, y]| U256::from(x < y), pairs());
-        check(signed_less, |[x, y]| U256::from(signed(x) < signed(y)), pairs());
-        check(equal, |[x, y]| U256::from(x == y), pairs());
+        check_pairs(less, |[x, y]| U256::from(x < y));
+        check_pairs(signed_less, |[x, y]| U256::from(signed(x) < signed(y)));
+        check_pairs(equal, |[x, y]| U256::from(x == y));
         check(zero, |[x]| U256::from(x.is_zero()), numbers().into_iter().map(|x| [x]));
+    }
+
+    #[test]
+    fn far_offsets() {
+        let far = |b: Builder, [offset]: [Word; 1]| {
+            let far = emit_is_far(b, offset);
+            let is_far = b.ins().icmp_imm_s(IntCC::NotEqual, far, 0);
+            emit_u256_from_flag(b, is_far)
+        };
+        let expected = |[offset]: [U256; 1]| U256::from(offset >= U256::ONE << 63);
+        let around = [(1u64 << 63) - 1, 1 << 63, (1 << 63) + 1].map(U256::from);
+        check(far, expected, numbers().into_iter().chain(around).map(|x| [x]));
+        check_constants(far, expected);
+        for x in around {
+            let constant = |b: Builder, _: [Word; 1]| {
+                let x = emit_u256_constant(b, x.into_limbs());
+                far(b, [x])
+            };
+            check(constant, |_| expected([x]), [[x]].into_iter());
+        }
     }
 
     type Shift = (fn(Builder, Word, Word) -> Word, fn(U256, usize) -> U256);

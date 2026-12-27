@@ -25,6 +25,17 @@ pub enum Instruction {
     DELEGATECALL, CREATE2, STATICCALL, REVERT, INVALID, SELFDESTRUCT,
 }
 
+impl Instruction {
+    /// How many bytes of EVM memory it accesses at the offset on top of the EVM stack, if it always is this many.
+    pub fn evm_memory_access(self) -> Option<u64> {
+        match self {
+            Instruction::MLOAD | Instruction::MSTORE => Some(32),
+            Instruction::MSTORE8 => Some(1),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct OpInfo {
     pub instruction: Instruction,

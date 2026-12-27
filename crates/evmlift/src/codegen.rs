@@ -2,18 +2,21 @@
 //! on becomes a block parameter.
 
 use crate::Options;
-use crate::analysis::{CallGraph, EVM_STACK_LIMIT, GasSegment, gas_segments};
+use crate::analysis::{CallGraph, EVM_STACK_LIMIT, GasSegment, evm_memory_at_entry, gas_segments};
 use crate::clif::{self, Word};
 use crate::helpers::{self, Ctx, Helper, Purpose, Status};
 use crate::host::{Env, Host};
-use crate::lift::{AV, Copy, Edge, Exit, Insn, Lifted, LiftedFn, Limbs};
+use crate::lift::{AV, Copy, Edge, Exit, Insn, Lifted, LiftedFn, Limbs, small};
 use crate::native_stack::native_stack_left;
 use crate::opcode::{self, Instruction, OpInfo};
 use crate::unwind::{self, UnwindTable};
 use cranelift_codegen::CompiledCode;
 use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{self, AbiParam, Block, InstBuilder, MemFlagsData, Signature, StackSlot, Value, types::*};
+use cranelift_codegen::ir::{
+    self, AbiParam, Block, Inst, InstBuilder, InstructionData, MemFlagsData, Opcode, Signature, StackSlot, Value,
+    types::*,
+};
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -140,6 +143,7 @@ fn define_functions(
         let id = module.declare_function(&format!("f{f}"), Linkage::Local, &interface.signature(convention))?;
         callees.functions.push((id, interface));
     }
+    let evm_memory = evm_memory_at_entry(lifted);
     let mut context = module.make_context();
     let mut builder = FunctionBuilderContext::new();
     let mut code = Vec::new();
@@ -149,7 +153,7 @@ fn define_functions(
         let id = callees.functions[f].0;
         context.func.signature = module.declarations().get_function_decl(id).signature.clone();
         let b = FunctionBuilder::new(&mut context.func, &mut builder);
-        Generator::generate(lifted, &graph, &callees, f, module, b);
+        Generator::generate(lifted, &graph, &callees, &evm_memory[f], f, module, b);
         context.compile(module.isa(), &mut Default::default())?;
         inspect(&context.func);
         let compiled = context.compiled_code().unwrap();
@@ -251,6 +255,8 @@ enum SlotValue {
     Word(Word),
     /// 0 or 1, as an `I8`.
     Flag(Value),
+    /// The opposite of a flag.
+    NotFlag(Value),
     /// What the slot with this index held where the block starts. Its variables are only read if the value is used.
     AtEntry(usize),
     ReturnAddress,
@@ -276,6 +282,26 @@ struct Generator<'a, 'b> {
     /// Block that returns to our caller after a callee has ended the contract.
     ended: Option<Block>,
     scratch_slot: Option<StackSlot>,
+    /// EVM memory is known to have at least this many bytes.
+    evm_memory_end: u64,
+    /// The sums of a word and a constant that this block computed.
+    sums: HashMap<Word, (Word, u64)>,
+    /// The words read from `slots_at_entry` in this block. Reading one again would give other values, although equal
+    /// ones, and hide that two pointers have the same base.
+    words_at_entry: HashMap<usize, Word>,
+    /// The bounds checks of EVM memory that this block made.
+    checks: Vec<EvmMemoryCheck>,
+}
+
+/// EVM memory holds `len` bytes from `start` on, which is `first + offset` without wrapping around. `None` is zero.
+struct EvmMemoryCheck {
+    first: Option<Word>,
+    offset: u64,
+    start: Option<Word>,
+    len: u64,
+    /// The constant that decides how many bytes the last check in this gas segment covers. Raising it covers later
+    /// accesses too: nothing in a segment observes that EVM memory grows early.
+    end: Option<Inst>,
 }
 
 impl<'a, 'b> Generator<'a, 'b> {
@@ -283,6 +309,7 @@ impl<'a, 'b> Generator<'a, 'b> {
         lifted: &'a Lifted,
         graph: &'a CallGraph,
         callees: &'a Callees,
+        evm_memory_at_entry: &[u64],
         current_function: usize,
         module: &'a mut JITModule,
         mut b: FunctionBuilder<'b>,
@@ -330,6 +357,10 @@ impl<'a, 'b> Generator<'a, 'b> {
             halts: Vec::new(),
             ended: None,
             scratch_slot: None,
+            evm_memory_end: 0,
+            sums: HashMap::new(),
+            words_at_entry: HashMap::new(),
+            checks: Vec::new(),
         };
         // These include every function that can recurse. For the others, the check in `NativeCode::run` is enough.
         if graph.checks_evm_stack_limit[current_function] {
@@ -342,6 +373,8 @@ impl<'a, 'b> Generator<'a, 'b> {
         }
         for (i, copy) in copies.iter().enumerate() {
             g.b.switch_to_block(g.blocks[i]);
+            assert_ne!(evm_memory_at_entry[i], u64::MAX, "the lifter only makes copies that another one leads to");
+            g.evm_memory_end = evm_memory_at_entry[i];
             g.block_copy(copy);
         }
         for (status, block) in std::mem::take(&mut g.halts) {
@@ -361,6 +394,9 @@ impl<'a, 'b> Generator<'a, 'b> {
     }
 
     fn block_copy(&mut self, copy: &Copy) {
+        self.sums.clear();
+        self.words_at_entry.clear();
+        self.checks.clear();
         self.evm_stack.clear();
         self.evm_stack.extend(copy.entry.iter().enumerate().map(|(i, v)| match *v {
             AV::Label(pc) => SlotValue::Constant([pc as u64, 0, 0, 0]),
@@ -380,20 +416,22 @@ impl<'a, 'b> Generator<'a, 'b> {
             for ins in &self.lifted.code.insns[insns] {
                 self.instruction(ins);
             }
+            self.close_evm_memory_checks();
         }
         match copy.exit {
             Exit::Halt => {} // the last instruction ended the contract
             Exit::Jump(edge) => self.follow(edge),
             Exit::Branch { taken, fall } => {
-                let condition = match self.pop() {
-                    SlotValue::Flag(flag) => flag,
+                let (condition, if_set, if_not) = match self.pop() {
+                    SlotValue::Flag(flag) => (flag, taken, fall),
+                    SlotValue::NotFlag(flag) => (flag, fall, taken),
                     v => {
                         let word = self.word(v);
-                        clif::emit_any_bit(&mut self.b, word)
+                        (clif::emit_any_bit(&mut self.b, &word), taken, fall)
                     }
                 };
                 self.define_slots_at_entry(&[taken, fall]);
-                self.b.ins().brif(condition, self.blocks[taken], &[], self.blocks[fall], &[]);
+                self.b.ins().brif(condition, self.blocks[if_set], &[], self.blocks[if_not], &[]);
             }
         }
     }
@@ -596,7 +634,7 @@ impl<'a, 'b> Generator<'a, 'b> {
                 return;
             }
 
-            Instruction::ADD => self.binary(clif::emit_u256_add),
+            Instruction::ADD => self.add(),
             Instruction::MUL => self.binary(clif::emit_u256_mul),
             Instruction::SUB => self.binary(clif::emit_u256_sub),
             Instruction::AND => self.binary(clif::emit_u256_and),
@@ -620,7 +658,8 @@ impl<'a, 'b> Generator<'a, 'b> {
             Instruction::SGT => self.comparison(|b, x, y| clif::emit_u256_slt(b, y, x)),
             Instruction::EQ => self.comparison(clif::emit_u256_eq),
             Instruction::ISZERO => match self.pop() {
-                SlotValue::Flag(flag) => SlotValue::Flag(self.b.ins().bxor_imm_u(flag, 1)),
+                SlotValue::Flag(flag) => SlotValue::NotFlag(flag),
+                SlotValue::NotFlag(flag) => SlotValue::Flag(flag),
                 v => {
                     let x = self.word(v);
                     SlotValue::Flag(clif::emit_u256_iszero(&mut self.b, x))
@@ -634,21 +673,24 @@ impl<'a, 'b> Generator<'a, 'b> {
 
             Instruction::MLOAD => {
                 let offset = self.pop_word();
-                let pointer = self.evm_memory(info.instruction, offset, 32);
-                SlotValue::Word(clif::emit_u256_load_big_endian(&mut self.b, pointer))
+                let (pointer, offset) = self.evm_memory(info.instruction, offset);
+                SlotValue::Word(clif::emit_u256_load_big_endian(&mut self.b, pointer, offset))
             }
             Instruction::MSTORE => {
                 let (offset, x) = (self.pop_word(), self.pop_word());
-                let pointer = self.evm_memory(info.instruction, offset, 32);
-                return clif::emit_u256_store_big_endian(&mut self.b, pointer, x);
+                let (pointer, offset) = self.evm_memory(info.instruction, offset);
+                return clif::emit_u256_store_big_endian(&mut self.b, pointer, offset, x);
             }
             Instruction::MSTORE8 => {
                 let (offset, x) = (self.pop_word(), self.pop_word());
-                let pointer = self.evm_memory(info.instruction, offset, 1);
-                return clif::emit_u256_store_lowest_byte(&mut self.b, pointer, x);
+                let (pointer, offset) = self.evm_memory(info.instruction, offset);
+                return clif::emit_u256_store_lowest_byte(&mut self.b, pointer, offset, x);
             }
             Instruction::CALLDATALOAD => self.calldataload(),
-            Instruction::MSIZE => self.u64_in_ctx(offset_of!(Ctx<()>, memory.size)),
+            Instruction::MSIZE => {
+                self.close_evm_memory_checks();
+                self.u64_in_ctx(offset_of!(Ctx<()>, memory.size))
+            }
             Instruction::CALLDATASIZE => self.u64_in_ctx(offset_of!(Ctx<()>, input.len)),
             Instruction::CODESIZE => self.u64_in_ctx(offset_of!(Ctx<()>, code.len)),
 
@@ -768,39 +810,117 @@ impl<'a, 'b> Generator<'a, 'b> {
         }
     }
 
-    /// Pointer to `len` bytes of EVM memory from `offset` on. Grows the EVM memory if it does not hold them yet.
-    fn evm_memory(&mut self, instruction: Instruction, offset: Word, len: u64) -> Value {
-        let end = clif::emit_end_of_access(&mut self.b, offset, len);
-        let size = self.load_from_ctx(offset_of!(Ctx<()>, memory.size));
-        let must_grow = self.b.ins().icmp(IntCC::UnsignedGreaterThan, end, size);
+    fn add(&mut self) -> SlotValue {
+        let (x, y) = (self.pop_word(), self.pop_word());
+        let sum = clif::emit_u256_add(&mut self.b, x, y);
+        for (x, y) in [(x, y), (y, x)] {
+            if let Some(y) = clif::u256_constant(&self.b, y).and_then(small) {
+                let (x, before) = self.sums.get(&x).copied().unwrap_or((x, 0));
+                if let Some(offset) = small([before + y, 0, 0, 0]) {
+                    self.sums.insert(sum, (x, offset));
+                }
+            }
+        }
+        SlotValue::Word(sum)
+    }
+
+    /// From here on, growing EVM memory earlier than the contract does could be observed.
+    fn close_evm_memory_checks(&mut self) {
+        self.checks.iter_mut().for_each(|check| check.end = None);
+    }
+
+    /// Pointer to the EVM memory that `instruction` accesses at `offset`, as a base and an offset from it. Grows the
+    /// EVM memory if it does not hold these bytes yet.
+    fn evm_memory(&mut self, instruction: Instruction, offset: Word) -> (Value, i32) {
+        let (first, constant) = match clif::u256_constant(&self.b, offset).and_then(small) {
+            Some(constant) => (None, constant),
+            None => self.sums.get(&offset).map_or((Some(offset), 0), |&(first, constant)| (Some(first), constant)),
+        };
+        // Not one that starts at a higher offset, because from there down to this one, the address may wrap around.
+        let known = self.checks.iter().rposition(|c| c.first == first && c.offset <= constant);
+        let i = known.unwrap_or(self.checks.len());
+        if known.is_none() {
+            self.checks.push(match first {
+                None => EvmMemoryCheck { first, offset: 0, start: None, len: self.evm_memory_end, end: None },
+                Some(_) => EvmMemoryCheck { first, offset: constant, start: Some(offset), len: 0, end: None },
+            });
+        }
+        let EvmMemoryCheck { offset: checked, start, len, end, .. } = self.checks[i];
+        let from_start = constant - checked;
+        let needed = from_start + instruction.evm_memory_access().unwrap();
+        if needed > len {
+            let end = match end {
+                Some(end) => {
+                    let imm = (needed as i64).into();
+                    self.b.func.dfg.insts[end] = InstructionData::UnaryImm { opcode: Opcode::Iconst, imm };
+                    end
+                }
+                None => self.check_evm_memory(instruction, start, needed, len > 0),
+            };
+            self.checks[i].len = needed;
+            self.checks[i].end = Some(end);
+        }
+        let first_byte = self.load_from_ctx(offset_of!(Ctx<()>, memory.first_byte));
+        let pointer = start.map_or(first_byte, |start| self.b.ins().iadd(first_byte, start[0]));
+        (pointer, from_start as i32)
+    }
+
+    /// Grows EVM memory if it does not hold `len` bytes from `start` on. Returns the instruction with the constant
+    /// `len`.
+    fn check_evm_memory(&mut self, instruction: Instruction, start: Option<Word>, len: u64, holds_start: bool) -> Inst {
         let (grow, next) = (self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(grow);
+        let len = self.b.ins().iconst(I64, len as i64);
+        let mut end = len;
+        let mut is_far = None;
+        if let Some(start) = start {
+            end = self.b.ins().iadd(start[0], len);
+            if !holds_start {
+                let far = clif::emit_is_far(&mut self.b, start);
+                let near = self.b.create_block();
+                self.b.ins().brif(far, grow, &[], near, &[]);
+                self.b.switch_to_block(near);
+                is_far = Some(far);
+            }
+        }
+        let size = self.load_from_ctx(offset_of!(Ctx<()>, memory.size));
+        let must_grow = self.b.ins().icmp(IntCC::UnsignedGreaterThan, end, size);
         self.b.ins().brif(must_grow, grow, &[], next, &[]);
 
         self.b.switch_to_block(grow);
-        // If the true end is beyond the highest `u64`, this ends the contract: no gas pays for that much.
+        if let Some(far) = is_far {
+            // No gas pays for this much, so this ends the contract.
+            let highest = self.b.ins().iconst(I64, -1);
+            end = self.b.ins().select(far, highest, end);
+        }
         self.call_helper(instruction, end);
         self.b.ins().jump(next, &[]);
-
         self.b.switch_to_block(next);
-        let first_byte = self.load_from_ctx(offset_of!(Ctx<()>, memory.first_byte));
-        self.b.ins().iadd(first_byte, offset[0])
+        self.b.func.dfg.value_def(len).unwrap_inst()
     }
 
     fn calldataload(&mut self) -> SlotValue {
         let offset = self.pop_word();
-        let end = clif::emit_end_of_access(&mut self.b, offset, 32);
-        let len = self.load_from_ctx(offset_of!(Ctx<()>, input.len));
-        let reaches_past_input = self.b.ins().icmp(IntCC::UnsignedGreaterThan, end, len);
-        let (past_input, within, next) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let far = clif::emit_is_far(&mut self.b, offset);
+        let (near, past_input) = (self.b.create_block(), self.b.create_block());
+        let (within, next) = (self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(past_input);
         let result = std::array::from_fn(|_| self.b.append_block_param(next, I64));
+        if clif::constant(&self.b, far) == Some(0) {
+            self.b.ins().jump(near, &[]);
+        } else {
+            self.b.ins().brif(far, past_input, &[], near, &[]);
+        }
+        self.b.switch_to_block(near);
+        let end = self.b.ins().iadd_imm_s(offset[0], 32);
+        let len = self.load_from_ctx(offset_of!(Ctx<()>, input.len));
+        let reaches_past_input = self.b.ins().icmp(IntCC::UnsignedGreaterThan, end, len);
         self.b.ins().brif(reaches_past_input, past_input, &[], within, &[]);
 
         self.b.switch_to_block(within);
         let input = self.load_from_ctx(offset_of!(Ctx<()>, input.start));
         let pointer = self.b.ins().iadd(input, offset[0]);
-        let word = clif::emit_u256_load_big_endian(&mut self.b, pointer);
+        let word = clif::emit_u256_load_big_endian(&mut self.b, pointer, 0);
         self.b.ins().jump(next, &word.map(Into::into));
 
         self.b.switch_to_block(past_input);
@@ -855,7 +975,14 @@ impl<'a, 'b> Generator<'a, 'b> {
             SlotValue::Constant(c) => clif::emit_u256_constant(&mut self.b, c),
             SlotValue::Word(word) => word,
             SlotValue::Flag(flag) => clif::emit_u256_from_flag(&mut self.b, flag),
-            SlotValue::AtEntry(i) => self.slots_at_entry[i].map(|limb| self.b.use_var(limb)),
+            SlotValue::NotFlag(flag) => {
+                let flag = self.b.ins().bxor_imm_u(flag, 1);
+                clif::emit_u256_from_flag(&mut self.b, flag)
+            }
+            SlotValue::AtEntry(i) => {
+                let read = |limb: Variable| self.b.use_var(limb);
+                *self.words_at_entry.entry(i).or_insert_with(|| self.slots_at_entry[i].map(read))
+            }
             SlotValue::ReturnAddress => unreachable!("the lifter refuses return addresses as data"),
         }
     }
@@ -964,6 +1091,12 @@ mod tests {
         U256::from(n)
     }
 
+    /// Pushes `x` in a way that only the running contract can tell: the mock's call data ends before 0x100, so what is
+    /// read there is zero.
+    fn at_run_time(x: &U256) -> String {
+        format!("0x{x:x} 0x100 CALLDATALOAD XOR ")
+    }
+
     /// A word with four different limbs, so that a test notices if they change places.
     fn wide(n: u64) -> U256 {
         U256::from_limbs([n, n + 1, n + 2, n + 3])
@@ -1021,7 +1154,8 @@ mod tests {
             if name.starts_with("DUP") {
                 continue;
             }
-            // As arguments of a function, the operands are only known at run time.
+            // As arguments of a function, and unknown when compiling.
+            let pushes: String = operands.iter().rev().map(at_run_time).collect();
             let src = format!("@back {pushes} @f JUMP back: 0x0 SSTORE STOP f: {name} SWAP1 JUMP");
             assert_eq!(stored(&src, &[("f", operands.len() as u16, 1)]), [(0, expected)], "{name} at run time");
         }
@@ -1077,6 +1211,116 @@ mod tests {
     }
 
     #[test]
+    fn several_accesses_from_one_pointer() {
+        // One check may cover all accesses before the contract observes gas or size. `f` gets the pointer.
+        let call = |pointer: U256, f: &str| format!("@back {} @f JUMP back: STOP f: {f} JUMP", at_run_time(&pointer));
+        let at = |offset: u64| format!("0x7 DUP2 0x{offset:x} ADD MSTORE");
+        let size = |slot: u64| format!("MSIZE 0x{slot} SSTORE");
+        let functions = &[("f", 1, 0)];
+        for (offsets, sizes) in [([0, 32, 64], [32, 64, 96]), ([64, 0, 32], [96, 96, 96]), ([1, 0, 40], [64, 64, 96])] {
+            let accesses = offsets.map(at);
+            let [a, b, c] = &accesses;
+            let src = call(word(0), &format!("{a} {b} {c} {} POP", size(0)));
+            assert_eq!(stored(&src, functions), [(0, word(sizes[2]))], "{offsets:?}");
+            let src = call(word(0), &format!("{a} {} {b} {} {c} {} POP", size(0), size(1), size(2)));
+            let expected = Vec::from_iter((0..).zip(sizes.map(word)));
+            assert_eq!(stored(&src, functions), expected, "{offsets:?}");
+            // The jumps, and per access five instructions; then EVM memory.
+            let cost = 3 * 6 + 8 + 1 + 1 + 3 * 15 + 2 + 8 + 3 * (sizes[2] / 32);
+            check_cost(&call(word(0), &format!("{} POP", accesses.join(" "))), functions, cost);
+        }
+        // Where the sum wraps around, the lower address is out of reach although the higher one is not.
+        let wraps = U256::MAX - word(31);
+        let end = |f: &str| run(&compile_asm(&call(wraps, f), functions), GAS).status;
+        assert_eq!(end(&format!("{} POP", at(32))), Status::Success);
+        for f in [[at(32), at(0)], [at(0), at(32)], [at(40), at(31)]] {
+            assert_eq!(end(&format!("{} POP", f.join(" "))), Status::OutOfGas, "{f:?}");
+        }
+        // Also if only the lowest limb wraps around.
+        let wraps = word(u64::MAX - 31);
+        for offset in [0, 32, 64] {
+            let contract = compile_asm(&call(wraps, &format!("{} POP", at(offset))), functions);
+            assert_eq!(run(&contract, u64::MAX).status, Status::OutOfGas, "{offset}");
+        }
+    }
+
+    /// Two ways lead to an access at 0x40, and one of them grows EVM memory beyond that before. `ways` gets what each
+    /// does first. On the other way the access has to grow it, in whichever order the compiler sees them.
+    fn check_smaller_way(ways: impl Fn(&str, &str) -> String, functions: &[Function]) {
+        let store = "0x1 0x80 MSTORE";
+        // The mock's call data is not zero at 0, and ends before 0x100.
+        for (offset, first, second) in [(0x100, "", store), (0, store, "")] {
+            let src = format!("0x{offset:x} CALLDATALOAD @second JUMPI {}", ways(first, second));
+            assert_eq!(stored(&src, functions), [(0, word(96))], "{src}");
+        }
+    }
+
+    #[test]
+    fn evm_memory_known_from_earlier_blocks() {
+        // One way to `join` leaves EVM memory smaller than the other.
+        let src = |condition: u64| {
+            format!(
+                "@back 0x{condition:x} @f JUMP back: MSIZE 0x0 SSTORE STOP \
+                 f: 0x1 0x20 MSTORE @more JUMPI @join JUMP more: 0x1 0x80 MSTORE @join JUMP \
+                 join: 0x40 MLOAD POP JUMP"
+            )
+        };
+        for (condition, size) in [(0, 96), (1, 160)] {
+            assert_eq!(stored(&src(condition), &[("f", 1, 0)]), [(0, word(size))], "{condition}");
+        }
+    }
+
+    #[test]
+    fn evm_memory_known_from_all_blocks() {
+        let ways = |first: &str, second: &str| {
+            format!(
+                "{first} @join JUMP second: {second} @join JUMP \
+                 join: 0x40 MLOAD POP MSIZE 0x0 SSTORE STOP"
+            )
+        };
+        check_smaller_way(ways, &[]);
+    }
+
+    #[test]
+    fn evm_memory_known_from_all_calls() {
+        let ways = |first: &str, second: &str| {
+            format!(
+                "{first} @back1 @f JUMP back1: MSIZE 0x0 SSTORE STOP \
+                 second: {second} @back2 @f JUMP back2: MSIZE 0x0 SSTORE STOP f: 0x40 MLOAD POP JUMP"
+            )
+        };
+        check_smaller_way(ways, &[("f", 0, 0)]);
+    }
+
+    #[test]
+    fn evm_memory_known_from_all_tail_calls() {
+        let ways = |first: &str, second: &str| {
+            format!(
+                "@back1 @g JUMP back1: MSIZE 0x0 SSTORE STOP second: @back2 @h JUMP back2: MSIZE 0x0 SSTORE STOP \
+                 g: {first} @f JUMP h: {second} @f JUMP f: 0x40 MLOAD POP JUMP"
+            )
+        };
+        check_smaller_way(ways, &[("f", 0, 0), ("g", 0, 0), ("h", 0, 0)]);
+    }
+
+    #[test]
+    fn evm_memory_known_from_all_calls_that_never_return() {
+        let ways = |first: &str, second: &str| {
+            format!("{first} @f JUMP second: {second} @f JUMP f: 0x40 MLOAD POP MSIZE 0x0 SSTORE STOP")
+        };
+        check_smaller_way(ways, &[("f", 0, 0)]);
+    }
+
+    #[test]
+    fn evm_memory_known_from_a_recursive_call() {
+        // f(1) grows EVM memory before it calls f(0), but not before its own access.
+        let src = "@back 0x1 @f JUMP back: STOP \
+                   f: 0x40 MLOAD POP MSIZE DUP2 SSTORE DUP1 @again JUMPI POP JUMP \
+                   again: 0x1 0x80 MSTORE @end 0x0 @f JUMP end: POP JUMP";
+        assert_eq!(stored(src, &[("f", 1, 0)]), [(1, word(96)), (0, word(160))]);
+    }
+
+    #[test]
     fn evm_memory_out_of_reach() {
         let highest = U256::from(u64::MAX);
         let far =
@@ -1084,7 +1328,7 @@ mod tests {
         for offset in far.into_iter().chain([U256::ONE << 192, U256::MAX]) {
             for access in ["MLOAD", "0x1 SWAP1 MSTORE", "0x1 SWAP1 MSTORE8"] {
                 let constant = format!("0x{offset:x} {access} STOP");
-                let argument = format!("@back 0x{offset:x} @f JUMP back: STOP f: {access} STOP");
+                let argument = format!("@back {} @f JUMP back: STOP f: {access} STOP", at_run_time(&offset));
                 for contract in [compile_asm(&constant, &[]), compile_asm(&argument, &[("f", 1, 0)])] {
                     assert_eq!(run(&contract, u64::MAX).status, Status::OutOfGas, "{offset} {access}");
                 }
@@ -1129,20 +1373,16 @@ mod tests {
             .chain([highest - word(31), highest])
             .chain([64, 128, 192, 255].map(|bit| U256::ONE << bit))
         {
-            let contract = compile_asm(
-                &format!(
-                    "@back 0x{offset:x} @f JUMP back: 0x0 SSTORE CALLDATASIZE \
-                  0x1 SSTORE STOP f: CALLDATALOAD SWAP1 JUMP"
-                ),
-                &[("f", 1, 1)],
-            );
             let expected: [u8; 32] = std::array::from_fn(|i| {
                 offset.checked_add(word(i as u64)).and_then(|o| input.get(o.saturating_to::<usize>())).map_or(0, |b| *b)
             });
             // Longer than the input, so that mixing up the two lengths shows.
-            let code = [0; 300][..].into();
-            let end = run_with(&contract, GAS, |ctx| (ctx.input, ctx.code) = (input.into(), code));
-            assert_eq!(end.stored, [(0, U256::from_be_bytes(expected)), (1, word(70))], "{offset}");
+            for offset in [format!("0x{offset:x}"), at_run_time(&offset)] {
+                let code = [0; 300][..].into();
+                let src = format!("{offset} CALLDATALOAD 0x0 SSTORE CALLDATASIZE 0x1 SSTORE STOP");
+                let end = run_with(&compile_asm(&src, &[]), GAS, |ctx| (ctx.input, ctx.code) = (input.into(), code));
+                assert_eq!(end.stored, [(0, U256::from_be_bytes(expected)), (1, word(70))], "{offset}");
+            }
         }
     }
 

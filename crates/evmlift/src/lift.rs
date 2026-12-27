@@ -103,6 +103,21 @@ pub enum AV {
     V,
 }
 
+/// The value, if it is known and fits in an `i32`, like an offset in a machine instruction.
+fn small_constant(v: &AV) -> Option<u64> {
+    let limbs = match *v {
+        AV::Const(limbs) => limbs,
+        AV::Label(pc) => [pc as u64, 0, 0, 0],
+        AV::Ret | AV::V => return None,
+    };
+    small(limbs)
+}
+
+/// The value, if it leaves room to add another one and still fits in an `i32`.
+pub fn small(limbs: Limbs) -> Option<u64> {
+    matches!(limbs, [..=0x3fff_ffff, 0, 0, 0]).then_some(limbs[0])
+}
+
 /// One entry per EVM stack slot: 0 = data, 1 = return address, 2 + pc = label.
 type Shape = Box<[u32]>;
 
@@ -147,6 +162,8 @@ pub struct Copy {
     pub entry: Vec<AV>,
     pub insns: Range<usize>,
     pub exit: Exit,
+    /// Its accesses at constant offsets leave EVM memory with at least this many bytes.
+    pub evm_memory_end: u64,
 }
 
 #[derive(Debug)]
@@ -402,7 +419,7 @@ impl<'a> Analysis<'a> {
         *n += 1;
         *self.slots_left -= slots;
         let c = self.copies.len();
-        self.copies.push(Copy { block: pc, entry: st.to_vec(), insns: 0..0, exit: Exit::Halt });
+        self.copies.push(Copy { block: pc, entry: st.to_vec(), insns: 0..0, exit: Exit::Halt, evm_memory_end: 0 });
         self.index.insert(key, c);
         self.work.push(c);
         Some(c)
@@ -444,6 +461,7 @@ impl<'a> Analysis<'a> {
         let first = self.code.idx(self.copies[c].block).unwrap();
         let mut st = self.copies[c].entry.clone();
         let mut k = first;
+        let mut evm_memory_end = 0;
         let exit = loop {
             let ins = &self.code.insns[k];
             let op = ins.op;
@@ -465,6 +483,10 @@ impl<'a> Analysis<'a> {
                 };
             }
             let Some(inf) = opcode::info(op, self.spec) else { break Exit::Halt };
+            if let (Some(len), Some(offset)) = (inf.instruction.evm_memory_access(), st.last().and_then(small_constant))
+            {
+                evm_memory_end = evm_memory_end.max(offset + len);
+            }
             self.step(&mut st, ins, inf);
             if inf.terminates {
                 break Exit::Halt;
@@ -476,6 +498,7 @@ impl<'a> Analysis<'a> {
         };
         self.copies[c].insns = first..k;
         self.copies[c].exit = exit;
+        self.copies[c].evm_memory_end = evm_memory_end;
     }
 
     fn step(&mut self, st: &mut Vec<AV>, ins: &Insn, inf: &OpInfo) {
