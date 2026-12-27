@@ -2,7 +2,9 @@
 //! on becomes a block parameter.
 
 use crate::Options;
-use crate::analysis::{CallGraph, EVM_STACK_LIMIT, GasSegment, Maxima, evm_memory_at_entry, fold, gas_segments, limbs};
+use crate::analysis::{
+    CallGraph, EVM_STACK_LIMIT, GasSegment, Maxima, always_fails, evm_memory_at_entry, fold, gas_segments, limbs,
+};
 use crate::clif::{self, Word};
 use crate::helpers::{self, Ctx, Helper, Purpose, Status};
 use crate::host::{Env, Host};
@@ -146,6 +148,7 @@ fn define_functions(
         callees.functions.push((id, interface));
     }
     let evm_memory = evm_memory_at_entry(lifted);
+    let fails = always_fails(lifted);
     let mut context = module.make_context();
     let mut builder = FunctionBuilderContext::new();
     let mut code = Vec::new();
@@ -155,7 +158,7 @@ fn define_functions(
         let id = callees.functions[f].0;
         context.func.signature = module.declarations().get_function_decl(id).signature.clone();
         let b = FunctionBuilder::new(&mut context.func, &mut builder);
-        Generator::generate(lifted, &graph, &callees, &maxima.at_entry[f], &evm_memory[f], f, module, b);
+        Generator::generate(lifted, &graph, &callees, &maxima.at_entry[f], &evm_memory[f], &fails[f], f, module, b);
         context.compile(module.isa(), &mut Default::default())?;
         inspect(&context.func);
         let compiled = context.compiled_code().unwrap();
@@ -332,6 +335,7 @@ impl<'a, 'b> Generator<'a, 'b> {
         callees: &'a Callees,
         maxima_at_entry: &'a [Vec<U256>],
         evm_memory_at_entry: &[u64],
+        always_fails: &[bool],
         current_function: usize,
         module: &'a mut JITModule,
         mut b: FunctionBuilder<'b>,
@@ -417,7 +421,14 @@ impl<'a, 'b> Generator<'a, 'b> {
             assert_ne!(evm_memory_at_entry[i], u64::MAX, "the lifter only makes copies that another one leads to");
             g.evm_memory_end = evm_memory_at_entry[i];
             g.current_copy = i;
+            let next_block = g.b.func.dfg.num_blocks();
             g.block_copy(copy);
+            if always_fails[i] {
+                g.b.set_cold_block(g.blocks[i]);
+                for block in next_block..g.b.func.dfg.num_blocks() {
+                    g.b.set_cold_block(Block::from_u32(block as u32));
+                }
+            }
         }
         for (status, block) in std::mem::take(&mut g.halts) {
             g.b.switch_to_block(block);
@@ -2020,6 +2031,22 @@ mod tests {
         let mut inspected = 0;
         compile_and_inspect::<Mock>(&lifted, &options, |_| inspected += 1).unwrap();
         assert_eq!(inspected, 3);
+    }
+
+    #[test]
+    fn blocks_that_always_fail_are_cold() {
+        let cold_blocks = |src: &str| {
+            let mut cold = 0;
+            let options = Options::default();
+            let lifted = lift(&asm(src).0, &[], &[], &options).unwrap();
+            compile_and_inspect::<Mock>(&lifted, &options, |f| {
+                cold = f.layout.blocks().filter(|&block| f.layout.is_cold(block)).count();
+            })
+            .unwrap();
+            cold
+        };
+        let src = |end| format!("0x0 CALLDATALOAD @last JUMPI STOP last: PUSH0 SLOAD PUSH0 {end}");
+        assert!(cold_blocks(&src("REVERT")) > cold_blocks(&src("RETURN")));
     }
 
     #[test]

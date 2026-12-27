@@ -154,6 +154,31 @@ pub fn evm_memory_at_entry(l: &Lifted) -> Vec<Vec<u64>> {
     at
 }
 
+/// Which copies of blocks lead to REVERT, INVALID or an unknown instruction on every path, by function and copy. They
+/// seldom run. It may miss some, and it takes calls as returning if they can, although they may also end the contract.
+pub fn always_fails(l: &Lifted) -> Vec<Vec<bool>> {
+    let mut fails: Vec<Vec<bool>> = l.fns.iter().map(|f| vec![false; f.copies.len()]).collect();
+    // Most edges lead to a later copy, so one round in reverse order nearly does it. Others lead back, or to a function
+    // that fails and comes later: three rounds find all in the contract corpus. Going on until nothing changes would
+    // take quadratic time if a hostile contract has a long chain of such functions.
+    for _ in 0..4 {
+        for (f, function) in l.fns.iter().enumerate() {
+            for (c, copy) in function.copies.iter().enumerate().rev() {
+                let last = opcode::info(l.code.insns[copy.insns.end - 1].op, l.spec).map(|i| i.instruction);
+                fails[f][c] = match copy.exit {
+                    Exit::Halt => matches!(last, None | Some(Instruction::REVERT | Instruction::INVALID)),
+                    Exit::Branch { taken, fall } => fails[f][taken] && fails[f][fall],
+                    Exit::Jump(Edge::Copy(copy)) => fails[f][copy],
+                    Exit::Jump(Edge::Call { cont, .. }) => fails[f][cont],
+                    Exit::Jump(Edge::TailCall { .. } | Edge::Return) => false,
+                    Exit::Jump(Edge::Diverge { callee, .. }) => fails[callee][0],
+                };
+            }
+        }
+    }
+    fails
+}
+
 /// The result of an instruction with constant operands, topmost first. solc writes masks this way, `(1 << 160) - 1` for
 /// example, because that is shorter than the constant.
 pub fn fold(instruction: Instruction, operands: &[U256]) -> Option<U256> {
@@ -450,6 +475,38 @@ mod tests {
     use super::*;
     use crate::Options;
     use crate::lift::{lift, tests::lifted};
+    use crate::test_utils::asm;
+
+    #[test]
+    fn blocks_that_always_fail() {
+        let src = "0x0 CALLDATALOAD @calls JUMPI 0x1 @both JUMPI @one JUMP
+            both: 0x2 @reverts JUMPI PUSH0 INVALID
+            reverts: PUSH0 PUSH0 REVERT
+            one: 0x3 @reverts JUMPI @ends JUMP
+            calls: 0x4 @returns JUMPI @back @fails JUMP back: STOP
+            returns: @fails_after @works JUMP fails_after: 0x5 @diverges JUMPI @reverts JUMP
+            diverges: @never JUMP
+            fails: @never2 JUMP never2: 0x6 INVALID
+            works: 0x7 @tail JUMPI return: JUMP tail: @works2 JUMP
+            works2: 0x8 @tail2 JUMPI JUMP tail2: @fails JUMP
+            ends: PUSH0 PUSH0 RETURN
+            never: PUSH0 PUSH0 REVERT";
+        let functions = [("fails", 0, 0), ("works", 0, 0), ("works2", 0, 0), ("ends", 0, 0), ("never", 0, 0)];
+        let l = lifted(src, &functions);
+        let (_, labels) = asm(src);
+        let mut failing: Vec<&str> = Vec::new();
+        for (function, fails) in l.fns.iter().zip(always_fails(&l)) {
+            for (copy, _) in function.copies.iter().zip(fails).filter(|(_, fails)| *fails) {
+                failing.extend(labels.iter().filter(|(_, pc)| **pc == copy.block).map(|(name, _)| name.as_str()));
+            }
+        }
+        failing.sort();
+        let expected =
+            ["both", "calls", "diverges", "fails", "fails_after", "never", "never2", "returns", "reverts", "tail2"];
+        assert_eq!(failing, expected);
+        let unknown_instruction = lift(&[0x0c], &[], &[], &Options::default()).unwrap();
+        assert_eq!(always_fails(&unknown_instruction), [[true]]);
+    }
 
     /// Every instruction whose result the analysis bounds, run on many operands: no result is above its bound.
     #[test]
