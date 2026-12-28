@@ -1,9 +1,13 @@
 [package]
 name = "evmlift"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository = "https://github.com/HeTianyi-gh/evmlift"
+readme = "../../README.md"
+keywords = ["ethereum", "evm", "solidity", "jit", "compiler"]
+categories = ["compilers", "cryptography::cryptocurrencies"]
 description = "Solidity (via-IR bytecode + solc metadata) -> verified SSA lift -> Cranelift JIT, with exact EVM gas"
 
 [dependencies]

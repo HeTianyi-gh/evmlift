@@ -29,7 +29,7 @@ back into functions with ordinary calls, and values in registers instead of an E
 | revm 42 | 599 ms | |
 | **revm + evmlift** | **352 ms** | **1.70x as fast** |
 
-Contracts with a [recipe](corpus/README.md#recipes) ran natively, which was 47% of all calls, and revm ran the rest.
+Contracts with a [recipe][recipe] ran natively, which was 47% of all calls, and revm ran the rest.
 Both match the chain on every transaction: status, gas, logs and state. Contracts count equally in this selection, so
 it is not a mainnet average.
 
@@ -91,10 +91,10 @@ let result = program.call(&mut host, &memory, &frame);
 // result.outcome, result.gas_left, result.refund, result.output
 ```
 
-`MyHost` implements [`Host`](crates/evmlift/src/host.rs): storage, accounts, logs, and calls to other contracts. Two
+`MyHost` implements [`Host`][host]: storage, accounts, logs, and calls to other contracts. Two
 examples:
-- [a small one in memory](crates/evmlift-cli/src/host.rs), for a single contract;
-- [one on revm](crates/evmlift-bench/src/hybrid.rs), where native and interpreted contracts call each other.
+- [a small one in memory][host-memory], for a single contract;
+- [one on revm][host-revm], where native and interpreted contracts call each other.
 
 `Artifact::from_bytecode` compiles without running solc, from bytecode and metadata that it produced earlier.
 
@@ -113,17 +113,28 @@ examples:
 - CI runs all of this on x86-64 and arm64.
 
 A proof that the generated code does the same as the bytecode is planned, but does not exist yet.
-[DESIGN.md](DESIGN.md) says how evmlift works and why, and what is guaranteed.
+[DESIGN.md][design] says how evmlift works and why, and what is guaranteed.
 
 ## Repository
 
 | | |
 |---|---|
-| [`crates/evmlift`](crates/evmlift) | the library |
-| [`crates/evmlift-cli`](crates/evmlift-cli) | the demo above |
-| [`crates/evmlift-bench`](crates/evmlift-bench) | replays and measures mainnet transactions |
-| [`corpus`](corpus/README.md) | the contracts and transactions that everything is tested with |
+| [`crates/evmlift`][lib] | the library |
+| [`crates/evmlift-cli`][cli] | the demo above |
+| [`crates/evmlift-bench`][bench] | replays and measures mainnet transactions |
+| [`corpus`][corpus] | the contracts and transactions that everything is tested with |
 
 ## License
 
-[MIT](LICENSE)
+[MIT][license]
+
+[recipe]: https://github.com/HeTianyi-gh/evmlift/blob/main/corpus/README.md#recipes
+[host]: https://github.com/HeTianyi-gh/evmlift/blob/main/crates/evmlift/src/host.rs
+[host-memory]: https://github.com/HeTianyi-gh/evmlift/blob/main/crates/evmlift-cli/src/host.rs
+[host-revm]: https://github.com/HeTianyi-gh/evmlift/blob/main/crates/evmlift-bench/src/hybrid.rs
+[design]: https://github.com/HeTianyi-gh/evmlift/blob/main/DESIGN.md
+[lib]: https://github.com/HeTianyi-gh/evmlift/tree/main/crates/evmlift
+[cli]: https://github.com/HeTianyi-gh/evmlift/tree/main/crates/evmlift-cli
+[bench]: https://github.com/HeTianyi-gh/evmlift/tree/main/crates/evmlift-bench
+[corpus]: https://github.com/HeTianyi-gh/evmlift/blob/main/corpus/README.md
+[license]: https://github.com/HeTianyi-gh/evmlift/blob/main/LICENSE
