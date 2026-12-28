@@ -43,19 +43,26 @@ that source.
 
 ## Performance
 
-2,000 Ethereum mainnet transactions, executed in full, with their state in memory:
+2,000 Ethereum mainnet transactions, executed in full, with their state in memory. evmlift runs inside of three EVMs, in
+place of a JIT:
 
-| | time | |
-|---|---|---|
-| revm 42 | 599 ms | |
-| **revm + evmlift** | **352 ms** | **1.70x as fast** |
+| EVM | interpreter only | with its own JIT | with evmlift |
+|---|---|---|---|
+| [revm][revm] | 542 ms | | **319 ms** |
+| [evm2][evm2] | 434 ms | 264 ms | **285 ms** |
+| [Guillotine][guillotine] | 328 ms | 277 ms | **226 ms** |
 
-Contracts with a [recipe][recipe] ran natively, which was 47% of all calls, and revm ran the rest.
-Both match the chain on every transaction: status, gas, logs and state. Contracts count equally in this selection, so
-it is not a mainnet average.
+With evmlift, revm is 1.69x as fast. Guillotine with evmlift is the fastest of all, 2.39x as fast as revm alone.
+**[The full report][report]** has charts, the versions of everything and the machine, and [evmlift-perf][perf] measures it
+again.
 
-Median of 20 runs on one core of an AMD EPYC 4585PX (Zen 5). Compiling the 256 contracts comes before that and takes
-14 s on the same core. To measure it yourself, which does not need solc:
+Contracts with a [recipe][recipe] ran natively, which was 47% of all calls, and the interpreter ran the rest. The other
+JITs compile nearly every contract. All match the chain on every transaction: status, gas, logs and state. Contracts
+count equally in this selection, so it is not a mainnet average.
+
+Median of 120 runs on one core of an AMD EPYC 9B45 (Zen 5, Google Cloud c4d-standard-8). Compiling the 256 contracts comes
+before that and takes about 14 s on one core. This repository can measure revm with and without evmlift by itself, which
+does not need solc:
 
 ```sh
 cargo build --release -p evmlift-bench
@@ -149,6 +156,11 @@ A proof that the generated code does the same as the bytecode is planned, but do
 
 [MIT][license]
 
+[revm]: https://github.com/bluealloy/revm
+[evm2]: https://github.com/alloy-rs/evm2
+[guillotine]: https://github.com/evmts/guillotine
+[report]: https://evmlift.github.io/evmlift-perf/2026-12-28.html
+[perf]: https://github.com/evmlift/evmlift-perf
 [recipe]: https://github.com/evmlift/evmlift/blob/main/corpus/README.md#recipes
 [host]: https://github.com/evmlift/evmlift/blob/main/crates/evmlift/src/host.rs
 [host-memory]: https://github.com/evmlift/evmlift/blob/main/crates/evmlift-cli/src/host.rs
