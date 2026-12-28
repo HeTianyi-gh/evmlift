@@ -422,7 +422,7 @@ impl<'a, 'b> Generator<'a, 'b> {
             if last_predecessor[i] <= i {
                 g.b.seal_block(g.blocks[i]);
             }
-            assert_ne!(evm_memory_at_entry[i], u64::MAX, "the lifter only makes copies that another one leads to");
+            assert_ne!(evm_memory_at_entry[i], u64::MAX, "the lifter only keeps copies that another one leads to");
             g.evm_memory_end = evm_memory_at_entry[i];
             g.current_copy = i;
             let next_block = g.b.func.dfg.num_blocks();
@@ -459,7 +459,7 @@ impl<'a, 'b> Generator<'a, 'b> {
             AV::Label(pc) => SlotValue::Constant([pc as u64, 0, 0, 0]),
             AV::Const(c) => SlotValue::Constant(c),
             AV::Ret => SlotValue::ReturnAddress,
-            AV::V => SlotValue::AtEntry(i),
+            _ => SlotValue::AtEntry(i),
         }));
         for GasSegment { insns, gas, max_evm_stack_height } in gas_segments(self.lifted, copy) {
             self.charge(gas);

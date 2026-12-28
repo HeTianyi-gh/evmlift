@@ -102,21 +102,39 @@ pub enum AV {
     Const(Limbs),
     /// Unknown data.
     V,
+    /// Unknown data, but slots with the same number hold the same. Only while a block is followed.
+    Tracked(usize),
+    /// Whether the tracked data with this number is zero. Only while a block is followed.
+    IsZero(usize),
+}
+
+impl AV {
+    fn untracked(self) -> AV {
+        if let AV::Tracked(_) | AV::IsZero(_) = self { AV::V } else { self }
+    }
+}
+
+/// The value, if it is known.
+fn limbs_of(v: &AV) -> Option<Limbs> {
+    match *v {
+        AV::Const(limbs) => Some(limbs),
+        AV::Label(pc) => Some([pc as u64, 0, 0, 0]),
+        _ => None,
+    }
 }
 
 /// The value, if it is known and fits in an `i32`, like an offset in a machine instruction.
 fn small_constant(v: &AV) -> Option<u64> {
-    let limbs = match *v {
-        AV::Const(limbs) => limbs,
-        AV::Label(pc) => [pc as u64, 0, 0, 0],
-        AV::Ret | AV::V => return None,
-    };
-    small(limbs)
+    limbs_of(v).and_then(small)
 }
 
 /// The value, if it leaves room to add another one and still fits in an `i32`.
 pub fn small(limbs: Limbs) -> Option<u64> {
     matches!(limbs, [..=0x3fff_ffff, 0, 0, 0]).then_some(limbs[0])
+}
+
+fn set_zero(st: &mut [AV], tracked: usize) {
+    st.iter_mut().filter(|v| **v == AV::Tracked(tracked)).for_each(|v| *v = AV::Const([0; 4]));
 }
 
 /// One entry per EVM stack slot: 0 = data, 1 = return address, 2 + pc = label.
@@ -152,7 +170,7 @@ pub enum Exit {
     /// The last instruction ends the contract call.
     Halt,
     Jump(Edge),
-    /// JUMPI, to copies of this function.
+    /// JUMPI, to copies of this function. If the condition is known, both are the same.
     Branch { taken: usize, fall: usize },
 }
 
@@ -247,11 +265,12 @@ pub fn lift(
     let by_entry = info.iter().enumerate().map(|(i, f)| (f.entry, i)).collect();
     let funcs = Funcs { returns: vec![Cell::new(false); info.len()], info, by_entry };
 
-    // Least fixpoint of "can return", so that functions that only ever call each other do not. A function with issues
-    // counts as not returning. If it still has them at the end, the contract is refused.
+    // Which functions can return: at first none, so that functions that only ever call each other do not. A function
+    // with issues counts as not returning, and the contract is refused.
     //
-    // What is found stays true when more functions are known to return. So an analysis goes on where a call of such a
-    // function ended it, because starting again each time could take minutes for hostile code.
+    // What is found still covers all that can happen when more functions are known to return: entries only lose
+    // precision, and an analysis goes on where a call of such a function ended it. Starting again each time could take
+    // minutes for hostile code.
     let slots_left = Cell::new(options.max_tracked_evm_stack_slots);
     let instructions_left = Cell::new(options.max_lifted_instructions);
     let new = |f| Analysis::new(&code, &funcs, Some(f), options.spec, &slots_left, &instructions_left);
@@ -276,7 +295,7 @@ pub fn lift(
             }
         }
     }
-    drop(analyses);
+    let mut found: Vec<Issues> = analyses.into_iter().map(|a| a.issues).collect();
 
     // The dispatcher goes first, so function `f` of `funcs` is `f + 1` in edges.
     let (mut fns, mut issues) = (Vec::new(), Issues::new());
@@ -285,6 +304,12 @@ pub fn lift(
     for current_function in std::iter::once(None).chain((0..funcs.info.len()).map(Some)) {
         let mut a = Analysis::new(&code, &funcs, current_function, options.spec, &slots_left, &instructions_left);
         a.run();
+        // In this order there may be fewer copies, and so no issue. But then callers do not know whether it returns.
+        if let Some(f) = current_function
+            && a.issues.is_empty()
+        {
+            a.issues = std::mem::take(&mut found[f]);
+        }
         if a.issues.is_empty() {
             fns.push(a.finish());
         } else {
@@ -359,6 +384,8 @@ struct Analysis<'a> {
     diverges: Vec<(usize, usize)>,
     returns: bool,
     touches_return_address: bool,
+    /// How many values were tracked so far.
+    tracked: usize,
     issues: Issues,
 }
 
@@ -386,6 +413,7 @@ impl<'a> Analysis<'a> {
             diverges: Vec::new(),
             returns: false,
             touches_return_address: false,
+            tracked: 0,
             issues: Issues::new(),
         };
         a.enter_function();
@@ -398,7 +426,40 @@ impl<'a> Analysis<'a> {
         }
     }
 
-    fn finish(self) -> LiftedFn {
+    /// A label that `AND` made of constants is gone if one of them is forgotten later. Then nothing leads to the
+    /// copies that were entered with it.
+    fn drop_unreachable_copies(&mut self) {
+        fn next(exit: &mut Exit) -> impl Iterator<Item = &mut usize> {
+            let next = match exit {
+                Exit::Jump(Edge::Copy(next) | Edge::Call { cont: next, .. }) => [Some(next), None],
+                Exit::Branch { taken, fall } => [Some(taken), Some(fall)],
+                Exit::Halt | Exit::Jump(_) => [None, None],
+            };
+            next.into_iter().flatten()
+        }
+        let mut reached = vec![false; self.copies.len()];
+        let mut work = vec![0];
+        while let Some(c) = work.pop() {
+            if reached.get(c) == Some(&false) {
+                reached[c] = true;
+                work.extend(next(&mut self.copies[c].exit).map(|next| *next));
+            }
+        }
+        let mut kept = 0;
+        let mut new_index = Vec::new();
+        for (c, reached) in reached.into_iter().enumerate() {
+            new_index.push(kept);
+            if reached {
+                self.copies.swap(kept, c);
+                kept += 1;
+            }
+        }
+        self.copies.truncate(kept);
+        self.copies.iter_mut().flat_map(|c| next(&mut c.exit)).for_each(|c| *c = new_index[*c]);
+    }
+
+    fn finish(mut self) -> LiftedFn {
+        self.drop_unreachable_copies();
         LiftedFn {
             info: self.info().cloned(),
             touches_return_address: self.touches_return_address,
@@ -422,7 +483,7 @@ impl<'a> Analysis<'a> {
         if let Some(&c) = self.index.get(&key) {
             let mut changed = false;
             for (old, new) in self.copies[c].entry.iter_mut().zip(st) {
-                if *old != *new && *old != AV::V {
+                if *old != new.untracked() && *old != AV::V {
                     *old = AV::V;
                     changed = true;
                 }
@@ -449,7 +510,8 @@ impl<'a> Analysis<'a> {
         *n += 1;
         self.slots_left.set(self.slots_left.get() - slots);
         let c = self.copies.len();
-        self.copies.push(Copy { block: pc, entry: st.to_vec(), insns: 0..0, exit: Exit::Halt, evm_memory_end: 0 });
+        let entry = st.iter().map(|v| v.untracked()).collect();
+        self.copies.push(Copy { block: pc, entry, insns: 0..0, exit: Exit::Halt, evm_memory_end: 0 });
         self.index.insert(key, c);
         self.work.push(c);
         Some(c)
@@ -486,10 +548,16 @@ impl<'a> Analysis<'a> {
         }
     }
 
+    fn track(&mut self) -> AV {
+        self.tracked += 1;
+        AV::Tracked(self.tracked)
+    }
+
     /// Follow copy `c` from its EVM stack at entry to its exit.
     fn visit(&mut self, c: usize) {
         let first = self.code.idx(self.copies[c].block).unwrap();
         let mut st = self.copies[c].entry.clone();
+        st.iter_mut().filter(|v| **v == AV::V).for_each(|v| *v = self.track());
         let mut k = first;
         let mut evm_memory_end = 0;
         // A copy that is visited again counts once.
@@ -507,16 +575,30 @@ impl<'a> Analysis<'a> {
             if op == opcode::JUMP || op == opcode::JUMPI {
                 self.need(&mut st, if op == opcode::JUMP { 1 } else { 2 }, ins);
                 let target = st.pop().unwrap();
-                if op == opcode::JUMPI && st.pop() == Some(AV::Ret) {
+                if op == opcode::JUMP {
+                    break self.jump(ins, target, &st).map_or(Exit::Halt, Exit::Jump);
+                }
+                let condition = st.pop().unwrap();
+                if condition == AV::Ret {
                     self.issue(Issue::ReturnAddressAsData, format!("pc={} JUMPI condition", ins.pc));
                 }
-                let taken = self.jump(ins, target, &st);
-                if op == opcode::JUMP {
-                    break taken.map_or(Exit::Halt, Exit::Jump);
+                // In solc's code for `try`, a failed call leads to a block that tests for failure again, with a shape
+                // that only fits if it failed. So a known condition goes one way, and data that a branch finds to be
+                // zero is a known zero there. If a constant is forgotten later, this copy is visited again.
+                let (mut st_if_set, mut st_if_zero) = (st.clone(), st);
+                match condition {
+                    AV::IsZero(n) => set_zero(&mut st_if_set, n),
+                    AV::Tracked(n) => set_zero(&mut st_if_zero, n),
+                    _ => {}
                 }
-                let fall = self.next(k).and_then(|next| self.enter(next.pc, &st));
-                break match (taken, fall) {
-                    (Some(Edge::Copy(taken)), Some(fall)) => Exit::Branch { taken, fall },
+                let possible = |set: bool| !matches!(condition, AV::Const(c) if (c != [0; 4]) != set);
+                let taken = possible(true).then(|| match self.jump(ins, target, &st_if_set) {
+                    Some(Edge::Copy(copy)) => Some(copy),
+                    _ => None,
+                });
+                let fall = possible(false).then(|| self.next(k).and_then(|next| self.enter(next.pc, &st_if_zero)));
+                break match (taken.or(fall), fall.or(taken)) {
+                    (Some(Some(taken)), Some(Some(fall))) => Exit::Branch { taken, fall },
                     _ => Exit::Halt,
                 };
             }
@@ -551,16 +633,23 @@ impl<'a> Analysis<'a> {
         self.need(st, inputs, ins);
         let top = st.len();
         match op {
-            opcode::PUSH0..=opcode::PUSH32 => st.push(match ins.imm {
-                _ if ins.deploy_value.is_some() => AV::V,
-                [x, 0, 0, 0] if u32::try_from(x).is_ok_and(|x| self.code.jumpdests.contains(&x)) => AV::Label(x as u32),
-                imm => AV::Const(imm),
-            }),
+            opcode::PUSH0..=opcode::PUSH32 if ins.deploy_value.is_some() => st.push(AV::V),
+            opcode::PUSH0..=opcode::PUSH32 => st.push(self.constant(ins.imm)),
             opcode::DUP1..=opcode::DUP16 => st.push(st[top - inputs]),
             opcode::SWAP1..=opcode::SWAP16 => st.swap(top - 1, top - inputs),
             opcode::POP => {
                 st.pop();
             }
+            // For conditions, see `visit`.
+            opcode::ISZERO if let AV::Const(c) = st[top - 1] => {
+                st[top - 1] = AV::Const([(c == [0; 4]) as u64, 0, 0, 0]);
+            }
+            // solc clears the upper bits of a pointer to an internal function before it jumps there.
+            opcode::AND if let (Some(x), Some(y)) = (limbs_of(&st[top - 1]), limbs_of(&st[top - 2])) => {
+                st.truncate(top - 2);
+                st.push(self.constant(std::array::from_fn(|i| x[i] & y[i])));
+            }
+            opcode::ISZERO if let AV::Tracked(n) = st[top - 1] => st[top - 1] = AV::IsZero(n),
             _ => {
                 if !inf.terminates {
                     for _ in st[top - inputs..].iter().filter(|v| **v == AV::Ret) {
@@ -570,8 +659,15 @@ impl<'a> Analysis<'a> {
                     self.issue(Issue::ReturnAddressInTerminator, format!("pc={} op={:?}", ins.pc, inf.instruction));
                 }
                 st.truncate(top - inputs);
-                st.resize(top - inputs + inf.outputs as usize, AV::V);
+                st.extend((0..inf.outputs).map(|_| self.track()));
             }
+        }
+    }
+
+    fn constant(&self, limbs: Limbs) -> AV {
+        match limbs {
+            [x, 0, 0, 0] if u32::try_from(x).is_ok_and(|x| self.code.jumpdests.contains(&x)) => AV::Label(x as u32),
+            _ => AV::Const(limbs),
         }
     }
 
@@ -618,7 +714,7 @@ impl<'a> Analysis<'a> {
                                 self.enter(c, &after).map(|cont| Edge::Call { callee, base, cont })
                             }
                             other => {
-                                let msg = format!("pc={pc} callee={name} cont={other:?}");
+                                let msg = format!("pc={pc} callee={name} cont={:?}", other.untracked());
                                 self.issue(Issue::UnresolvedContinuation, msg);
                                 None
                             }
@@ -635,8 +731,8 @@ impl<'a> Analysis<'a> {
                 self.issue(Issue::TargetNotJumpdest, format!("pc={pc} target={c:x?}"));
                 None
             }
-            AV::Ret | AV::V => {
-                self.issue(Issue::UnresolvedJump, format!("pc={pc} target={target:?}"));
+            _ => {
+                self.issue(Issue::UnresolvedJump, format!("pc={pc} target={:?}", target.untracked()));
                 None
             }
         }
@@ -717,7 +813,7 @@ pub(crate) mod tests {
         refused_code(&code, &[], &[], &[TargetNotJumpdest]);
         refused("0x01 0x00 JUMPI STOP", &[], &[TargetNotJumpdest]);
         refused("a: 0x01 @a JUMP", &[], &[TooManyShapes]);
-        for off_the_end in ["0x01", "a: 0x01 @a JUMPI", "JUMPDEST"] {
+        for off_the_end in ["0x01", "a: 0x00 CALLDATALOAD @a JUMPI", "JUMPDEST"] {
             refused(off_the_end, &[], &[RunsOffTheEnd]);
         }
     }
@@ -925,6 +1021,58 @@ pub(crate) mod tests {
         // Here g hands on a slot that it pushed itself.
         let via = "0x07 @g JUMP g: 0x07 @f JUMP";
         assert_eq!(issues(&format!("{via} {pops}"), &[("f", 1, 0), ("g", 1, 0)]), []);
+    }
+
+    #[test]
+    fn a_label_may_be_masked() {
+        for masked in ["@f 0xffffffff AND", "0xff @f AND", "0xff 0x01 POP @f AND"] {
+            let l = lifted(&format!("@back {masked} JUMP back: STOP f: JUMP"), &[("f", 0, 0)]);
+            assert!(matches!(l.fns[0].copies[0].exit, Exit::Jump(Edge::Call { callee: 1, .. })));
+        }
+        refused("0x01 @f AND JUMP f: STOP", &[], &[TargetNotJumpdest]);
+    }
+
+    /// `next` gets a copy for the label, which nothing leads to once `j` is entered with the other mask.
+    #[test]
+    fn copies_that_nothing_leads_to_are_dropped() {
+        let l = lifted("0x00 CALLDATALOAD @b JUMPI 0xff @j JUMP b: 0xfe @j JUMP j: @f AND next: POP STOP f: STOP", &[]);
+        let pops = |c: &&Copy| l.code.insns[c.insns.start + 1].op == opcode::POP;
+        let next: Vec<_> = l.fns[0].copies.iter().filter(pops).collect();
+        assert!(matches!(next[..], [c] if c.entry == [AV::V]));
+    }
+
+    /// While g is not known to return, `j` only gets a mask that keeps labels, and enters `b` with 65 of them. Later
+    /// the mask is unknown, and `b` has one shape. So a limit is only exceeded at first, when f seems not to return.
+    #[test]
+    fn a_limit_that_holds_only_at_the_end() {
+        let ways: String = (0..65).map(|i| format!("DUP1 @x{i} AND 0x00 CALLDATALOAD @b JUMPI POP ")).collect();
+        let labels: String = (0..65).map(|i| format!("x{i}: STOP ")).collect();
+        let src = format!(
+            "@back @f JUMP back: STOP
+            f: 0x00 CALLDATALOAD @t JUMPI @c @g JUMP c: 0x00 @j JUMP t: 0xffff @j JUMP
+            j: {ways} 0x00 @b JUMP b: POP POP JUMP
+            g: JUMP {labels}"
+        );
+        assert_eq!(issues(&src, &[("f", 0, 0), ("g", 0, 0)]), [TooManyShapes]);
+    }
+
+    /// `catch` is entered with 0 or with 1 on top, and holds a result only below the 1.
+    #[test]
+    fn known_conditions_go_one_way() {
+        let test = |result: &str| {
+            let success = "POP 0x07 0x01";
+            format!("0x00 CALLDATALOAD {result} @catch JUMPI {success} catch: @ok JUMPI 0x00 0x00 REVERT ok: POP STOP")
+        };
+        assert_eq!(issues(&test("DUP1 ISZERO"), &[]), []);
+        assert_eq!(issues(&test("DUP1 ISZERO").replace("@ok", "ISZERO ISZERO @ok"), &[]), []);
+        assert_eq!(issues(&test("DUP1 ISZERO").replace("DUP1 ISZERO @catch", "@catch DUP2 ISZERO SWAP1"), &[]), []);
+        assert_eq!(issues(&test("DUP1 0x01 EQ"), &[]), [BelowFrame]);
+        let not_set = "0x00 CALLDATALOAD DUP1 @set JUMPI @never JUMPI STOP never: POP set: STOP";
+        assert_eq!(issues(not_set, &[]), []);
+        assert_eq!(issues("0x00 0x01 JUMPI STOP", &[]), []);
+        // The loop forgets that the condition is zero in the first round, and then leaves.
+        let l = lifted("0x00 loop: DUP1 @out JUMPI POP CALLVALUE @loop JUMP out: STOP", &[]);
+        assert!(l.fns[0].copies.iter().any(|c| matches!(c.exit, Exit::Branch { taken, fall } if taken != fall)));
     }
 
     #[test]

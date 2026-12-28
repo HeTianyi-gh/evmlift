@@ -59,6 +59,8 @@ const fn obs(instruction: Instruction, inputs: u8, outputs: u8, static_gas: u32)
 }
 
 pub const STOP: u8 = 0x00;
+pub const ISZERO: u8 = 0x15;
+pub const AND: u8 = 0x16;
 pub const JUMP: u8 = 0x56;
 pub const JUMPI: u8 = 0x57;
 pub const JUMPDEST: u8 = 0x5b;

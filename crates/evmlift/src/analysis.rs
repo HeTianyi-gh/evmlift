@@ -214,7 +214,7 @@ impl Maxima {
         let rets = |f: &LiftedFn| f.info.as_ref().map_or(0, |i| i.rets as usize);
         let mut results: Vec<_> = l.fns.iter().map(|f| vec![U256::ZERO; rets(f)]).collect();
 
-        // The lifter only makes copies that another one leads to, so all of them run if their function does.
+        // The lifter only keeps copies that another one leads to, so all of them run if their function does.
         let mut work: Vec<(usize, usize)> = Vec::new();
         for f in (0..l.fns.len()).rev().filter(|&f| reachable[f]) {
             work.extend((0..l.fns[f].copies.len()).rev().map(|c| (f, c)));
@@ -358,7 +358,7 @@ impl Words {
         let word = |(v, max): (&AV, &U256)| match *v {
             AV::Const(c) => KnownWord { max: U256::from_limbs(c), is_constant: true, from: From::Other },
             AV::Label(pc) => KnownWord { max: U256::from(pc), is_constant: true, from: From::Other },
-            AV::Ret | AV::V => KnownWord { max: *max, is_constant: false, from: From::Other },
+            _ => KnownWord { max: *max, is_constant: false, from: From::Other },
         };
         let words: Vec<_> = copy.entry.iter().zip(maxima).map(word).collect();
         Words { stack: (0..words.len()).collect(), words }
@@ -479,16 +479,16 @@ mod tests {
 
     #[test]
     fn blocks_that_always_fail() {
-        let src = "0x0 CALLDATALOAD @calls JUMPI 0x1 @both JUMPI @one JUMP
-            both: 0x2 @reverts JUMPI PUSH0 INVALID
+        let src = "0x0 CALLDATALOAD @calls JUMPI 0x1 CALLDATALOAD @both JUMPI @one JUMP
+            both: 0x2 CALLDATALOAD @reverts JUMPI PUSH0 INVALID
             reverts: PUSH0 PUSH0 REVERT
-            one: 0x3 @reverts JUMPI @ends JUMP
-            calls: 0x4 @returns JUMPI @back @fails JUMP back: STOP
-            returns: @fails_after @works JUMP fails_after: 0x5 @diverges JUMPI @reverts JUMP
+            one: 0x3 CALLDATALOAD @reverts JUMPI @ends JUMP
+            calls: 0x4 CALLDATALOAD @returns JUMPI @back @fails JUMP back: STOP
+            returns: @fails_after @works JUMP fails_after: 0x5 CALLDATALOAD @diverges JUMPI @reverts JUMP
             diverges: @never JUMP
             fails: @never2 JUMP never2: 0x6 INVALID
-            works: 0x7 @tail JUMPI return: JUMP tail: @works2 JUMP
-            works2: 0x8 @tail2 JUMPI JUMP tail2: @fails JUMP
+            works: 0x7 CALLDATALOAD @tail JUMPI return: JUMP tail: @works2 JUMP
+            works2: 0x8 CALLDATALOAD @tail2 JUMPI JUMP tail2: @fails JUMP
             ends: PUSH0 PUSH0 RETURN
             never: PUSH0 PUSH0 REVERT";
         let functions = [("fails", 0, 0), ("works", 0, 0), ("works2", 0, 0), ("ends", 0, 0), ("never", 0, 0)];

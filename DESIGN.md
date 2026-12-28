@@ -86,7 +86,9 @@ labels or the return address. It accepts a contract only if:
   number of instructions after copying (configurable).
 
 A block entered with different shapes is copied per shape, so every slot has one meaning and every branch target is
-static. Deploy-time values are treated as unknown data, so acceptance holds for every deployment.
+static. A branch whose condition is a known constant is followed one way only, and a value that a branch finds to be
+zero is a known zero there. The `AND` of two known values is known too. Deploy-time values are treated as unknown data,
+so acceptance holds for every deployment.
 
 ## Lowering
 
