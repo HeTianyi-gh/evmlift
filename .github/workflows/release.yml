@@ -1,0 +1,58 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: crates.io
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      # crates.io trusts this workflow by its OIDC identity, so there is no API token to store.
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag is the crate's version
+        run: |
+          id=$(cargo pkgid -p evmlift)
+          test "v${id##*[#@]}" = "$GITHUB_REF_NAME"
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - run: cargo publish --locked -p evmlift
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  # A job of its own: a version can be published only once, so if this fails, it must be possible to run it alone again.
+  github:
+    name: GitHub release
+    needs: publish
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Write the release notes
+        # Not GitHub's generated notes: they list only pull requests, and most commits are made without one.
+        run: |
+          previous=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)
+          range="${previous:+$previous..}$GITHUB_REF_NAME"
+          section() {
+            commits=$(git log --format='- %s (%h)' "$range" | grep -E "^- $2(\(.*\))?!?: " || true)
+            if [ -n "$commits" ]; then printf '## %s\n\n%s\n\n' "$1" "$commits"; fi
+          }
+          {
+            section Features feat
+            section Fixes fix
+            section Performance perf
+            section "Other changes" "(refactor|test|docs|build|ci|chore)"
+          } | tee notes.md
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --notes-file notes.md
+        env:
+          GH_TOKEN: ${{ github.token }}
