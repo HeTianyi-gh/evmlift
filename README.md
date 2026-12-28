@@ -1,7 +1,129 @@
 # evmlift
 
-Compiles Solidity contracts to native code through Cranelift; see [DESIGN.md](DESIGN.md).
+[![CI](https://github.com/HeTianyi-gh/evmlift/actions/workflows/ci.yml/badge.svg)](https://github.com/HeTianyi-gh/evmlift/actions/workflows/ci.yml)
 
-This is a work in progress and is not usable yet.
+**evmlift compiles Solidity contracts to native code, in process, with exactly the EVM's results and gas.**
 
-Licensed under the MIT License; see [LICENSE](LICENSE).
+```
+Solidity ──solc──▶ runtime bytecode + metadata ──lift──▶ SSA ──Cranelift──▶ native code
+```
+
+solc reports where the functions in its bytecode are, and what they take and return. With that, evmlift turns bytecode
+back into functions with ordinary calls, and values in registers instead of an EVM stack in memory.
+
+- **Exact gas.** `gasleft()`, the gas passed to calls and running out of gas are the same as on the EVM.
+- **Correct or refused.** What solc reports is checked, not trusted. A contract that does not fit is rejected when it is
+  compiled, and your interpreter runs it.
+- **Works beside an interpreter.** You decide for each call what runs it, and keep the state behind one trait, `Host`.
+- **Compile once.** All deployments of a contract share its code, whatever their immutables are.
+
+> **Status: experimental.** The API changes without notice, and there has been no audit. Do not rely on it for consensus
+> or funds.
+
+## Performance
+
+2,000 Ethereum mainnet transactions, executed in full, with their state in memory:
+
+| | time | |
+|---|---|---|
+| revm 42 | 599 ms | |
+| **revm + evmlift** | **352 ms** | **1.70x as fast** |
+
+Contracts with a [recipe](corpus/README.md#recipes) ran natively, which was 47% of all calls, and revm ran the rest.
+Both match the chain on every transaction: status, gas, logs and state. Contracts count equally in this selection, so
+it is not a mainnet average.
+
+Median of 20 runs on one core of an AMD EPYC 4585PX (Zen 5). Compiling the 256 contracts comes before that and takes
+14 s on the same core. To measure it yourself, which does not need solc:
+
+```sh
+cargo build --release -p evmlift-bench
+taskset -c 3 target/release/evmlift-bench bench --recipes corpus/recipes corpus/transactions/2026-12
+```
+
+## Try it
+
+You need Rust 1.100 or later, and [solc](https://github.com/ethereum/solidity/releases) in your `PATH` (or pass
+`--solc PATH`). In a clone of this repository, save this as `Counter.sol`:
+
+```solidity
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.28;
+
+contract Counter {
+    uint256 public total;
+
+    function add(uint256 n) external {
+        for (uint256 i = 1; i <= n; i++) total += i;
+    }
+}
+```
+
+```console
+$ cargo run --release -p evmlift-cli -- run Counter.sol Counter 'add(uint256) 100' 'total()'
+add(uint256) 100
+  Success, 52357 gas, 0 refund
+total()
+  Success, 2266 gas, 0 refund
+  output 0x00000000000000000000000000000000000000000000000000000000000013ba
+storage 0x0: 0x13ba
+```
+
+## Use it as a library
+
+```toml
+[dependencies]
+evmlift = { git = "https://github.com/HeTianyi-gh/evmlift" }
+```
+
+```rust
+// Once per contract. `solc_input` is solc's standard JSON input, with `viaIR` on.
+let artifact: Artifact<MyHost> = compile(&solc_input, "Counter", &Options::default())?;
+
+// Once per deployment: checks the deployed code, and reads its immutables.
+let program: Program<MyHost> = artifact.bind(&deployed_code)?;
+
+// For every call. All nested calls share the memory.
+let mut region = vec![0; 16 << 20];
+let memory = EvmMemory::new(&mut region);
+let frame = Frame { gas: 1_000_000, address, caller, value: U256::ZERO, input: &input, is_static: false, env: &env };
+let result = program.call(&mut host, &memory, &frame);
+// result.outcome, result.gas_left, result.refund, result.output
+```
+
+`MyHost` implements [`Host`](crates/evmlift/src/host.rs): storage, accounts, logs, and calls to other contracts. Two
+examples:
+- [a small one in memory](crates/evmlift-cli/src/host.rs), for a single contract;
+- [one on revm](crates/evmlift-bench/src/hybrid.rs), where native and interpreted contracts call each other.
+
+`Artifact::from_bytecode` compiles without running solc, from bytecode and metadata that it produced earlier.
+
+## What it supports
+
+| | |
+|---|---|
+| Contracts | runtime code compiled by solc with `viaIR`; constructors run on your interpreter |
+| Forks | Cancun, Prague and Osaka |
+| Platforms | Linux on x86-64 and arm64, both tested in CI |
+
+## How it is tested
+
+- Every transaction above must give the chain's result.
+- Compiled programs, random ones included, are compared with revm: results and gas must be equal.
+- CI runs all of this on x86-64 and arm64.
+
+A proof that the generated code does the same as the bytecode is planned, but does not exist yet.
+[DESIGN.md](DESIGN.md) says how evmlift works and why, and what is guaranteed.
+
+## Repository
+
+| | |
+|---|---|
+| [`crates/evmlift`](crates/evmlift) | the library |
+| [`crates/evmlift-cli`](crates/evmlift-cli) | the demo above |
+| [`crates/evmlift-bench`](crates/evmlift-bench) | replays and measures mainnet transactions |
+| [`corpus`](corpus/README.md) | the contracts and transactions that everything is tested with |
+
+## License
+
+[MIT](LICENSE)
