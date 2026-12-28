@@ -20,6 +20,27 @@ back into functions with ordinary calls, and values in registers instead of an E
 > **Status: experimental.** The API changes without notice, and there has been no audit. Do not rely on it for consensus
 > or funds.
 
+## Why Solidity, and not just bytecode?
+
+A JIT that is given only bytecode runs into two walls:
+
+- **Dynamic jumps.** The EVM has no instructions for internal calls and returns. A function returns by jumping to
+  whatever address is on the stack, and the bytecode does not say which jumps are returns.
+- **Stack traffic.** Within a basic block, stack slots easily become registers. Across a jump with an unknown target,
+  they do not: both sides must agree on where each value is, and the place they agree on is an emulated stack in memory.
+  So values are stored before such a jump and loaded again after it.
+
+Getting past them takes a very strong static analyzer, to recover what the compiler knew all along. solc just tells us:
+its `functionDebugData` output has the entry point of each internal function, and how many values it takes and returns.
+With that, those jumps become real calls and returns, and the stack becomes pure SSA.
+
+Deployed bytecode does not carry this output, so solc has to run again, and that takes the source. evmlift still
+compiles the bytecode, not the source, which is why gas stays exact.
+
+Source is relatively easy to get now. Many contracts publish theirs, and LLMs have become good enough to help recover
+the rest. Nobody has to trust the result: a deployment is accepted only if its code matches what solc produced from
+that source.
+
 ## Performance
 
 2,000 Ethereum mainnet transactions, executed in full, with their state in memory:
