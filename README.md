@@ -73,7 +73,7 @@ storage 0x0: 0x13ba
 
 ```toml
 [dependencies]
-evmlift = { git = "https://github.com/HeTianyi-gh/evmlift" }
+evmlift = "0.1"
 ```
 
 ```rust
