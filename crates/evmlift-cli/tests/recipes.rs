@@ -34,7 +34,7 @@ fn check(path: &Path) -> Result<(), String> {
         }
     }
 
-    let options = Options::default();
+    let options = Options { verify_clif: true, ..Options::default() };
     let lifted = lift(&code, &functions, &deploy_values, &options).map_err(|e| format!("{e:?}"))?;
     let mut forbidden = Vec::new();
     compile_and_inspect::<MemoryHost>(&lifted, &options, |f| forbidden.extend(forbidden_instructions(f)))?;

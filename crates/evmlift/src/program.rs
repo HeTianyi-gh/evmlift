@@ -226,7 +226,7 @@ mod tests {
     use crate::Issue;
     use crate::helpers::tests::{ADDRESS, ANSWER, Mock, mock};
     use crate::host::Env;
-    use crate::test_utils::asm;
+    use crate::test_utils::{self, asm};
 
     const CALLER: [u8; 20] = [0xca; 20];
 
@@ -236,7 +236,7 @@ mod tests {
     }
 
     fn compile_code(code: &[u8], deploy_values: &[DeployValue]) -> Artifact<Mock> {
-        Artifact::from_bytecode(code, &[], deploy_values, &Options::default()).unwrap()
+        Artifact::from_bytecode(code, &[], deploy_values, &test_utils::options()).unwrap()
     }
 
     fn run(program: &Program<Mock>, frame: &Frame) -> CallResult {
@@ -302,7 +302,7 @@ mod tests {
                 assert_eq!(error, None);
             } else {
                 assert_eq!(error, Some(BindError::Byte { offset }));
-                if let Ok(other) = Artifact::<Mock>::from_bytecode(&other, &[], &SITES, &Options::default()) {
+                if let Ok(other) = Artifact::<Mock>::from_bytecode(&other, &[], &SITES, &test_utils::options()) {
                     assert_ne!(other.template_hash(), artifact.template_hash());
                 }
             }
@@ -412,7 +412,7 @@ mod tests {
         let env = &Env::default();
         let refused = {
             let code = asm("PUSH0 MLOAD STOP").0;
-            let options = Options { host_native_stack: usize::MAX, ..Options::default() };
+            let options = Options { host_native_stack: usize::MAX, ..test_utils::options() };
             Artifact::from_bytecode(&code, &[], &[], &options).unwrap().bind(&code).unwrap()
         };
         let filled = CallResult { outcome: Outcome::Success, gas_left: 0, refund: 0, output: vec![0xff; 0x60] };

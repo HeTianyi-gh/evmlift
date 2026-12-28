@@ -59,6 +59,10 @@ pub struct Options {
     /// slots do not bound them, because a long block can be copied for many shapes that take few slots.
     pub max_lifted_instructions: usize,
     pub opt_level: OptLevel,
+    /// Whether Cranelift checks the CLIF it gets from us, and again after its own passes. That can only find bugs of
+    /// evmlift or Cranelift, but without it they may end in a panic or in wrong code instead of `Error::Codegen`. It
+    /// makes compiling a lot slower.
+    pub verify_clif: bool,
     /// Bytes of native stack that are left whenever native code calls one of our helpers, and through it the host. The
     /// helpers need up to 40 KiB in a debug build, and 3 KiB when optimized. An execution without that much ends with
     /// `InternalError`.
@@ -76,6 +80,7 @@ impl Default for Options {
             max_tracked_evm_stack_slots: 65536,
             max_lifted_instructions: 65536,
             opt_level: OptLevel::Speed,
+            verify_clif: false,
             host_native_stack: 256 << 10,
             code_pool: None,
         }

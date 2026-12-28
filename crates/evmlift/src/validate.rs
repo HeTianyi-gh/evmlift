@@ -11,6 +11,7 @@ use cranelift_codegen::ir::{self, Opcode};
 pub fn validate<H: Host>(solc_input: &str, contract: &str, options: &Options) -> Result<Vec<String>, Error> {
     let (code, functions, deploy_values) = run_solc(solc_input, contract, options)?;
     let lifted = lift(&code, &functions, &deploy_values, options).map_err(Error::NotLiftable)?;
+    let options = &Options { verify_clif: true, ..options.clone() };
     let mut forbidden = Vec::new();
     let inspect = |f: &ir::Function| forbidden.extend(forbidden_instructions(f));
     compile_and_inspect::<H>(&lifted, options, inspect).map_err(Error::Codegen)?;

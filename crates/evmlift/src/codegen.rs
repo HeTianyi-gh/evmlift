@@ -83,6 +83,7 @@ pub fn compile_and_inspect<H: Host>(
 ) -> Result<NativeCode<H>, String> {
     let mut flags = settings::builder();
     flags.set("opt_level", &options.opt_level.to_string()).map_err(|e| e.to_string())?;
+    flags.set("enable_verifier", &options.verify_clif.to_string()).map_err(|e| e.to_string())?;
     // Not an option: without frame pointers, Cranelift panics on tail calls on x86-64.
     flags.set("preserve_frame_pointers", "true").map_err(|e| e.to_string())?;
     if cfg!(windows) {
@@ -1245,7 +1246,7 @@ mod tests {
     use crate::helpers::tests::{ADDRESS, ANSWER, Asked, CALLER, Mock, with_ctx};
     use crate::host::Address;
     use crate::lift::lift;
-    use crate::test_utils::{asm, check_optimized, function};
+    use crate::test_utils::{self, asm, check_optimized, function};
     use ruint::aliases::U256;
 
     // Contracts report values with SSTORE, which the mock host records. It says that every slot is warm and zero.
@@ -1268,7 +1269,7 @@ mod tests {
     }
 
     fn compile_bytes(code: &[u8], functions: &[crate::FunctionInfo]) -> NativeCode<Mock> {
-        let options = &Options::default();
+        let options = &test_utils::options();
         compile_checked(&lift(code, functions, &[], options).unwrap(), options)
     }
 
@@ -1381,7 +1382,7 @@ mod tests {
         let (code, labels) = asm("@back 0x5 @f JUMP back: 0x0 SSTORE STOP f: 0x3 MUL 0x1 SHL SWAP1 JUMP");
         let functions = [function(&labels, "f", 1, 1)];
         for &opt_level in crate::OptLevel::all() {
-            let options = Options { opt_level, ..Options::default() };
+            let options = Options { opt_level, ..test_utils::options() };
             let contract = compile_checked(&lift(&code, &functions, &[], &options).unwrap(), &options);
             assert_eq!(run(&contract, GAS).stored, [(0, word(30))], "{opt_level}");
         }
@@ -1748,7 +1749,7 @@ mod tests {
         // Two sites share a value. The bytes in the code do not count.
         let (code, _) = asm("0xaaaa 0xbbbb 0xcccc @next JUMP next: 0x2 SSTORE 0x1 SSTORE 0x0 SSTORE STOP");
         let sites = [(1, 1), (4, 0), (7, 1)].map(|(start, id)| DeployValue { id, start, len: 2 });
-        let options = &Options::default();
+        let options = &test_utils::options();
         let contract = compile_checked(&lift(&code, &[], &sites, options).unwrap(), options);
         let values: &[U256] = vec![wide(10), wide(20)].leak();
         let end = run_with(&contract, GAS, |ctx| ctx.deploy_values = values.into());
@@ -2121,7 +2122,7 @@ mod tests {
     fn every_function_is_inspected() {
         let (code, labels) = asm("@back @f JUMP back: STOP f: @back2 @g JUMP back2: JUMP g: JUMP");
         let functions = ["f", "g"].map(|name| function(&labels, name, 0, 0));
-        let options = Options::default();
+        let options = test_utils::options();
         let lifted = lift(&code, &functions, &[], &options).unwrap();
         let mut inspected = 0;
         compile_and_inspect::<Mock>(&lifted, &options, |_| inspected += 1).unwrap();
@@ -2132,7 +2133,7 @@ mod tests {
     fn blocks_that_always_fail_are_cold() {
         let cold_blocks = |src: &str| {
             let mut cold = 0;
-            let options = Options::default();
+            let options = test_utils::options();
             let lifted = lift(&asm(src).0, &[], &[], &options).unwrap();
             compile_and_inspect::<Mock>(&lifted, &options, |f| {
                 cold = f.layout.blocks().filter(|&block| f.layout.is_cold(block)).count();
@@ -2435,7 +2436,7 @@ mod tests {
             assert_eq!(run(&compile_asm(src, functions), 20_000).status, Status::OutOfGas);
         }
 
-        let options = &Options { host_native_stack: usize::MAX, ..Options::default() };
+        let options = &Options { host_native_stack: usize::MAX, ..test_utils::options() };
         let contract = compile_checked(&lift(&[], &[], &[], options).unwrap(), options);
         assert_eq!(run(&contract, GAS).status, Status::InternalError);
     }
@@ -2492,7 +2493,7 @@ mod tests {
             ("0x3 0x40 PUSH0 0x7 CREATE2 STOP", &[]),
             (&many_words, &[("f", 0, 0), ("g", 30, 0)]),
         ];
-        let options = &Options { host_native_stack: 64 << 10, ..Options::default() };
+        let options = &Options { host_native_stack: 64 << 10, ..test_utils::options() };
         for (src, functions) in sources {
             on_native_stack_of(1 << 20, || {
                 let (code, labels) = asm(src);
@@ -2551,7 +2552,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "a deploy-time value is missing")]
     fn every_deploy_value_must_be_there() {
-        let options = &Options::default();
+        let options = &test_utils::options();
         let mut code = [0; 67];
         (code[0], code[33]) = (0x7f, 0x7f); // two PUSH32, and then STOP
         let sites = [DeployValue { id: 1, start: 1, len: 32 }, DeployValue { id: 0, start: 34, len: 32 }];

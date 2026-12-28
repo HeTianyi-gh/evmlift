@@ -249,7 +249,7 @@ mod tests {
     use super::*;
     use crate::helpers::tests::{ADDRESS, Mock, mock};
     use crate::host::{Env, Frame, Outcome};
-    use crate::test_utils::{asm, function};
+    use crate::test_utils::{self, asm, function};
     use crate::{Artifact, EvmMemory, Options, Program};
     use ruint::aliases::U256;
 
@@ -265,7 +265,7 @@ mod tests {
             "PUSH0 SLOAD POP ".repeat(1 + padding)
         );
         let (code, labels) = asm(&src);
-        let options = Options { code_pool: Some(pool.clone()), ..Options::default() };
+        let options = Options { code_pool: Some(pool.clone()), ..test_utils::options() };
         Ok(Artifact::from_bytecode(&code, &[function(&labels, "f", 1, 1)], &[], &options)?.bind(&code).unwrap())
     }
 

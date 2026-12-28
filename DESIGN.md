@@ -51,8 +51,8 @@ program.call(&mut host, &memory, &frame);
 
 `compile` runs solc, verifies, lifts and generates code. It requires `viaIR` in the compiler settings, and fails with
 *not liftable* if the verifier rejects the contract; the embedder then uses its interpreter. `options` holds the path of
-solc, the fork, the resource limits and the optimization level. `Artifact::from_bytecode` starts from bytecode and
-metadata that solc produced earlier.
+solc, the fork, the resource limits, the optimization level and whether Cranelift verifies the CLIF.
+`Artifact::from_bytecode` starts from bytecode and metadata that solc produced earlier.
 
 **Deploy-time values** are immutables and library addresses. solc leaves placeholders for them in the bytecode, filled
 in at or before deployment, and reports their positions. They are inputs to the native code, so one artifact serves
@@ -166,6 +166,9 @@ The checks:
   not part of `compile`.
 - **Generated code:** the optimized CLIF of every contract in the corpus has no trapping instructions, indirect calls or
   jump tables. Like the validator, this runs in CI and with `evmlift validate`, not in `compile`.
+- **Well-formed CLIF:** Cranelift's verifier checks the CLIF that evmlift emits, and again after its own passes. It runs
+  in the tests and with `evmlift validate`. In `compile` it is an option, off by default, because it can only find bugs
+  of evmlift or Cranelift, and is slow.
 - **End to end:** real transactions must reproduce the chain's result (see *Transaction benchmark*). Execution is also
 compared with revm, results and gas exactly, and fuzzed with mutated bytecode and hostile inputs. Every executed
 instruction must be one the verifier reached.

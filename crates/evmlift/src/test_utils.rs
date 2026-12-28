@@ -1,10 +1,16 @@
 //! Shared with `tests/`, which includes this file by its path.
 
+use crate::Options;
 use crate::lift::FunctionInfo;
 use crate::opcode::{self, Spec};
 use crate::validate::forbidden_instructions;
 use cranelift_codegen::ir;
 use std::collections::HashMap;
+
+/// Tests check the generated CLIF too.
+pub fn options() -> Options {
+    Options { verify_clif: true, ..Options::default() }
+}
 
 /// Assemble whitespace separated tokens: opcode names, `0x..` (PUSH of the digits given), `name:` (JUMPDEST) and
 /// `@name` (PUSH2 of its position).

@@ -438,7 +438,8 @@ mod tests {
 
         let run_with = |compiled: &[&Vec<u8>]| {
             let program = |code: &&Vec<u8>| {
-                let artifact = Artifact::from_bytecode(code, &[], &[], &Options::default()).unwrap();
+                let options = Options { verify_clif: true, ..Options::default() };
+                let artifact = Artifact::from_bytecode(code, &[], &[], &options).unwrap();
                 (keccak256(code), artifact.bind(code).unwrap())
             };
             run(&transaction, &Rc::new(compiled.iter().map(program).collect())).unwrap()

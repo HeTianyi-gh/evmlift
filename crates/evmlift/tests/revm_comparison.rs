@@ -615,7 +615,7 @@ fn compare_random_programs(seed: u64, programs: u64) {
         let spec = random.pick(&[Spec::Cancun, Spec::Prague, Spec::Osaka]);
         let opt_level = random.pick(OptLevel::all());
         // Programs with `unused` slots have many blocks at more than a thousand.
-        let options = Options { spec, opt_level, max_tracked_evm_stack_slots: 1 << 24, ..Options::default() };
+        let options = Options { spec, opt_level, max_tracked_evm_stack_slots: 1 << 24, ..test_utils::options() };
         let assemble = |(src, functions): &(String, Vec<(usize, usize)>)| -> (Vec<u8>, Vec<FunctionInfo>) {
             let (code, labels) = asm(src);
             let signature = |(f, &(params, results)): (usize, &(usize, usize))| {

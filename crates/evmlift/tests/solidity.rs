@@ -60,7 +60,7 @@ fn compile_contracts((version, runs): (&str, u32), names: &[&str]) -> Arc<Vec<Co
         },
     });
     let input = input.to_string();
-    let options = Options { solc: find_solc(version), ..Options::default() };
+    let options = Options { solc: find_solc(version), verify_clif: true, ..Options::default() };
     // The library only asks for runtime code.
     let mut solc = Command::new(&options.solc);
     let mut solc = solc.arg("--standard-json").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
