@@ -1,6 +1,6 @@
 # evmlift
 
-[![CI](https://github.com/HeTianyi-gh/evmlift/actions/workflows/ci.yml/badge.svg)](https://github.com/HeTianyi-gh/evmlift/actions/workflows/ci.yml)
+[![CI](https://github.com/evmlift/evmlift/actions/workflows/ci.yml/badge.svg)](https://github.com/evmlift/evmlift/actions/workflows/ci.yml)
 
 **evmlift compiles Solidity contracts to native code, in process, with exactly the EVM's results and gas.**
 
@@ -149,13 +149,13 @@ A proof that the generated code does the same as the bytecode is planned, but do
 
 [MIT][license]
 
-[recipe]: https://github.com/HeTianyi-gh/evmlift/blob/main/corpus/README.md#recipes
-[host]: https://github.com/HeTianyi-gh/evmlift/blob/main/crates/evmlift/src/host.rs
-[host-memory]: https://github.com/HeTianyi-gh/evmlift/blob/main/crates/evmlift-cli/src/host.rs
-[host-revm]: https://github.com/HeTianyi-gh/evmlift/blob/main/crates/evmlift-bench/src/hybrid.rs
-[design]: https://github.com/HeTianyi-gh/evmlift/blob/main/DESIGN.md
-[lib]: https://github.com/HeTianyi-gh/evmlift/tree/main/crates/evmlift
-[cli]: https://github.com/HeTianyi-gh/evmlift/tree/main/crates/evmlift-cli
-[bench]: https://github.com/HeTianyi-gh/evmlift/tree/main/crates/evmlift-bench
-[corpus]: https://github.com/HeTianyi-gh/evmlift/blob/main/corpus/README.md
-[license]: https://github.com/HeTianyi-gh/evmlift/blob/main/LICENSE
+[recipe]: https://github.com/evmlift/evmlift/blob/main/corpus/README.md#recipes
+[host]: https://github.com/evmlift/evmlift/blob/main/crates/evmlift/src/host.rs
+[host-memory]: https://github.com/evmlift/evmlift/blob/main/crates/evmlift-cli/src/host.rs
+[host-revm]: https://github.com/evmlift/evmlift/blob/main/crates/evmlift-bench/src/hybrid.rs
+[design]: https://github.com/evmlift/evmlift/blob/main/DESIGN.md
+[lib]: https://github.com/evmlift/evmlift/tree/main/crates/evmlift
+[cli]: https://github.com/evmlift/evmlift/tree/main/crates/evmlift-cli
+[bench]: https://github.com/evmlift/evmlift/tree/main/crates/evmlift-bench
+[corpus]: https://github.com/evmlift/evmlift/blob/main/corpus/README.md
+[license]: https://github.com/evmlift/evmlift/blob/main/LICENSE
