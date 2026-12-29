@@ -144,7 +144,7 @@ pub fn evm_memory_at_entry(l: &Lifted) -> Vec<Vec<u64>> {
             Exit::Halt | Exit::Jump(Edge::Return) => [None, None],
             Exit::Jump(Edge::Copy(copy)) => [Some((f, copy)), None],
             Exit::Jump(Edge::Call { callee, cont, .. }) => [Some((callee, 0)), Some((f, cont))],
-            Exit::Jump(Edge::TailCall { callee } | Edge::Diverge { callee, .. }) => [Some((callee, 0)), None],
+            Exit::Jump(Edge::TailCall { callee, .. } | Edge::Diverge { callee, .. }) => [Some((callee, 0)), None],
             Exit::Branch { taken, fall } => [Some((f, taken)), Some((f, fall))],
         };
         for (f, c) in next.into_iter().flatten() {
@@ -224,11 +224,11 @@ impl Maxima {
         }
         let mut waits: Vec<Vec<bool>> = l.fns.iter().map(|f| vec![true; f.copies.len()]).collect();
 
-        // The callee of a tail call returns to our caller, so both must return the same limbs. Functions with the same
-        // number here share the bounds of their results.
+        // With nothing below the results of a tail call, the callee writes them for our caller, so both must return the
+        // same limbs. Functions with the same number here share the bounds of their results.
         let mut group: Vec<usize> = (0..l.fns.len()).collect();
         for &(f, c) in &work {
-            if let Exit::Jump(Edge::TailCall { callee }) = l.fns[f].copies[c].exit
+            if let Exit::Jump(Edge::TailCall { callee, base: 0 }) = l.fns[f].copies[c].exit
                 && group[f] != group[callee]
             {
                 let (old, new) = (group[f], group[callee]);
@@ -237,7 +237,9 @@ impl Maxima {
         }
         let mut callers: Vec<Vec<(usize, usize)>> = vec![Vec::new(); l.fns.len()];
         for &(f, c) in &work {
-            if let Exit::Jump(Edge::Call { callee, .. }) = l.fns[f].copies[c].exit {
+            if let Exit::Jump(Edge::Call { callee, .. } | Edge::TailCall { callee, base: 1.. }) =
+                l.fns[f].copies[c].exit
+            {
                 callers[group[callee]].push((f, c));
             }
         }
@@ -287,7 +289,15 @@ impl Maxima {
                     let arguments = slots.split_off((base + 1) as usize);
                     enter(callee, 0, [U256::ZERO].into_iter().chain(arguments).collect());
                 }
-                Exit::Jump(Edge::TailCall { callee }) => enter(callee, 0, words.maxima()),
+                Exit::Jump(Edge::TailCall { callee, base: 0 }) => enter(callee, 0, words.maxima()),
+                Exit::Jump(Edge::TailCall { callee, base }) => {
+                    let mut slots = words.maxima();
+                    enter(callee, 0, slots.split_off(base));
+                    slots.extend(&results[group[callee]]);
+                    if raise(&mut results[group[f]], &slots, give_up) {
+                        callers[group[f]].iter().for_each(|&(f, c)| visit(f, c));
+                    }
+                }
                 Exit::Jump(Edge::Return) => {
                     if raise(&mut results[group[f]], &words.maxima(), give_up) {
                         callers[group[f]].iter().for_each(|&(f, c)| visit(f, c));
@@ -471,8 +481,7 @@ fn call_of(c: &Copy) -> Option<Call> {
         Exit::Branch { .. } | Exit::Halt => return None, // a JUMPI never calls
     };
     match edge {
-        Edge::Call { callee, base, .. } => Some(Call { callee, base: base as isize }),
-        Edge::TailCall { callee } => Some(Call { callee, base: 0 }),
+        Edge::Call { callee, base, .. } | Edge::TailCall { callee, base } => Some(Call { callee, base: base as isize }),
         Edge::Diverge { callee, base } => Some(Call { callee, base }),
         Edge::Copy(_) | Edge::Return => None,
     }
@@ -515,10 +524,8 @@ impl Functions for FunctionCandidates {
         Some(Callee { function, params, rets })
     }
 
-    /// The verifier accepts nothing below the results of a function that this one calls last. But that one may not
-    /// become a function, and then this one is fine.
-    fn may_return(&self, function: usize, below: usize, results: usize) -> bool {
-        u16::try_from(below + results).is_ok_and(|n| *self.list[function].rets.get_or_init(|| n) == n)
+    fn may_return(&self, function: usize, results: usize) -> bool {
+        u16::try_from(results).is_ok_and(|n| *self.list[function].rets.get_or_init(|| n) == n)
     }
 }
 
@@ -849,11 +856,16 @@ mod tests {
     }
 
     #[test]
-    fn a_tail_call_is_a_call_at_the_same_base() {
+    fn a_tail_call_is_a_call_above_what_is_left() {
+        let depth = |f: &str, results| {
+            let src = format!("@m @f JUMP m: STOP f: {f} @g JUMP g: PUSH0 PUSH0 PUSH0 POP POP POP JUMP");
+            let g = CallGraph::new(&lifted(&src, &[("f", 0, results), ("g", 0, 0)]));
+            assert_eq!(g.reachable, [true; 3]);
+            g.static_evm_stack_depth
+        };
         // f gives its frame to g, which holds its return address and three values.
-        let src = "@m @f JUMP m: STOP f: @g JUMP g: PUSH0 PUSH0 PUSH0 POP POP POP JUMP";
-        let g = CallGraph::new(&lifted(src, &[("f", 0, 0), ("g", 0, 0)]));
-        assert_eq!((g.reachable, g.static_evm_stack_depth), (vec![true; 3], 4));
+        assert_eq!(depth("", 0), 4);
+        assert_eq!(depth("PUSH0 PUSH0 SWAP2", 2), 2 + 4);
     }
 
     #[test]

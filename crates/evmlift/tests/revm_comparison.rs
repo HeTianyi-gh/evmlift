@@ -452,12 +452,20 @@ impl Writer<'_> {
         self.height = params;
         let n = self.random.below(12);
         self.statements(n, Some(f), 0);
-        let same_results = |&callee: &usize| self.functions[callee].1 == results;
-        let tail_callee = (f + 1..self.functions.len()).find(same_results);
-        match (self.random.below(8), tail_callee) {
-            (0, _) => self.end_contract(),
-            (1..4, Some(callee)) => {
-                self.adjust_height(self.functions[callee].0);
+        let not_more_results = |&callee: &usize| self.functions[callee].1 <= results;
+        let tail_callees: Vec<_> = (f + 1..self.functions.len()).filter(not_more_results).collect();
+        match self.random.below(8) {
+            0 => self.end_contract(),
+            1..4 if !tail_callees.is_empty() => {
+                let callee = self.random.pick(&tail_callees);
+                let (params, results_of_callee) = self.functions[callee];
+                let below = results - results_of_callee;
+                self.adjust_height(below);
+                if below > 0 {
+                    self.write(&format!("SWAP{below}"));
+                }
+                self.height = 0;
+                self.adjust_height(params);
                 self.write(&format!("@f{callee} JUMP"));
             }
             _ => {

@@ -500,7 +500,7 @@ impl<'a, 'b> Generator<'a, 'b> {
                 self.call(callee, base);
                 self.jump(cont);
             }
-            Edge::TailCall { callee } => {
+            Edge::TailCall { callee, base: 0 } => {
                 // Same results as ours, so the callee can write them for us.
                 assert_eq!(
                     self.callees.functions[callee].1.results, self.callees.functions[self.current_function].1.results,
@@ -510,24 +510,30 @@ impl<'a, 'b> Generator<'a, 'b> {
                 let f = self.module.declare_func_in_func(self.callees.functions[callee].0, self.b.func);
                 self.b.ins().return_call(f, &args);
             }
+            Edge::TailCall { callee, base } => {
+                self.call(callee, base);
+                self.return_results();
+            }
             Edge::Diverge { callee, base } => {
                 self.call_function(callee, base);
                 let ended = self.ended_block();
                 self.b.ins().jump(ended, &[]);
             }
-            Edge::Return => {
-                let interface = &self.callees.functions[self.current_function].1;
-                let mut results = Vec::new();
-                for (v, limbs) in self.evm_stack.clone().into_iter().zip(&interface.results) {
-                    results.push(self.word(v)[..*limbs].to_vec());
-                }
-                let memory = results.split_off(interface.register_results());
-                for (i, limbs) in memory.iter().enumerate() {
-                    self.store_limbs(self.result_address.unwrap(), i, limbs);
-                }
-                self.return_(&results.concat());
-            }
+            Edge::Return => self.return_results(),
         }
+    }
+
+    fn return_results(&mut self) {
+        let interface = &self.callees.functions[self.current_function].1;
+        let mut results = Vec::new();
+        for (v, limbs) in self.evm_stack.clone().into_iter().zip(&interface.results) {
+            results.push(self.word(v)[..*limbs].to_vec());
+        }
+        let memory = results.split_off(interface.register_results());
+        for (i, limbs) in memory.iter().enumerate() {
+            self.store_limbs(self.result_address.unwrap(), i, limbs);
+        }
+        self.return_(&results.concat());
     }
 
     fn jump(&mut self, copy: usize) {
@@ -2158,6 +2164,30 @@ mod tests {
             let mut expected: Vec<_> = (1..results as u64).rev().map(word).chain([word(8)]).collect();
             let expected: Vec<_> = expected.drain(..).enumerate().map(|(i, x)| (i as u64, x)).collect();
             assert_eq!(stored(&src, &[("f", 1, results), ("g", 1, results)]), expected, "{results}");
+        }
+    }
+
+    /// f has results of its own below those of g. All are wide, and with many, some are returned in memory.
+    #[test]
+    fn results_below_those_of_a_tail_call() {
+        for (below, results) in (1..=6u16).flat_map(|below| (0..=6u16).map(move |results| (below, results))) {
+            // Puts results below what is on top.
+            let insert = |results: std::ops::Range<u16>, swaps: &str| -> String {
+                results.map(|i| format!("0x{:x} {swaps} ", wide(i as u64 + 1))).collect()
+            };
+            let stores: String = (0..below + results).map(|i| format!("0x{i:x} SSTORE ")).collect();
+            let src = format!(
+                "@back 0x7 @f JUMP back: {stores} STOP
+                 f: SWAP1 {} SWAP1 @g JUMP
+                 g: 0x64 SSTORE {} JUMP",
+                insert(0..below, "SWAP2 SWAP1"),
+                insert(below..below + results, "SWAP1")
+            );
+            // The argument of f goes to g, which stores it.
+            let results_of_f = (0..below + results).rev().map(|i| wide(i as u64 + 1));
+            let mut expected = vec![(100, word(7))];
+            expected.extend(results_of_f.enumerate().map(|(i, x)| (i as u64, x)));
+            assert_eq!(stored(&src, &[("f", 1, below + results), ("g", 1, results)]), expected, "{below} {results}");
         }
     }
 

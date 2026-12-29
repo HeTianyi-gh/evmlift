@@ -156,8 +156,8 @@ pub enum Edge {
     Copy(usize),
     /// `base` is the caller's EVM stack depth below the callee's return address slot.
     Call { callee: usize, base: usize, cont: usize },
-    /// Nothing but the arguments is left in our frame, and the callee's results are ours.
-    TailCall { callee: usize },
+    /// The callee returns to our caller. Its results are ours, together with the `base` slots below them.
+    TailCall { callee: usize, base: usize },
     /// Call of a function that never returns, so our frame is given up. solc may omit the return address: `base` is
     /// then -1 at the bottom of the frame, and the callee's return address slot does not exist.
     Diverge { callee: usize, base: isize },
@@ -261,8 +261,8 @@ pub(crate) trait Functions {
     fn info(&self, function: usize) -> &FunctionInfo;
     /// What a JUMP to `target` with EVM stack `st` calls, if anything.
     fn callee(&self, target: u32, st: &[AV]) -> Option<Callee>;
-    /// Whether `function` may return `results`, and leave `below` more slots under them.
-    fn may_return(&self, function: usize, below: usize, results: usize) -> bool;
+    /// Whether `function` may have this many results.
+    fn may_return(&self, function: usize, results: usize) -> bool;
 }
 
 struct Funcs {
@@ -283,8 +283,8 @@ impl Functions for Funcs {
         Some(Callee { function, params: params as usize, rets })
     }
 
-    fn may_return(&self, function: usize, below: usize, results: usize) -> bool {
-        below == 0 && results == self.info[function].rets as usize
+    fn may_return(&self, function: usize, results: usize) -> bool {
+        results == self.info[function].rets as usize
     }
 }
 
@@ -736,11 +736,14 @@ impl<'a> Analysis<'a> {
                         let callee = f + 1;
                         return match cont {
                             AV::Ret => {
-                                if !self.may_return(base, r) {
+                                if !self.may_return(base + r) {
                                     let msg = format!("pc={pc} callee={name} base={base} results={r} rets={rets}");
                                     self.issue(Issue::ReturnDepth, msg);
                                 }
-                                Some(Edge::TailCall { callee })
+                                if st[..base].contains(&AV::Ret) {
+                                    self.issue(Issue::ReturnAddressAsResult, format!("pc={pc}"));
+                                }
+                                Some(Edge::TailCall { callee, base })
                             }
                             AV::Label(c) => {
                                 let mut after = st[..base].to_vec();
@@ -772,13 +775,13 @@ impl<'a> Analysis<'a> {
         }
     }
 
-    fn may_return(&self, below: usize, results: usize) -> bool {
-        self.current_function.is_some_and(|f| self.funcs.may_return(f, below, results))
+    fn may_return(&self, results: usize) -> bool {
+        self.current_function.is_some_and(|f| self.funcs.may_return(f, results))
     }
 
     /// At a return the frame must hold exactly the results.
     fn check_return(&mut self, pc: u32, st: &[AV], rets: usize) {
-        if !self.may_return(0, st.len()) {
+        if !self.may_return(st.len()) {
             self.issue(Issue::ReturnDepth, format!("pc={pc} depth={} rets={rets}", st.len()));
         }
         if st.contains(&AV::Ret) {
@@ -891,13 +894,16 @@ pub(crate) mod tests {
         refused(&format!("{CALL_F} DUP1 JUMP"), &[("f", 0, 1)], &[ReturnAddressAsResult]);
         let g = "@c DUP2 @g JUMP c: JUMP g: POP JUMP";
         refused(&format!("{CALL_F} {g}"), &[("f", 0, 0), ("g", 1, 0)], &[ReturnAddressAsArgument]);
-        // Only an unconditional jump returns, and only a frame that holds nothing else is given up in a tail call.
+        // Only an unconditional jump returns.
         refused(&format!("{CALL_F} 0x01 SWAP1 JUMPI STOP"), &[("f", 0, 0)], &[UnresolvedJump]);
         let tail = "@g JUMP g: 0x01 SWAP1 JUMP";
         assert_eq!(issues(&format!("{CALL_F} {tail}"), &[("f", 0, 1), ("g", 0, 1)]), []);
-        refused(&format!("{CALL_F} 0x07 DUP2 {tail}"), &[("f", 0, 1), ("g", 0, 1)], &[ReturnDepth]);
-        // g returns fewer results than f must.
+        // g returns fewer results than f must, unless f has one below them.
         refused(&format!("{CALL_F} {tail}"), &[("f", 0, 2), ("g", 0, 1)], &[ReturnDepth]);
+        let one_below = format!("{CALL_F} 0x07 SWAP1 {tail}");
+        assert_eq!(issues(&one_below, &[("f", 0, 2), ("g", 0, 1)]), []);
+        refused(&one_below, &[("f", 0, 1), ("g", 0, 1)], &[ReturnDepth]);
+        refused(&format!("{CALL_F} DUP1 {tail}"), &[("f", 0, 2), ("g", 0, 1)], &[ReturnAddressAsResult]);
         // g never returns, and stores its argument.
         let store = "0x00 MSTORE 0x00 0x00 REVERT";
         let g = format!("DUP1 @g JUMP g: {store}");
@@ -1147,7 +1153,7 @@ pub(crate) mod tests {
         // The only way back from f is a tail call.
         let l = lifted("@back @f JUMP back: STOP g: JUMP f: @g JUMP", &[("f", 0, 0), ("g", 0, 0)]);
         assert!(matches!(l.fns[0].copies[0].exit, Exit::Jump(Edge::Call { callee: 2, .. })));
-        assert_eq!(l.fns[2].copies[0].exit, Exit::Jump(Edge::TailCall { callee: 1 }));
+        assert_eq!(l.fns[2].copies[0].exit, Exit::Jump(Edge::TailCall { callee: 1, base: 0 }));
     }
 
     #[test]
