@@ -526,14 +526,6 @@ impl<'a> Analysis<'a> {
         next
     }
 
-    fn need(&mut self, st: &mut Vec<AV>, n: usize, ins: &Insn) {
-        if st.len() < n {
-            self.issue(Issue::BelowFrame, format!("pc={} op={:#x} have={} need={n}", ins.pc, ins.op, st.len()));
-            st.splice(0..0, std::iter::repeat_n(AV::V, n - st.len()));
-        }
-        self.touches_return_address |= n > 0 && n == st.len();
-    }
-
     fn enter_function(&mut self) {
         let mut entry = Vec::new();
         if let Some(f) = self.info() {
@@ -572,8 +564,14 @@ impl<'a> Analysis<'a> {
             let ins = &self.code.insns[k];
             let op = ins.op;
             k += 1;
+            let Some(inf) = opcode::info(op, self.spec) else { break Exit::Halt };
+            let inputs = inf.inputs as usize;
+            if st.len() < inputs {
+                self.issue(Issue::BelowFrame, format!("pc={} op={op:#x} have={} need={inputs}", ins.pc, st.len()));
+                break Exit::Halt;
+            }
+            self.touches_return_address |= inputs > 0 && inputs == st.len();
             if op == opcode::JUMP || op == opcode::JUMPI {
-                self.need(&mut st, if op == opcode::JUMP { 1 } else { 2 }, ins);
                 let target = st.pop().unwrap();
                 if op == opcode::JUMP {
                     break self.jump(ins, target, &st).map_or(Exit::Halt, Exit::Jump);
@@ -602,13 +600,11 @@ impl<'a> Analysis<'a> {
                     _ => Exit::Halt,
                 };
             }
-            let Some(inf) = opcode::info(op, self.spec) else { break Exit::Halt };
             if let (Some(len), Some(offset)) = (inf.instruction.evm_memory_access(), st.last().and_then(small_constant))
             {
                 evm_memory_end = evm_memory_end.max(offset + len);
             }
-            self.step(&mut st, ins, inf);
-            if inf.terminates {
+            if !self.step(&mut st, ins, inf) || inf.terminates {
                 break Exit::Halt;
             }
             let Some(next) = self.next(k) else { break Exit::Halt };
@@ -628,9 +624,10 @@ impl<'a> Analysis<'a> {
         self.copies[c].evm_memory_end = evm_memory_end;
     }
 
-    fn step(&mut self, st: &mut Vec<AV>, ins: &Insn, inf: &OpInfo) {
+    /// False after an issue: the visit ends there. Going on would report an issue for every later instruction, and
+    /// again whenever the copy is visited.
+    fn step(&mut self, st: &mut Vec<AV>, ins: &Insn, inf: &OpInfo) -> bool {
         let (op, inputs) = (ins.op, inf.inputs as usize);
-        self.need(st, inputs, ins);
         let top = st.len();
         match op {
             opcode::PUSH0..=opcode::PUSH32 if ins.deploy_value.is_some() => st.push(AV::V),
@@ -651,17 +648,19 @@ impl<'a> Analysis<'a> {
             }
             opcode::ISZERO if let AV::Tracked(n) = st[top - 1] => st[top - 1] = AV::IsZero(n),
             _ => {
-                if !inf.terminates {
-                    for _ in st[top - inputs..].iter().filter(|v| **v == AV::Ret) {
-                        self.issue(Issue::ReturnAddressAsData, format!("pc={} op={:?}", ins.pc, inf.instruction));
-                    }
-                } else if st[top - inputs..].contains(&AV::Ret) {
-                    self.issue(Issue::ReturnAddressInTerminator, format!("pc={} op={:?}", ins.pc, inf.instruction));
+                if st[top - inputs..].contains(&AV::Ret) {
+                    let kind = match inf.terminates {
+                        true => Issue::ReturnAddressInTerminator,
+                        false => Issue::ReturnAddressAsData,
+                    };
+                    self.issue(kind, format!("pc={} op={:?}", ins.pc, inf.instruction));
+                    return false;
                 }
                 st.truncate(top - inputs);
                 st.extend((0..inf.outputs).map(|_| self.track()));
             }
         }
+        true
     }
 
     fn constant(&self, limbs: Limbs) -> AV {
@@ -772,6 +771,17 @@ pub(crate) mod tests {
 
     fn issues(src: &str, fns: &[(&str, u16, u16)]) -> Vec<Issue> {
         kinds(lift_asm(src, fns))
+    }
+
+    /// Otherwise a long block that is visited often would fill the memory with issues.
+    #[test]
+    fn an_instruction_with_an_issue_ends_the_visit() {
+        for (block, kind) in [("POP ", Issue::BelowFrame), ("DUP1 ISZERO POP ", Issue::ReturnAddressAsData)] {
+            let (code, labels) = asm(&format!("@r @f JUMP r: STOP f: {} JUMP", block.repeat(1000)));
+            let f = FunctionInfo { name: "f".into(), entry: labels["f"], params: 0, rets: 0 };
+            let issues = lift(&code, &[f], &[], &Options::default()).err().unwrap();
+            assert_eq!(issues[&kind].len(), 1);
+        }
     }
 
     const CALL_INC: &str = "@back 0x05 @inc JUMP back: STOP inc: 0x01 ADD SWAP1 JUMP";
