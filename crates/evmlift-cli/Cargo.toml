@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Demo: JIT a Solidity contract via evmlift and run it against a small in-memory host"
+description = "Demo: JIT a contract via evmlift and run it against a small in-memory host"
 
 [[bin]]
 name = "evmlift"

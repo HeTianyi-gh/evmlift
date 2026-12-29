@@ -1,4 +1,4 @@
-//! Solidity -> solc -> deployed EVM bytecode + solc function metadata -> verified lift to per-function
+//! Deployed EVM bytecode -> its functions, found by analysis or reported by solc -> verified lift to per-function
 //! SSA -> Cranelift machine code (JIT), with exact EVM gas accounting and the EVM host
 //! reached through linkable helper symbols.
 //!

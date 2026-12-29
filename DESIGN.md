@@ -1,17 +1,19 @@
 # evmlift design
 
-evmlift compiles Solidity contracts to native code, in process:
+evmlift compiles deployed EVM contracts to native code, in process:
 
 ```
-Solidity ──solc──▶ runtime bytecode + metadata ──lift──▶ SSA ──Cranelift──▶ native code
+deployed bytecode ──analysis──▶ functions ──lift──▶ SSA ──Cranelift──▶ native code
 ```
+
+If the source is at hand, solc can report the functions instead.
 
 The result behaves exactly like the EVM, including gas. The EVM's environment (storage, accounts, calls) is
 provided by the embedder through a `Host`.
 
 **Out of scope:** contract creation code (constructors run on the embedder's interpreter; lifted code may still
-execute `CREATE`, which the host handles), solc's legacy pipeline (contracts must be compiled via-IR), ahead-of-time
-compilation, and EIP-8037 state gas. Forks up to Osaka are supported.
+execute `CREATE`, which the host handles), ahead-of-time compilation, and EIP-8037 state gas. Forks up to Osaka are
+supported. The analysis is made for bytecode from solc, of either pipeline; other bytecode may be refused.
 
 ## Goals
 
@@ -27,36 +29,41 @@ compilation, and EIP-8037 state gas. Forks up to Osaka are supported.
 
 Among correct designs, prefer the fastest compiled program, then the fewest assumptions about solc's internals.
 
-## Why lift bytecode
+## Why bytecode
 
-- **Gas is defined on bytecode.** solc optimizes after Yul: it inlines, folds and merges code, so a Yul block has
-  no single gas cost. Compiling from Yul would mean mirroring those decisions, and a mistake would be silently wrong
-  gas.
-- **solc describes its bytecode.** `functionDebugData` gives each internal function's entry point, parameter count
-  and return count. That recovers what plain bytecode loses: functions, calls and returns.
-- **Every assumption is checked.** The verifier rejects a contract that does not fit. solc's internals affect which
-  contracts we cover, never whether the result is correct.
+- **Gas is defined on bytecode.** solc optimizes after Yul: it inlines, folds and merges code, so a Yul block has no
+  single gas cost. Compiling from Yul would mean mirroring those decisions, and a mistake would be silently wrong gas.
+- **Every contract has it.** Source is not always published, and has to be matched with what is deployed.
+- **Its functions can be recovered.** Bytecode does not say which jumps are calls and returns. The entry point,
+  parameter count and return count of each internal function do. An analysis finds them, or solc reports them in
+  `functionDebugData`.
+- **Every assumption is checked.** The verifier rejects a contract that does not fit its functions. How they were found
+  affects which contracts we cover and how fast they run, never whether the result is correct.
 
 `tools/corpus/findings.py` prints the contract corpus measurements behind these choices.
 
 ## API
 
 ```rust
-let artifact: Artifact<H> = compile::<H>(&solc_input, "UniswapV3Pool", &options)?; // once per contract
-let program: Program<H> = artifact.bind(&deployed_bytecode)?;                      // once per deployment
+let artifact: Artifact<H> = Artifact::from_deployed(&deployed_bytecode, &options)?; // once per contract
+let program: Program<H> = artifact.bind(&deployed_bytecode)?;                       // once per deployment
 
-let memory = EvmMemory::new(&mut region);                                          // any `&mut [u8]`
+let memory = EvmMemory::new(&mut region);                                           // any `&mut [u8]`
 program.call(&mut host, &memory, &frame);
 ```
 
-`compile` runs solc, verifies, lifts and generates code. It requires `viaIR` in the compiler settings, and fails with
-*not liftable* if the verifier rejects the contract; the embedder then uses its interpreter. `options` holds the path of
-solc, the fork, the resource limits, the optimization level and whether Cranelift verifies the CLIF.
-`Artifact::from_bytecode` starts from bytecode and metadata that solc produced earlier.
+`Artifact::from_deployed` finds the functions, verifies, lifts and generates code. It fails with *not liftable* if the
+verifier rejects the contract; the embedder then uses its interpreter. `options` holds the fork, the resource limits,
+the optimization level, whether Cranelift verifies the CLIF, and the path of solc.
 
-**Deploy-time values** are immutables and library addresses. solc leaves placeholders for them in the bytecode, filled
-in at or before deployment, and reports their positions. They are inputs to the native code, so one artifact serves
-every deployment of a contract.
+For a contract that is refused this way, solc's report may help: `compile` runs solc on the source and requires `viaIR`
+in the compiler settings, and `Artifact::from_bytecode` starts from bytecode and metadata that solc produced earlier.
+
+**Deploy-time values** are immutables and library addresses. They are inputs to the native code, so one artifact serves
+every deployment of a contract. solc reports their positions. Without its report, every `PUSH32` operand before the
+first metadata source hash counts as one, because solc puts immutables there. Few constants need a `PUSH32`, so little
+is lost. If the contract cannot be lifted that way, for example because an immutable holds a jump target, all operands
+are constants, and the artifact serves only deployments with the same ones.
 
 **`bind`** reads the deploy-time values from the deployed bytecode. It rejects the deployment unless:
 1. the length equals the compiled code's;
@@ -73,12 +80,23 @@ fit another deployment; `bind` decides. A cache of native code must also key on 
 Compiling a deployment's values in as constants (`artifact.specialize`) is future work. By default, deployments share
 code to spare the instruction cache.
 
+## Finding functions
+
+Without solc's report, an analysis follows the code from its start. Where a jump goes while a jump label is on the EVM
+stack, a function may start, and the topmost label is taken for its return address. Following the code from there shows
+how many values it takes and returns, or that it is no function. The analysis has the same limits as the verifier.
+
+The verifier then gets the functions whose calls return to at least two places. The others become part of their
+callers, which keeps code that runs together close together. If that takes too many copies, the verifier gets all
+functions.
+
 ## Lifting
 
 The verifier interprets each function's part of the EVM stack abstractly, tracking its depth and which slots hold jump
 labels or the return address. It accepts a contract only if:
 - every jump goes to a known label or is a return;
-- every call and return matches solc's parameter and return counts;
+- every call and return matches the parameter and return counts of the function; one that ends by jumping to another
+  function returns that one's results, and may add its own below them;
 - the return address is only jumped to or dropped, never passed on, returned or read as data;
 - every function starts at an instruction, and either can return or never does, as its callers assume;
 - every deploy-time value is the operand of a `PUSH`, or in the data after the last code that can run;
@@ -129,6 +147,10 @@ ends.
 **Deploy-time values.** Each deployment has a table of them, already in native limb order. The `PUSH` of such
 a value is a read-only load from it.
 
+**Register allocation.** Hostile code can make Cranelift's register allocator take minutes and exhaust the memory. Its
+cost grows with the number of live ranges, so a contract with too many of them in the optimized CLIF is refused
+(configurable).
+
 **Host.** Host functions are symbols bound when compiling: specialised for `H`, or through a vtable-backed `H` for
 dynamic linking. A call is an ordinary nested native call, so the caller's state stays where the register allocator put
 it.
@@ -155,7 +177,9 @@ or it aborts with `OutOfMemory`, when the embedder's region is too small, or wit
 our own limits or a bug. Neither is an EVM result. They abort the whole execution, and the embedder must discard its
 state changes.
 
-In a frame that halts exceptionally, the halt reason and the trace of host accesses may differ.
+In a frame that halts exceptionally, the halt reason and the trace of host accesses may differ. Native code never needs
+state that the EVM does not read: where the gas may not suffice for a cold access, it tells the host, which can then
+decline.
 
 **How it is checked.** Two corpora back the checks:
 - the **contract corpus**: open source Solidity projects, their contracts, and the versions of each contract;
@@ -206,19 +230,19 @@ release.
   run starts from the same prestate. The two modes alternate within one process. Every run is reported, so that
   the spread shows the noise.
 - Only the measured work is timed. Every run is compared with the chain, outside the timer.
-- Results include the share of calls and creations that ran natively. New recipes may improve them.
+- Results include the share of calls and creations that ran natively.
 
-**Contracts, versions and recipes.** The transactions run contracts of the contract corpus. A contract there can have
-several versions, because what is deployed rarely matches a project's latest source. Each deployed version has a
+**Contracts, versions and recipes.** Many of the transactions run contracts of the contract corpus. A contract there can
+have several versions, because what is deployed rarely matches a project's latest source. A deployed version can have a
 **recipe**, a file in `corpus/recipes/`: the bytecode, what solc reported about it (functions and positions of
 deploy-time values), and the hash of its exact compiler input. It also lists addresses that run it and is named after
 one of them, for human readers only. A tool makes the recipe from the on-chain bytecode and the source, taken from
 Sourcify, and can check it again for as long as the source is available. Recipes are committed, so running the benchmark
 needs neither the source nor solc.
 
-Transactions and recipes do not refer to each other. Code in a prestate that `bind` accepts for a recipe runs natively;
-all other code runs on revm. New recipes can therefore change how much of an old batch runs natively, which the reported
-share shows.
+Transactions and recipes do not refer to each other. Both commands compile every code in a prestate from its bytecode.
+Recipes are optional: if they are given and `bind` accepts a code for one, that one is used. What evmlift refuses runs
+on revm. A better analysis can therefore change how much of an old batch runs natively, which the reported share shows.
 
 **Batches.** The transaction corpus grows in batches, one directory each: `corpus/transactions/<batch>/`. It holds
 single transactions and `.xz` archives of transactions, and is always read and run as a whole. File names carry no

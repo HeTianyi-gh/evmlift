@@ -8,7 +8,7 @@ repository = "https://github.com/evmlift/evmlift"
 readme = "../../README.md"
 keywords = ["ethereum", "evm", "solidity", "jit", "compiler"]
 categories = ["compilers", "cryptography::cryptocurrencies"]
-description = "Solidity (via-IR bytecode + solc metadata) -> verified SSA lift -> Cranelift JIT, with exact EVM gas"
+description = "Deployed EVM bytecode -> verified SSA lift -> Cranelift JIT, with exact EVM gas"
 
 [dependencies]
 cranelift-codegen = "0.139"

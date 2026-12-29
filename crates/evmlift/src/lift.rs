@@ -2,7 +2,7 @@
 //! shape. A shape is the EVM stack depth plus the positions of jump labels and of the function's return address. A
 //! function's frame is its part of the EVM stack, from its return address up.
 //!
-//! A contract is accepted only if every jump resolves statically, every function respects the arity solc reports, and
+//! A contract is accepted only if every jump resolves statically, every function respects its stated arity, and
 //! shapes stay bounded; anything else is an issue and the contract must not be compiled.
 
 use crate::Options;
@@ -14,7 +14,7 @@ use std::ops::Range;
 
 pub const MAX_SHAPES_PER_BLOCK: usize = 64;
 
-/// One function as reported by solc's `functionDebugData` (only entries with an `entryPoint`).
+/// An internal function: found by `identify_functions`, or an entry of solc's `functionDebugData` with an `entryPoint`.
 #[derive(Clone, Debug)]
 pub struct FunctionInfo {
     pub name: String,
