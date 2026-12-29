@@ -6,8 +6,10 @@ use revm::Context;
 use revm::bytecode::Bytecode;
 use revm::context::result::EVMError;
 use revm::context::{BlockEnv, CfgEnv, TxEnv};
-use revm::context_interface::host::Host as RevmHost;
+use revm::context_interface::host::{Host as RevmHost, LoadError};
+use revm::context_interface::journaled_state::AccountInfoLoad;
 use revm::database::InMemoryDB;
+use revm::database_interface::Database;
 use revm::handler::{EthFrame, FrameResult};
 use revm::interpreter::instructions::{gas_table_spec, instruction_table};
 use revm::interpreter::interpreter::{EthInterpreter, ExtBytecode};
@@ -16,7 +18,8 @@ use revm::interpreter::{
     Interpreter, InterpreterAction, InterpreterResult, SharedMemory,
 };
 use revm::primitives::hardfork::SpecId;
-use revm::primitives::{BLOCK_HASH_HISTORY, Log};
+use revm::primitives::{Address as RevmAddress, B256, BLOCK_HASH_HISTORY, Log};
+use revm::state::AccountInfo;
 use ruint::aliases::U256;
 use std::convert::Infallible;
 
@@ -65,7 +68,35 @@ pub fn spec_id(spec: Spec) -> SpecId {
     }
 }
 
-pub type Revm = Context<BlockEnv, TxEnv, CfgEnv, InMemoryDB>;
+/// Notes what is read, as text. The journal reads everything only once.
+#[derive(Clone, Default)]
+pub struct NotedDb {
+    pub db: InMemoryDB,
+    pub reads: Vec<String>,
+}
+
+impl Database for NotedDb {
+    type Error = Infallible;
+
+    fn basic(&mut self, address: RevmAddress) -> Result<Option<AccountInfo>, Infallible> {
+        self.reads.push(format!("account {address}"));
+        self.db.basic(address)
+    }
+    fn code_by_hash(&mut self, hash: B256) -> Result<Bytecode, Infallible> {
+        self.reads.push(format!("code {hash}"));
+        self.db.code_by_hash(hash)
+    }
+    fn storage(&mut self, address: RevmAddress, slot: U256) -> Result<U256, Infallible> {
+        self.reads.push(format!("slot {slot} of {address}"));
+        self.db.storage(address, slot)
+    }
+    fn block_hash(&mut self, number: u64) -> Result<B256, Infallible> {
+        self.reads.push(format!("hash of block {number}"));
+        self.db.block_hash(number)
+    }
+}
+
+pub type Revm = Context<BlockEnv, TxEnv, CfgEnv, NotedDb>;
 
 /// What a test does with nested calls and creations.
 pub trait Nested: Sized {
@@ -79,9 +110,19 @@ pub struct HostOverRevm<N> {
     pub nested: N,
 }
 
+/// What to tell evmlift, which is `skipped` if revm did not read what is cold. `None` if a read failed.
+fn unless_skipped<T>(answer: Result<T, LoadError>, skipped: T) -> Option<T> {
+    match answer {
+        Ok(answer) => Some(answer),
+        Err(LoadError::ColdLoadSkipped) => Some(skipped),
+        Err(LoadError::DBError) => None,
+    }
+}
+
 impl<N: Nested> Host for HostOverRevm<N> {
-    fn sload(&mut self, address: &Address, key: U256) -> Option<(U256, bool)> {
-        RevmHost::sload(&mut self.revm, address.into(), key).map(|s| (s.data, s.is_cold))
+    fn sload(&mut self, address: &Address, key: U256, skip_cold: bool) -> Option<(U256, bool)> {
+        let slot = self.revm.sload_skip_cold_load(address.into(), key, skip_cold);
+        unless_skipped(slot.map(|s| (s.data, s.is_cold)), (U256::ZERO, true))
     }
     fn sstore(&mut self, address: &Address, key: U256, value: U256) -> Option<Stored> {
         let s = RevmHost::sstore(&mut self.revm, address.into(), key, value)?;
@@ -97,14 +138,19 @@ impl<N: Nested> Host for HostOverRevm<N> {
         let topics = topics.iter().map(|&topic| topic.into()).collect();
         RevmHost::log(&mut self.revm, Log::new_unchecked(address.into(), topics, data.to_vec().into()));
     }
-    fn balance(&mut self, account: &Address) -> Option<(U256, bool)> {
-        RevmHost::balance(&mut self.revm, account.into()).map(|b| (b.data, b.is_cold))
+    fn balance(&mut self, account: &Address, skip_cold: bool) -> Option<(U256, bool)> {
+        let account = self.revm.load_account_info_skip_cold_load(account.into(), false, skip_cold);
+        unless_skipped(account.map(|a| (a.balance, a.is_cold)), (U256::ZERO, true))
     }
-    fn code_size(&mut self, account: &Address) -> Option<(u64, bool)> {
-        self.revm.load_account_code(account.into()).map(|code| (code.data.len() as u64, code.is_cold))
+    fn code_size(&mut self, account: &Address, skip_cold: bool) -> Option<(u64, bool)> {
+        let account = self.revm.load_account_info_skip_cold_load(account.into(), true, skip_cold);
+        let size = |a: AccountInfoLoad| (a.code.as_ref().map_or(0, |code| code.len() as u64), a.is_cold);
+        unless_skipped(account.map(size), (0, true))
     }
-    fn code_hash(&mut self, account: &Address) -> Option<(U256, bool)> {
-        self.revm.load_account_code_hash(account.into()).map(|hash| (hash.data.into(), hash.is_cold))
+    fn code_hash(&mut self, account: &Address, skip_cold: bool) -> Option<(U256, bool)> {
+        let account = self.revm.load_account_info_skip_cold_load(account.into(), false, skip_cold);
+        let hash = |a: AccountInfoLoad| (if a.is_empty { U256::ZERO } else { a.code_hash.into() }, a.is_cold);
+        unless_skipped(account.map(hash), (U256::ZERO, true))
     }
     fn code_copy(&mut self, account: &Address, offset: u64, to: &mut [u8]) -> Option<()> {
         let code = self.revm.load_account_code(account.into())?.data;
@@ -124,9 +170,13 @@ impl<N: Nested> Host for HostOverRevm<N> {
     fn blob_hash(&mut self, index: U256) -> U256 {
         RevmHost::blob_hash(&self.revm, index.saturating_to()).unwrap_or_default()
     }
-    fn call_target(&mut self, code_address: &Address) -> Option<CallTarget> {
-        let a = self.revm.load_account_delegated(code_address.into())?;
-        Some(CallTarget { is_cold: a.is_cold, is_empty: a.is_empty, delegate_is_cold: a.is_delegate_account_cold })
+    fn call_target(&mut self, code_address: &Address, skip_cold: bool) -> Option<CallTarget> {
+        let account = self.revm.load_account_info_skip_cold_load(code_address.into(), true, skip_cold);
+        let target = |a: AccountInfoLoad| {
+            let delegate = a.code.as_ref().and_then(Bytecode::eip7702_address).map(Into::into);
+            CallTarget { is_cold: a.is_cold, is_empty: a.is_empty, delegate }
+        };
+        unless_skipped(account.map(target), CallTarget { is_cold: true, is_empty: false, delegate: None })
     }
     fn call(&mut self, request: &CallRequest) -> CallResult {
         N::call(self, request)
@@ -134,9 +184,11 @@ impl<N: Nested> Host for HostOverRevm<N> {
     fn create(&mut self, request: &CreateRequest) -> (CallResult, Option<Address>) {
         N::create(self, request)
     }
-    fn selfdestruct(&mut self, address: &Address, target: &Address) -> Option<Destroyed> {
-        let d = RevmHost::selfdestruct(&mut self.revm, address.into(), target.into(), false).ok()?;
-        Some(Destroyed { is_cold: d.is_cold, had_value: d.had_value, target_exists: d.target_exists })
+    fn selfdestruct(&mut self, address: &Address, target: &Address, skip_cold: bool) -> Option<Destroyed> {
+        let destroyed = RevmHost::selfdestruct(&mut self.revm, address.into(), target.into(), skip_cold);
+        let destroyed =
+            destroyed.map(|d| Destroyed { is_cold: d.is_cold, had_value: d.had_value, target_exists: d.target_exists });
+        unless_skipped(destroyed, Destroyed { is_cold: true, had_value: false, target_exists: false })
     }
 }
 

@@ -8,7 +8,9 @@
 //! The host may panic: "C-unwind" lets a panic pass through.
 
 use crate::hash_cache::cached_keccak;
-use crate::host::{Address, CallKind, CallRequest, CallResult, CreateRequest, Env, Frame, Host, Outcome, Stored};
+use crate::host::{
+    Address, CallKind, CallRequest, CallResult, CallTarget, CreateRequest, Env, Frame, Host, Outcome, Stored,
+};
 #[cfg(target_arch = "x86_64")]
 use crate::keccak_avx512;
 use crate::memory::CallMemory;
@@ -206,8 +208,16 @@ fn charge(gas: &mut u64, cost: u128) -> Result<(), Status> {
     Ok(())
 }
 
-fn account_access(is_cold: bool) -> u128 {
-    if is_cold { COLD_ACCOUNT } else { WARM }
+/// Charge for access to a slot or account, which costs `cold` if it is cold. `ask` gets `skip_cold`, and returns the
+/// host's answer and whether it was cold.
+fn access<T>(gas: &mut u64, cold: u128, ask: impl FnOnce(bool) -> Option<(T, bool)>) -> Result<T, Status> {
+    // Charged first, since the EVM reads nothing if the gas does not suffice, and what is warm may not have been read.
+    charge(gas, WARM)?;
+    let (answer, is_cold) = ask(u128::from(*gas) < cold - WARM).ok_or(Status::InternalError)?;
+    if is_cold {
+        charge(gas, cold - WARM)?;
+    }
+    Ok(answer)
 }
 
 fn memory_cost(words: u64) -> u128 {
@@ -309,16 +319,26 @@ fn bytes<'c>(memory: &'c mut CallMemory) -> &'c mut [u8] {
 /// Grow EVM memory to at least `end` bytes.
 #[inline(always)]
 fn grow(memory: &mut CallMemory, gas: &mut u64, end: u64) -> Result<(), Status> {
-    // The size is a multiple of a word, so this compares whole words.
-    if end <= memory.size() as u64 {
-        return Ok(());
-    }
-    let new = end.div_ceil(32);
     // Paid first, so that a call which cannot pay ends as in the EVM, however small the region is.
-    let cost = memory_cost(new);
-    charge(gas, cost - u128::from(memory.gas))?;
-    memory.grow(new as usize).ok_or(Status::OutOfMemory)?;
-    memory.gas = cost as u64;
+    let cost = growth_cost(memory, end);
+    charge(gas, cost)?;
+    grow_paid(memory, end, cost)
+}
+
+/// The cost of growing EVM memory to at least `end` bytes.
+#[inline(always)]
+fn growth_cost(memory: &CallMemory, end: u64) -> u128 {
+    // The size is a multiple of a word, so this compares whole words.
+    if end <= memory.size() as u64 { 0 } else { memory_cost(end.div_ceil(32)) - u128::from(memory.gas) }
+}
+
+/// Grow EVM memory to at least `end` bytes, for which `cost` has been charged.
+#[inline(always)]
+fn grow_paid(memory: &mut CallMemory, end: u64, cost: u128) -> Result<(), Status> {
+    if end > memory.size() as u64 {
+        memory.grow(end.div_ceil(32) as usize).ok_or(Status::OutOfMemory)?;
+        memory.gas += cost as u64;
+    }
     Ok(())
 }
 
@@ -409,6 +429,13 @@ fn settle<H>(ctx: &mut Ctx<H>, gas: &mut u64, result: &CallResult) -> Result<boo
     Ok(result.outcome == Outcome::Success)
 }
 
+fn look_up_target<H: Host>(ctx: &mut Ctx<H>, gas: &mut u64, account: &Address) -> Result<CallTarget, Status> {
+    access(gas, COLD_ACCOUNT, |skip_cold| {
+        let target = ctx.host.call_target(account, skip_cold)?;
+        Some((target, target.is_cold))
+    })
+}
+
 /// `a`: gas and whose code first, offset and length of the input and of the output last. Returns whether the call
 /// succeeded.
 fn call_with<H: Host>(
@@ -427,16 +454,20 @@ fn call_with<H: Host>(
     }
     let input = range(saturated(input_offset), saturated(input_len))?;
     let output = range(saturated(output_offset), saturated(output_len))?;
+    let memory_end = input.end.max(output.end) as u64;
+    let growth = growth_cost(&ctx.memory, memory_end);
+    // Like the EVM, before it knows whether the target is cold.
+    charge(gas, growth + if sends { VALUE_TRANSFER } else { 0 })?;
     let code_address = to_address(code_address);
-    let target = ctx.host.call_target(&code_address).ok_or(Status::InternalError)?;
-    let adds_account = kind == CallKind::Call && sends && target.is_empty;
-    let cost = account_access(target.is_cold)
-        + target.delegate_is_cold.map_or(0, account_access)
-        + if sends { VALUE_TRANSFER } else { 0 }
-        + if adds_account { NEW_ACCOUNT } else { 0 };
-    charge(gas, cost)?;
-    // Growing EVM memory comes last and once, since out of gas goes before out of memory.
-    grow(&mut ctx.memory, gas, input.end.max(output.end) as u64)?;
+    let target = look_up_target(ctx, gas, &code_address)?;
+    if let Some(delegate) = target.delegate {
+        look_up_target(ctx, gas, &delegate)?;
+    }
+    if kind == CallKind::Call && sends && target.is_empty {
+        charge(gas, NEW_ACCOUNT)?;
+    }
+    // Last, since out of gas goes before out of memory.
+    grow_paid(&mut ctx.memory, memory_end, growth)?;
 
     let passed = all_but_one_64th(*gas).min(saturated(requested_gas));
     *gas -= passed;
@@ -541,14 +572,13 @@ helpers! {
     }
 
     fn sload(ctx, gas, a: 1) {
-        let answer = ctx.host.sload(&ctx.address, a[0]);
-        let Some((value, is_cold)) = &answer else { return Err(Status::InternalError) };
-        a[0] = *value;
-        charge(gas, if *is_cold { COLD_SLOT } else { WARM })
+        a[0] = access(gas, COLD_SLOT, |skip_cold| ctx.host.sload(&ctx.address, a[0], skip_cold))?;
+        Ok(())
     }
 
     fn sstore(ctx, gas, a: 2) {
         ctx.require_non_static_call()?;
+        // What is left is enough for a cold slot, so the host never has to skip it.
         if *gas <= SSTORE_SENTRY {
             return Err(Status::OutOfGas);
         }
@@ -590,36 +620,36 @@ helpers! {
     }
 
     fn balance(ctx, gas, a: 1) {
-        let (balance, is_cold) = ctx.host.balance(&to_address(&a[0])).ok_or(Status::InternalError)?;
-        a[0] = balance;
-        charge(gas, account_access(is_cold))
+        a[0] = access(gas, COLD_ACCOUNT, |skip_cold| ctx.host.balance(&to_address(&a[0]), skip_cold))?;
+        Ok(())
     }
 
     fn selfbalance(ctx, _, a: 1) {
-        a[0] = ctx.host.balance(&ctx.address).ok_or(Status::InternalError)?.0;
+        a[0] = ctx.host.balance(&ctx.address, false).ok_or(Status::InternalError)?.0;
         Ok(())
     }
 
     fn extcodesize(ctx, gas, a: 1) {
-        let (size, is_cold) = ctx.host.code_size(&to_address(&a[0])).ok_or(Status::InternalError)?;
+        let size = access(gas, COLD_ACCOUNT, |skip_cold| ctx.host.code_size(&to_address(&a[0]), skip_cold))?;
         a[0] = U256::from(size);
-        charge(gas, account_access(is_cold))
+        Ok(())
     }
 
     fn extcodehash(ctx, gas, a: 1) {
-        let (hash, is_cold) = ctx.host.code_hash(&to_address(&a[0])).ok_or(Status::InternalError)?;
-        a[0] = hash;
-        charge(gas, account_access(is_cold))
+        a[0] = access(gas, COLD_ACCOUNT, |skip_cold| ctx.host.code_hash(&to_address(&a[0]), skip_cold))?;
+        Ok(())
     }
 
     fn extcodecopy(ctx, gas, a: 4) {
         let account = to_address(&a[0]);
         let [to, from, len] = [&a[1], &a[2], &a[3]].map(saturated);
-        charge(gas, 3 * words(len))?;
-        // Growing EVM memory comes last, since out of gas goes before out of memory.
-        let (_, is_cold) = ctx.host.code_size(&account).ok_or(Status::InternalError)?;
-        charge(gas, account_access(is_cold))?;
-        let to = operand(&mut ctx.memory, gas, to, len)?;
+        let to = range(to, len)?;
+        let growth = growth_cost(&ctx.memory, to.end as u64);
+        // Like the EVM, before it knows whether the account is cold.
+        charge(gas, 3 * words(len) + growth)?;
+        access(gas, COLD_ACCOUNT, |skip_cold| ctx.host.code_size(&account, skip_cold))?;
+        // Last, since out of gas goes before out of memory.
+        grow_paid(&mut ctx.memory, to.end as u64, growth)?;
         ctx.host.code_copy(&account, from, &mut bytes(&mut ctx.memory)[to]).ok_or(Status::InternalError)
     }
 
@@ -665,7 +695,9 @@ helpers! {
 
     fn selfdestruct(ctx, gas, a: 1) {
         ctx.require_non_static_call()?;
-        let destroyed = ctx.host.selfdestruct(&ctx.address, &to_address(&a[0])).ok_or(Status::InternalError)?;
+        let target = to_address(&a[0]);
+        let skip_cold = u128::from(*gas) < COLD_ACCOUNT;
+        let destroyed = ctx.host.selfdestruct(&ctx.address, &target, skip_cold).ok_or(Status::InternalError)?;
         let cold = if destroyed.is_cold { COLD_ACCOUNT } else { 0 };
         let creates = destroyed.had_value && !destroyed.target_exists;
         charge(gas, cold + if creates { NEW_ACCOUNT } else { 0 })
@@ -865,7 +897,7 @@ pub(crate) mod tests {
         pub(crate) destroyed: (bool, bool),
         /// `original` and `previous` of `Stored`.
         pub(crate) stored: (U256, U256),
-        /// `is_empty` and `delegate_is_cold` of `CallTarget`.
+        /// `is_empty` of `CallTarget`, and whether it has a delegate, which then is cold or not.
         pub(crate) target: (bool, Option<bool>),
         /// How calls and creations end.
         pub(crate) result: CallResult,
@@ -908,7 +940,7 @@ pub(crate) mod tests {
     }
 
     impl Host for Mock {
-        fn sload(&mut self, address: &Address, key: U256) -> Option<(U256, bool)> {
+        fn sload(&mut self, address: &Address, key: U256, _: bool) -> Option<(U256, bool)> {
             self.answer(Asked::Sload(*address, key), (ANSWER, self.is_cold))
         }
         fn sstore(&mut self, address: &Address, key: U256, value: U256) -> Option<Stored> {
@@ -925,13 +957,13 @@ pub(crate) mod tests {
         fn log(&mut self, address: &Address, topics: &[U256], data: &[u8]) {
             self.ask(Asked::Log(*address, topics.to_vec(), data.to_vec()));
         }
-        fn balance(&mut self, account: &Address) -> Option<(U256, bool)> {
+        fn balance(&mut self, account: &Address, _: bool) -> Option<(U256, bool)> {
             self.answer(Asked::Balance(*account), (ANSWER, self.is_cold))
         }
-        fn code_size(&mut self, account: &Address) -> Option<(u64, bool)> {
+        fn code_size(&mut self, account: &Address, _: bool) -> Option<(u64, bool)> {
             self.answer(Asked::CodeSize(*account), (CODE_SIZE, self.is_cold))
         }
-        fn code_hash(&mut self, account: &Address) -> Option<(U256, bool)> {
+        fn code_hash(&mut self, account: &Address, _: bool) -> Option<(U256, bool)> {
             self.answer(Asked::CodeHash(*account), (ANSWER, self.is_cold))
         }
         fn code_copy(&mut self, account: &Address, offset: u64, to: &mut [u8]) -> Option<()> {
@@ -945,9 +977,14 @@ pub(crate) mod tests {
             self.ask(Asked::BlobHash(index));
             ANSWER
         }
-        fn call_target(&mut self, account: &Address) -> Option<CallTarget> {
+        fn call_target(&mut self, account: &Address, _: bool) -> Option<CallTarget> {
             let (is_empty, delegate_is_cold) = self.target;
-            self.answer(Asked::CallTarget(*account), CallTarget { is_cold: self.is_cold, is_empty, delegate_is_cold })
+            let target = if *account == DELEGATE {
+                CallTarget { is_cold: delegate_is_cold.unwrap(), is_empty: false, delegate: None }
+            } else {
+                CallTarget { is_cold: self.is_cold, is_empty, delegate: delegate_is_cold.map(|_| DELEGATE) }
+            };
+            self.answer(Asked::CallTarget(*account), target)
         }
         fn call(&mut self, r: &CallRequest) -> CallResult {
             let accounts = [r.code_address, r.address, r.caller];
@@ -958,7 +995,7 @@ pub(crate) mod tests {
             self.ask(Asked::Create(r.gas, r.caller, r.value, r.init_code.to_vec(), r.salt));
             (self.result.clone(), self.created)
         }
-        fn selfdestruct(&mut self, address: &Address, target: &Address) -> Option<Destroyed> {
+        fn selfdestruct(&mut self, address: &Address, target: &Address, _: bool) -> Option<Destroyed> {
             let (had_value, target_exists) = self.destroyed;
             let destroyed = Destroyed { is_cold: self.is_cold, had_value, target_exists };
             self.answer(Asked::Selfdestruct(*address, *target), destroyed)
@@ -970,6 +1007,7 @@ pub(crate) mod tests {
     const REGION: usize = 64;
     pub(crate) const ADDRESS: Address = [0xad; 20];
     pub(crate) const CALLER: Address = [0xca; 20];
+    const DELEGATE: Address = [0xde; 20];
 
     const NONE: U256 = U256::ZERO;
     const ALL: U256 = U256::MAX;

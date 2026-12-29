@@ -36,8 +36,8 @@ pub struct CallTarget {
     pub is_cold: bool,
     /// Zero nonce and balance, and no code (EIP-161).
     pub is_empty: bool,
-    /// If the account delegates its code (EIP-7702), whether the delegate was cold. Looking it up warms it.
-    pub delegate_is_cold: Option<bool>,
+    /// If the account delegates its code (EIP-7702), whose code runs instead.
+    pub delegate: Option<Address>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -136,6 +136,12 @@ pub struct CallResult {
 /// Methods that report whether something was cold also warm it (EIP-2929). `address` is always the account whose
 /// storage and balance the running code uses.
 ///
+/// `skip_cold` means that the gas does not suffice for a cold access. If the slot or account is cold, the EVM halts
+/// without reading it, so a host that has only the state the EVM reads may answer that it is cold; the rest of that
+/// answer is ignored. If it is warm, the whole answer counts, as always. A host may ignore `skip_cold`: when it is
+/// true, evmlift always halts after the answer that something was cold. That undoes all effects of the call, such as
+/// the balance that `selfdestruct` moved.
+///
 /// A method returns `None` if the host failed, for example to read its database. Then the whole execution is aborted
 /// with `InternalError`; the host keeps the reason. `call` and `create` report a failure with that outcome instead.
 /// If they return `InternalError` or `OutOfMemory`, the calling code ends the same way.
@@ -143,19 +149,19 @@ pub struct CallResult {
 /// Whoever starts a call or creation must undo its effects if it does not succeed, warming and logs included.
 pub trait Host {
     /// Value, and whether the slot was cold.
-    fn sload(&mut self, address: &Address, key: U256) -> Option<(U256, bool)>;
+    fn sload(&mut self, address: &Address, key: U256, skip_cold: bool) -> Option<(U256, bool)>;
     fn sstore(&mut self, address: &Address, key: U256, value: U256) -> Option<Stored>;
     fn tload(&mut self, address: &Address, key: U256) -> U256;
     fn tstore(&mut self, address: &Address, key: U256, value: U256);
     fn log(&mut self, address: &Address, topics: &[U256], data: &[u8]);
 
     /// Balance, and whether the account was cold.
-    fn balance(&mut self, account: &Address) -> Option<(U256, bool)>;
+    fn balance(&mut self, account: &Address, skip_cold: bool) -> Option<(U256, bool)>;
     /// Code size, and whether the account was cold. For an account that delegates its code (EIP-7702), this and the
     /// next two are about the delegation itself, not about the delegate's code.
-    fn code_size(&mut self, account: &Address) -> Option<(u64, bool)>;
+    fn code_size(&mut self, account: &Address, skip_cold: bool) -> Option<(u64, bool)>;
     /// Code hash, or zero for an empty account (EIP-161), and whether the account was cold.
-    fn code_hash(&mut self, account: &Address) -> Option<(U256, bool)>;
+    fn code_hash(&mut self, account: &Address, skip_cold: bool) -> Option<(U256, bool)>;
     /// Copy code from `offset` on, with zeros after its end. Follows `code_size` for the same account. `offset` may be
     /// anything, and `to` may be empty.
     fn code_copy(&mut self, account: &Address, offset: u64, to: &mut [u8]) -> Option<()>;
@@ -165,8 +171,10 @@ pub trait Host {
     /// Zero if the transaction has no such blob.
     fn blob_hash(&mut self, index: U256) -> U256;
 
-    /// Look up the account whose code a call is about to run. `call` follows, unless the gas does not suffice.
-    fn call_target(&mut self, code_address: &Address) -> Option<CallTarget>;
+    /// Look up the account whose code a call is about to run. If it has a delegate, evmlift calls this again with the
+    /// delegate's address, and ignores a delegate of the delegate. Unless the gas does not suffice, `call` follows and
+    /// runs the code of the last account looked up.
+    fn call_target(&mut self, code_address: &Address, skip_cold: bool) -> Option<CallTarget>;
     /// Run a call. If it cannot start, because calls are nested too deep or `caller` lacks the balance for a value that
     /// moves, the result is a `Revert` that returns all its gas and has no output.
     ///
@@ -181,5 +189,5 @@ pub trait Host {
     fn create(&mut self, request: &CreateRequest) -> (CallResult, Option<Address>);
     /// Move the balance to `target`. If the account was created in this transaction, also destroy it, with any balance
     /// that is left (EIP-6780).
-    fn selfdestruct(&mut self, address: &Address, target: &Address) -> Option<Destroyed>;
+    fn selfdestruct(&mut self, address: &Address, target: &Address, skip_cold: bool) -> Option<Destroyed>;
 }

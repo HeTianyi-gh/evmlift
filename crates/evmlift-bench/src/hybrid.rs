@@ -14,7 +14,8 @@ use revm::context::result::{EVMError, ExecutionResult};
 use revm::context::{Context, ContextTr, FrameStack, JournalTr};
 use revm::context_interface::CreateScheme;
 use revm::context_interface::context::{ContextError, take_error};
-use revm::context_interface::host::Host as _;
+use revm::context_interface::host::{Host as _, LoadError};
+use revm::context_interface::journaled_state::AccountInfoLoad;
 use revm::handler::evm::FrameInitResult;
 use revm::handler::instructions::EthInstructions;
 use revm::handler::{
@@ -285,10 +286,20 @@ impl EvmTr for Hybrid {
     }
 }
 
+/// What to tell evmlift, which is `skipped` if revm did not read what is cold. `None` if a read failed.
+fn unless_skipped<T>(answer: Result<T, LoadError>, skipped: T) -> Option<T> {
+    match answer {
+        Ok(answer) => Some(answer),
+        Err(LoadError::ColdLoadSkipped) => Some(skipped),
+        Err(LoadError::DBError) => None,
+    }
+}
+
 /// If a read fails, revm keeps the reason in the context, where `call_native` finds it.
 impl host::Host for Hybrid {
-    fn sload(&mut self, address: &host::Address, key: U256) -> Option<(U256, bool)> {
-        self.evm.ctx.sload(address.into(), key).map(|slot| (slot.data, slot.is_cold))
+    fn sload(&mut self, address: &host::Address, key: U256, skip_cold: bool) -> Option<(U256, bool)> {
+        let slot = self.evm.ctx.sload_skip_cold_load(address.into(), key, skip_cold);
+        unless_skipped(slot.map(|slot| (slot.data, slot.is_cold)), (U256::ZERO, true))
     }
 
     fn sstore(&mut self, address: &host::Address, key: U256, value: U256) -> Option<Stored> {
@@ -309,16 +320,24 @@ impl host::Host for Hybrid {
         self.evm.ctx.log(Log::new_unchecked(address.into(), topics, Bytes::copy_from_slice(data)));
     }
 
-    fn balance(&mut self, account: &host::Address) -> Option<(U256, bool)> {
-        self.evm.ctx.balance(account.into()).map(|balance| (balance.data, balance.is_cold))
+    fn balance(&mut self, account: &host::Address, skip_cold: bool) -> Option<(U256, bool)> {
+        let account = self.evm.ctx.load_account_info_skip_cold_load(account.into(), false, skip_cold);
+        unless_skipped(account.map(|account| (account.balance, account.is_cold)), (U256::ZERO, true))
     }
 
-    fn code_size(&mut self, account: &host::Address) -> Option<(u64, bool)> {
-        self.evm.ctx.load_account_code(account.into()).map(|code| (code.data.len() as u64, code.is_cold))
+    fn code_size(&mut self, account: &host::Address, skip_cold: bool) -> Option<(u64, bool)> {
+        let account = self.evm.ctx.load_account_info_skip_cold_load(account.into(), true, skip_cold);
+        let size =
+            |account: AccountInfoLoad| (account.code.as_ref().map_or(0, |code| code.len() as u64), account.is_cold);
+        unless_skipped(account.map(size), (0, true))
     }
 
-    fn code_hash(&mut self, account: &host::Address) -> Option<(U256, bool)> {
-        self.evm.ctx.load_account_code_hash(account.into()).map(|hash| (hash.data.into(), hash.is_cold))
+    fn code_hash(&mut self, account: &host::Address, skip_cold: bool) -> Option<(U256, bool)> {
+        let account = self.evm.ctx.load_account_info_skip_cold_load(account.into(), false, skip_cold);
+        let hash = |account: AccountInfoLoad| {
+            (if account.is_empty { U256::ZERO } else { account.code_hash.into() }, account.is_cold)
+        };
+        unless_skipped(account.map(hash), (U256::ZERO, true))
     }
 
     fn code_copy(&mut self, account: &host::Address, offset: u64, to: &mut [u8]) -> Option<()> {
@@ -342,16 +361,14 @@ impl host::Host for Hybrid {
         self.evm.ctx.blob_hash(index.saturating_to()).unwrap_or_default()
     }
 
-    fn call_target(&mut self, code_address: &host::Address) -> Option<CallTarget> {
-        let account = self.evm.ctx.load_account_info_skip_cold_load(code_address.into(), true, false).ok()?;
-        let mut target = CallTarget { is_cold: account.is_cold, is_empty: account.is_empty, delegate_is_cold: None };
-        self.target_code = (account.code_hash(), account.code.clone().unwrap_or_default());
-        if let Some(delegate) = self.target_code.1.eip7702_address() {
-            let account = self.evm.ctx.load_account_info_skip_cold_load(delegate, true, false).ok()?;
-            target.delegate_is_cold = Some(account.is_cold);
+    fn call_target(&mut self, code_address: &host::Address, skip_cold: bool) -> Option<CallTarget> {
+        let account = self.evm.ctx.load_account_info_skip_cold_load(code_address.into(), true, skip_cold);
+        let target = account.map(|account| {
             self.target_code = (account.code_hash(), account.code.clone().unwrap_or_default());
-        }
-        Some(target)
+            let delegate = self.target_code.1.eip7702_address().map(Into::into);
+            CallTarget { is_cold: account.is_cold, is_empty: account.is_empty, delegate }
+        });
+        unless_skipped(target, CallTarget { is_cold: true, is_empty: false, delegate: None })
     }
 
     fn call(&mut self, request: &CallRequest) -> CallResult {
@@ -402,9 +419,11 @@ impl host::Host for Hybrid {
         self.nested_result(FrameInput::Create(Box::new(inputs)))
     }
 
-    fn selfdestruct(&mut self, address: &host::Address, target: &host::Address) -> Option<Destroyed> {
-        let d = self.evm.ctx.selfdestruct(address.into(), target.into(), false).ok()?;
-        Some(Destroyed { is_cold: d.is_cold, had_value: d.had_value, target_exists: d.target_exists })
+    fn selfdestruct(&mut self, address: &host::Address, target: &host::Address, skip_cold: bool) -> Option<Destroyed> {
+        let destroyed = self.evm.ctx.selfdestruct(address.into(), target.into(), skip_cold);
+        let destroyed =
+            destroyed.map(|d| Destroyed { is_cold: d.is_cold, had_value: d.had_value, target_exists: d.target_exists });
+        unless_skipped(destroyed, Destroyed { is_cold: true, had_value: false, target_exists: false })
     }
 }
 
@@ -488,5 +507,25 @@ mod tests {
         assert_eq!(slot(&execution, FIRST, 2), U256::ONE);
         assert_eq!(execution.state[&SECOND].info.balance, U256::from(5));
         assert_eq!(slot(&execution, SECOND, 1), U256::ZERO);
+    }
+
+    #[test]
+    fn what_the_gas_cannot_pay_for_is_not_read() {
+        // Neither this account nor the slot is in the prestate, so reading them would be an error.
+        let with_account = |before: &[u8], after: &[u8]| [before, &[0x73], &[0x33; 20], after, &[0x00]].concat();
+        for (second, gas) in [
+            (hex!("6009 54 00").to_vec(), 2000_u16),
+            (with_account(&[], &[0x31]), 2500),
+            (with_account(&[], &[0x3b]), 2500),
+            (with_account(&[], &[0x3f]), 2500),
+            (with_account(&[0x5f; 3], &[0x3c]), 2500),
+            (with_account(&[0x5f; 5], &hex!("5af1")), 2500),
+            (with_account(&[], &[0xff]), 7500),
+        ] {
+            // Call `SECOND`, and store at 0 one more than whether that succeeded.
+            let first = [&hex!("5f5f5f5f5f73")[..], SECOND.as_slice(), &[0x61], &gas.to_be_bytes()];
+            let first = [&first.concat()[..], &hex!("f1 6001 01 5f55 5f5ff3")].concat();
+            assert_eq!(slot(&check([first, second]), FIRST, 0), U256::ONE);
+        }
     }
 }

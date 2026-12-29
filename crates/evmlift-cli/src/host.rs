@@ -99,13 +99,13 @@ fn ended(outcome: Outcome, gas_left: u64) -> CallResult {
 
 /// Only one contract exists, so whatever runs has its address.
 impl Host for MemoryHost {
-    fn sload(&mut self, _: &Address, key: U256) -> Option<(U256, bool)> {
+    fn sload(&mut self, _: &Address, key: U256, _: bool) -> Option<(U256, bool)> {
         let value = self.state.storage.get(&key).copied().unwrap_or_default();
         Some((value, self.state.warm_slots.insert(key)))
     }
 
     fn sstore(&mut self, address: &Address, key: U256, value: U256) -> Option<Stored> {
-        let (previous, is_cold) = self.sload(address, key)?;
+        let (previous, is_cold) = self.sload(address, key, false)?;
         self.state.storage.insert(key, value);
         let original = self.original_storage.get(&key).copied().unwrap_or_default();
         Some(Stored { original, previous, is_cold })
@@ -123,16 +123,16 @@ impl Host for MemoryHost {
         self.state.logs.push(Rc::new(Log { topics: topics.to_vec(), data: data.to_vec() }));
     }
 
-    fn balance(&mut self, account: &Address) -> Option<(U256, bool)> {
+    fn balance(&mut self, account: &Address, _: bool) -> Option<(U256, bool)> {
         Some((U256::ZERO, self.warm_up(account)))
     }
 
-    fn code_size(&mut self, account: &Address) -> Option<(u64, bool)> {
+    fn code_size(&mut self, account: &Address, _: bool) -> Option<(u64, bool)> {
         let size = if *account == self.address { self.code.len() } else { 0 };
         Some((size as u64, self.warm_up(account)))
     }
 
-    fn code_hash(&mut self, account: &Address) -> Option<(U256, bool)> {
+    fn code_hash(&mut self, account: &Address, _: bool) -> Option<(U256, bool)> {
         let hash = if *account == self.address { keccak256(&self.code) } else { [0; 32] };
         Some((U256::from_be_bytes(hash), self.warm_up(account)))
     }
@@ -154,9 +154,9 @@ impl Host for MemoryHost {
         U256::ZERO
     }
 
-    fn call_target(&mut self, code_address: &Address) -> Option<CallTarget> {
+    fn call_target(&mut self, code_address: &Address, _: bool) -> Option<CallTarget> {
         let is_cold = self.warm_up(code_address);
-        Some(CallTarget { is_cold, is_empty: *code_address != self.address, delegate_is_cold: None })
+        Some(CallTarget { is_cold, is_empty: *code_address != self.address, delegate: None })
     }
 
     fn call(&mut self, request: &CallRequest) -> CallResult {
@@ -189,7 +189,7 @@ impl Host for MemoryHost {
     }
 
     /// Does nothing: the contract has no balance to send, and is older than the transaction (EIP-6780).
-    fn selfdestruct(&mut self, _: &Address, target: &Address) -> Option<Destroyed> {
+    fn selfdestruct(&mut self, _: &Address, target: &Address, _: bool) -> Option<Destroyed> {
         let is_cold = self.warm_up(target);
         Some(Destroyed { is_cold, had_value: false, target_exists: *target == self.address })
     }

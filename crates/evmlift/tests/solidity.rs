@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{HostOverRevm, Nested, Random, env, interpret, interpreter_result, spec_id};
+use common::{HostOverRevm, Nested, NotedDb, Random, env, interpret, interpreter_result, spec_id};
 use evmlift::host::*;
 use evmlift::{Artifact, EvmMemory, Options, Program, compile, template_key};
 use revm::context::{CfgEnv, ContextTr, JournalTr};
@@ -201,7 +201,8 @@ impl World {
         let mut db = InMemoryDB::default();
         db.insert_account_info(USER.into(), AccountInfo { balance: E18, ..Default::default() });
         let spec = spec_id(Options::default().spec);
-        let mut revm = Context::mainnet().with_db(db).with_cfg(CfgEnv::new_with_spec(spec));
+        let mut revm =
+            Context::mainnet().with_db(NotedDb { db, reads: Vec::new() }).with_cfg(CfgEnv::new_with_spec(spec));
         revm.journal_mut().set_spec_id(spec);
         // Leaked, because the type of the host would otherwise need its lifetime.
         let memory = Rc::new(EvmMemory::new(vec![0xee; memory].leak()));

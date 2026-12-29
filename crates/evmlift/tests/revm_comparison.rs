@@ -4,9 +4,9 @@
 
 mod common;
 
-use common::{HostOverRevm, Nested, Random, Revm, env, interpret, spec_id};
+use common::{HostOverRevm, Nested, NotedDb, Random, Revm, env, interpret, spec_id};
 use evmlift::analysis::CallGraph;
-use evmlift::codegen::compile_and_inspect;
+use evmlift::codegen::{NativeCode, compile_and_inspect};
 use evmlift::helpers::{Ctx, Status};
 use evmlift::host::*;
 use evmlift::lift::{Code, lift};
@@ -541,6 +541,12 @@ impl Nested for Requests {
 const CREATED: Address = *b"address of creations";
 
 const BLOCK_NUMBER: u64 = 0x1111;
+const BENEFICIARY: Address = *b"beneficiary of block";
+const PRECOMPILE: Address = {
+    let mut address = [0; 20];
+    address[19] = 1;
+    address
+};
 
 fn new_revm(spec: Spec, storage: &[U256; STORAGE_SLOTS]) -> Revm {
     let mut db = InMemoryDB::default();
@@ -559,7 +565,7 @@ fn new_revm(spec: Spec, storage: &[U256; STORAGE_SLOTS]) -> Revm {
     }
     let block = BlockEnv {
         number: U256::from(BLOCK_NUMBER),
-        beneficiary: (*b"beneficiary of block").into(),
+        beneficiary: BENEFICIARY.into(),
         timestamp: U256::from(0x2222),
         gas_limit: 0x3333,
         basefee: 0x44,
@@ -574,7 +580,8 @@ fn new_revm(spec: Spec, storage: &[U256; STORAGE_SLOTS]) -> Revm {
         blob_hashes: vec![[0x88; 32].into(), [0x99; 32].into()],
         ..Default::default()
     };
-    let mut revm = Context::mainnet().with_db(db).with_block(block).with_tx(tx).with_cfg(cfg);
+    let mut revm =
+        Context::mainnet().with_db(NotedDb { db, reads: Vec::new() }).with_block(block).with_tx(tx).with_cfg(cfg);
     revm.journal_mut().set_spec_id(spec_id(spec));
     revm.journal_mut().load_account(ADDRESS.into()).unwrap();
     revm
@@ -590,17 +597,51 @@ fn state_of(revm: &mut Revm) -> State {
     }
 }
 
-fn run_in_revm(revm: Revm, spec: Spec, code: &[u8], input: &[u8], gas: u64, is_static: bool) -> (End, Vec<String>) {
+/// How the contract ends, the calls and creations it requests, and what it reads from the state.
+type Observed = (End, Vec<String>, Vec<String>);
+
+fn run_in_revm(revm: Revm, spec: Spec, code: &[u8], input: &[u8], gas: u64, is_static: bool) -> Observed {
     let mut host = HostOverRevm { revm, nested: Requests::default() };
     let env = Env::default(); // the interpreter asks `revm`
     let frame = Frame { gas, address: ADDRESS, caller: CALLER, value: VALUE, input, is_static, env: &env };
     let CallResult { outcome, gas_left, refund, output } = interpret(&mut host, spec, code, &frame);
+    let reads = std::mem::take(&mut host.revm.db_mut().reads);
     let end = match outcome {
         Outcome::Success => End::Success { gas_left, output, refund, state: state_of(&mut host.revm) },
         Outcome::Revert => End::Revert { gas_left, output },
         _ => End::Halt,
     };
-    (end, host.nested.0)
+    (end, host.nested.0, reads)
+}
+
+fn run_natively(
+    native: &NativeCode<HostOverRevm<Requests>>,
+    revm: Revm,
+    region: &mut [u8],
+    code: &[u8],
+    deploy_values: &[U256],
+    input: &[u8],
+    gas: u64,
+    is_static: bool,
+) -> Observed {
+    let env = env(&revm);
+    let mut host = HostOverRevm { revm, nested: Requests::default() };
+    let memory = EvmMemory::new(region);
+    let frame = Frame { gas, address: ADDRESS, caller: CALLER, value: VALUE, input, is_static, env: &env };
+    let mut ctx = Ctx::new(&mut host, memory.start_call(), code, deploy_values, &frame);
+    let gas_left = native.run(&mut ctx, gas);
+    // SAFETY: the contract has ended.
+    let output = unsafe { ctx.memory.bytes() }[ctx.output.clone()].to_vec();
+    let (status, refund) = (ctx.status, ctx.refund);
+    drop(ctx);
+    let reads = std::mem::take(&mut host.revm.db_mut().reads);
+    let end = match status {
+        Status::Success => End::Success { gas_left, output, refund, state: state_of(&mut host.revm) },
+        Status::Revert => End::Revert { gas_left, output },
+        Status::Running | Status::OutOfMemory | Status::InternalError => panic!("{status:?}"),
+        _ => End::Halt,
+    };
+    (end, host.nested.0, reads)
 }
 
 #[test]
@@ -661,37 +702,17 @@ fn compare_random_programs(seed: u64, programs: u64) {
         input[..input_len].fill_with(|| random.next() as u8);
         let input = &input[..input_len];
         let storage = std::array::from_fn(|_| if random.one_in(2) { random.word() } else { U256::ZERO });
-        let mut run_natively = |gas| {
-            let revm = new_revm(spec, &storage);
-            let env = env(&revm);
-            let mut host = HostOverRevm { revm, nested: Requests::default() };
-            let memory = EvmMemory::new(&mut region);
-            let frame = Frame { gas, address: ADDRESS, caller: CALLER, value: VALUE, input, is_static, env: &env };
-            let mut ctx = Ctx::new(&mut host, memory.start_call(), &code, &values, &frame);
-            let gas_left = native.run(&mut ctx, gas);
-            // SAFETY: the contract has ended.
-            let output = unsafe { ctx.memory.bytes() }[ctx.output.clone()].to_vec();
-            let (status, refund) = (ctx.status, ctx.refund);
-            drop(ctx);
-            let end = match status {
-                Status::Success => End::Success { gas_left, output, refund, state: state_of(&mut host.revm) },
-                Status::Revert => End::Revert { gas_left, output },
-                Status::Running | Status::OutOfMemory | Status::InternalError => panic!("{status:?}"),
-                _ => End::Halt,
-            };
-            (end, host.nested.0)
-        };
         let mut check = |gas| {
-            let (end, requests) = run_natively(gas);
-            let expected = run_in_revm(new_revm(spec, &storage), spec, &code, input, gas, is_static);
-            nested += requests.len();
-            let end_and_requests = (end, requests);
-            assert_eq!(
-                end_and_requests, expected,
-                "SEED={seed}, program {program}, {options:?}, {gas} gas\n{}",
-                written.0
-            );
-            let (kind, gas_left) = match end_and_requests.0 {
+            let revm = new_revm(spec, &storage);
+            let mut found = run_natively(&native, revm.clone(), &mut region, &code, &values, input, gas, is_static);
+            let expected = run_in_revm(revm, spec, &code, input, gas, is_static);
+            nested += found.1.len();
+            if found.0 == End::Halt && found.2.iter().all(|read| expected.2.contains(read)) {
+                // Native code may halt earlier, and so read less. But it must not read what the EVM does not.
+                found.2.clone_from(&expected.2);
+            }
+            assert_eq!(found, expected, "SEED={seed}, program {program}, {options:?}, {gas} gas\n{}", written.0);
+            let (kind, gas_left) = match found.0 {
                 End::Success { gas_left, .. } => (0, gas_left),
                 End::Revert { gas_left, .. } => (1, gas_left),
                 End::Halt => (2, 0),
@@ -709,4 +730,64 @@ fn compare_random_programs(seed: u64, programs: u64) {
     println!("{programs} programs. Runs that succeeded, reverted and halted: {ends:?}. Calls and creations: {nested}");
     // A few programs may well all end the same way.
     assert!(programs < 100 || ends.iter().all(|&runs| runs > programs / 10), "too one-sided to mean much: {ends:?}");
+}
+
+/// At the exact amounts of gas where the EVM starts to read more, and with enough for everything.
+#[test]
+fn nothing_is_read_that_the_evm_does_not_read() {
+    let mut programs = vec!["0x1 SLOAD".to_string(), "0x7 0x1 SSTORE".into()];
+    for target in [ACCOUNTS[1], ACCOUNTS[2], ACCOUNTS[4], BENEFICIARY, PRECOMPILE] {
+        let target = format!("0x{:x}", U256::from_be_slice(&target));
+        for instruction in ["BALANCE", "EXTCODESIZE", "EXTCODEHASH", "SELFDESTRUCT"] {
+            programs.push(format!("{target} {instruction}"));
+        }
+        // Growing EVM memory costs something too.
+        programs.push(format!("0x50 0x0 0x0 {target} EXTCODECOPY"));
+        for (instruction, value) in [("CALL", "0x0"), ("CALL", "0x1"), ("CALLCODE", "0x1"), ("CALLCODE", "0x0")] {
+            programs.push(format!("0x50 0x0 0x0 0x0 {value} {target} 0x0 {instruction}"));
+        }
+        for instruction in ["DELEGATECALL", "STATICCALL"] {
+            programs.push(format!("0x50 0x0 0x0 0x0 {target} 0x0 {instruction}"));
+        }
+    }
+    // Which accounts were read before, and which are only on the access list, with slot 1. `ACCOUNTS[2]` delegates its
+    // code to `ACCOUNTS[1]`.
+    let warm: [[&[usize]; 2]; 7] =
+        [[&[], &[]], [&[2], &[]], [&[1], &[]], [&[], &[0, 1, 2, 4]], [&[], &[2]], [&[], &[1]], [&[2], &[1]]];
+    let (options, storage) = (test_utils::options(), [U256::ZERO; STORAGE_SLOTS]);
+    let mut region = [0; 4096];
+    let mut checked = 0;
+    for src in &programs {
+        let code = asm(&format!("{src} STOP")).0;
+        let native = compile_and_inspect(&lift(&code, &[], &[], &options).unwrap(), &options, check_optimized).unwrap();
+        for (warm, is_static) in warm.iter().flat_map(|warm| [(warm, false), (warm, true)]) {
+            let [read, access_list] = warm;
+            let mut revm = new_revm(options.spec, &storage);
+            for &i in *read {
+                RevmHost::balance(&mut revm, ACCOUNTS[i].into()).unwrap();
+            }
+            let access_list = access_list.iter().map(|&i| (ACCOUNTS[i].into(), [U256::ONE].into_iter().collect()));
+            revm.journal_mut().warm_access_list(access_list.collect());
+            revm.journal_mut().warm_coinbase_account(BENEFICIARY.into());
+            revm.journal_mut().warm_precompiles(&[PRECOMPILE.into()].into_iter().collect());
+            let in_revm = |gas| run_in_revm(revm.clone(), options.spec, &code, &[], gas, is_static);
+            let reads = |gas| in_revm(gas).2.len();
+            const ENOUGH: u64 = 100_000;
+            let mut amounts = vec![ENOUGH];
+            for more in reads(0) + 1..=reads(ENOUGH) {
+                let (mut too_little, mut enough) = (0, ENOUGH);
+                while enough - too_little > 1 {
+                    let gas = (too_little + enough) / 2;
+                    *(if reads(gas) < more { &mut too_little } else { &mut enough }) = gas;
+                }
+                amounts.extend([too_little, enough]);
+            }
+            for gas in amounts {
+                let found = run_natively(&native, revm.clone(), &mut region, &code, &[], &[], gas, is_static);
+                assert_eq!(found, in_revm(gas), "{src}, {gas} gas, static: {is_static}, warm: {warm:?}");
+                checked += 1;
+            }
+        }
+    }
+    println!("{} programs, {checked} runs", programs.len());
 }
