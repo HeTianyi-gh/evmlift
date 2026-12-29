@@ -247,10 +247,45 @@ impl Lifted {
     }
 }
 
+/// What a JUMP calls.
+pub(crate) struct Callee {
+    pub function: usize,
+    pub params: usize,
+    /// `None` while the function is not known to return.
+    pub rets: Option<usize>,
+}
+
+/// What an analysis has to know about functions. There are two answers: the list that the verifier was given, and what
+/// `analysis::identify_functions` has learned so far.
+pub(crate) trait Functions {
+    fn info(&self, function: usize) -> &FunctionInfo;
+    /// What a JUMP to `target` with EVM stack `st` calls, if anything.
+    fn callee(&self, target: u32, st: &[AV]) -> Option<Callee>;
+    /// Whether `function` may return `results`, and leave `below` more slots under them.
+    fn may_return(&self, function: usize, below: usize, results: usize) -> bool;
+}
+
 struct Funcs {
     info: Vec<FunctionInfo>,
     by_entry: HashMap<u32, usize>,
     returns: Vec<Cell<bool>>,
+}
+
+impl Functions for Funcs {
+    fn info(&self, function: usize) -> &FunctionInfo {
+        &self.info[function]
+    }
+
+    fn callee(&self, target: u32, _: &[AV]) -> Option<Callee> {
+        let &function = self.by_entry.get(&target)?;
+        let FunctionInfo { params, rets, .. } = self.info[function];
+        let rets = self.returns[function].get().then_some(rets as usize);
+        Some(Callee { function, params: params as usize, rets })
+    }
+
+    fn may_return(&self, function: usize, below: usize, results: usize) -> bool {
+        below == 0 && results == self.info[function].rets as usize
+    }
 }
 
 pub fn lift(
@@ -364,13 +399,13 @@ fn issue(issues: &mut Issues, kind: Issue, msg: String) {
 }
 
 /// State of the analysis of one function.
-struct Analysis<'a> {
+pub(crate) struct Analysis<'a> {
     code: &'a Code,
-    funcs: &'a Funcs,
+    funcs: &'a dyn Functions,
     /// `None` for the dispatcher.
     current_function: Option<usize>,
     spec: Spec,
-    copies: Vec<Copy>,
+    pub(crate) copies: Vec<Copy>,
     /// What is left of `Options::max_tracked_evm_stack_slots`.
     slots_left: &'a Cell<usize>,
     /// What is left of `Options::max_lifted_instructions`.
@@ -379,20 +414,21 @@ struct Analysis<'a> {
     shapes: HashMap<u32, usize>,
     /// Blocks reported for having too many shapes.
     blew: HashSet<u32>,
-    work: Vec<usize>,
+    /// Copies to follow.
+    pub(crate) work: Vec<usize>,
     /// Calls of functions that are not known to return: the callee, and the copy that ends with the call.
-    diverges: Vec<(usize, usize)>,
+    pub(crate) diverges: Vec<(usize, usize)>,
     returns: bool,
     touches_return_address: bool,
     /// How many values were tracked so far.
     tracked: usize,
-    issues: Issues,
+    pub(crate) issues: Issues,
 }
 
 impl<'a> Analysis<'a> {
-    fn new(
+    pub(crate) fn new(
         code: &'a Code,
-        funcs: &'a Funcs,
+        funcs: &'a dyn Functions,
         current_function: Option<usize>,
         spec: Spec,
         slots_left: &'a Cell<usize>,
@@ -468,7 +504,7 @@ impl<'a> Analysis<'a> {
     }
 
     fn info(&self) -> Option<&FunctionInfo> {
-        self.current_function.map(|f| &self.funcs.info[f])
+        self.current_function.map(|f| self.funcs.info(f))
     }
 
     fn issue(&mut self, kind: Issue, msg: String) {
@@ -546,7 +582,7 @@ impl<'a> Analysis<'a> {
     }
 
     /// Follow copy `c` from its EVM stack at entry to its exit.
-    fn visit(&mut self, c: usize) {
+    pub(crate) fn visit(&mut self, c: usize) {
         let first = self.code.idx(self.copies[c].block).unwrap();
         let mut st = self.copies[c].entry.clone();
         st.iter_mut().filter(|v| **v == AV::V).for_each(|v| *v = self.track());
@@ -677,11 +713,10 @@ impl<'a> Analysis<'a> {
         let rets = self.info().map_or(0, |f| f.rets as usize);
         match target {
             AV::Label(t) => {
-                let callee = funcs.by_entry.get(&t).copied().filter(|_| ins.op == opcode::JUMP);
-                if let Some(f) = callee {
-                    let FunctionInfo { name, params, rets: r, .. } = &funcs.info[f];
-                    let (p, r) = (*params as usize, *r as usize);
-                    if !funcs.returns[f].get() && st.len() >= p {
+                let callee = if ins.op == opcode::JUMP { funcs.callee(t, st) } else { None };
+                if let Some(Callee { function: f, params: p, rets: r }) = callee {
+                    let name = &funcs.info(f).name;
+                    if r.is_none() && st.len() >= p {
                         let args = st.len() - p;
                         if st[args..].contains(&AV::Ret) {
                             self.issue(Issue::ReturnAddressAsArgument, format!("pc={pc} callee={name}"));
@@ -690,8 +725,8 @@ impl<'a> Analysis<'a> {
                     }
                     let cont = st.len().checked_sub(p + 1).map(|base| (base, st[base]));
                     // A jump to our own entry with our return address where a call has the callee's is a loop.
-                    if !(callee == self.current_function && matches!(cont, Some((_, AV::Ret)))) {
-                        let Some((base, cont)) = cont else {
+                    if !(self.current_function == Some(f) && matches!(cont, Some((_, AV::Ret)))) {
+                        let (Some((base, cont)), Some(r)) = (cont, r) else {
                             self.issue(Issue::CallUnderflow, format!("pc={pc} callee={name}"));
                             return None;
                         };
@@ -701,7 +736,7 @@ impl<'a> Analysis<'a> {
                         let callee = f + 1;
                         return match cont {
                             AV::Ret => {
-                                if base != 0 || r != rets {
+                                if !self.may_return(base, r) {
                                     let msg = format!("pc={pc} callee={name} base={base} results={r} rets={rets}");
                                     self.issue(Issue::ReturnDepth, msg);
                                 }
@@ -737,9 +772,13 @@ impl<'a> Analysis<'a> {
         }
     }
 
+    fn may_return(&self, below: usize, results: usize) -> bool {
+        self.current_function.is_some_and(|f| self.funcs.may_return(f, below, results))
+    }
+
     /// At a return the frame must hold exactly the results.
     fn check_return(&mut self, pc: u32, st: &[AV], rets: usize) {
-        if st.len() != rets {
+        if !self.may_return(0, st.len()) {
             self.issue(Issue::ReturnDepth, format!("pc={pc} depth={} rets={rets}", st.len()));
         }
         if st.contains(&AV::Ret) {

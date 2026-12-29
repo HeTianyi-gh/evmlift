@@ -1,10 +1,12 @@
-//! What code generation needs beyond the lifted functions: gas segments, and which functions must check the
-//! EVM stack limit at run time.
+//! Function identification, for bytecode that comes without solc's description. And what code generation needs beyond
+//! the lifted functions: gas segments, and which functions must check the EVM stack limit at run time.
 
-use crate::lift::{AV, Copy, Edge, Exit, Insn, Lifted, LiftedFn};
+use crate::Options;
+use crate::lift::{AV, Analysis, Callee, Code, Copy, Edge, Exit, FunctionInfo, Functions, Insn, Lifted, LiftedFn};
 use crate::opcode::{self, Instruction, Spec};
 use ruint::aliases::U256;
-use std::collections::HashSet;
+use std::cell::{Cell, OnceCell};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 pub const EVM_STACK_LIMIT: usize = 1024;
@@ -476,11 +478,122 @@ fn call_of(c: &Copy) -> Option<Call> {
     }
 }
 
+/// What `identify_functions` knows about a JUMPDEST.
+#[derive(Clone, Default)]
+struct FunctionCandidate {
+    jumpdest: u32,
+    /// Without the results. `callee` sets it, and only `callee` makes a JUMPDEST a candidate.
+    info: OnceCell<FunctionInfo>,
+    rets: OnceCell<u16>,
+    refused: Cell<bool>,
+}
+
+struct FunctionCandidates {
+    /// Sorted by `jumpdest`.
+    list: Vec<FunctionCandidate>,
+}
+
+impl Functions for FunctionCandidates {
+    fn info(&self, function: usize) -> &FunctionInfo {
+        self.list[function].info.get().unwrap()
+    }
+
+    fn callee(&self, target: u32, st: &[AV]) -> Option<Callee> {
+        let function = self.list.binary_search_by_key(&target, |c| c.jumpdest).unwrap();
+        let candidate = &self.list[function];
+        if candidate.refused.get() {
+            return None;
+        }
+        let above = st.iter().rev().position(|v| matches!(v, AV::Label(_) | AV::Ret))?;
+        let params = u16::try_from(above).ok()?;
+        let new = || FunctionInfo { name: format!("f{target}"), entry: target, params, rets: 0 };
+        let info = candidate.info.get_or_init(new);
+        let rets = candidate.rets.get().map(|&rets| rets as usize);
+        // A function that never returns needs no return address. What looks like one may then be any label of the
+        // caller, at another depth for each call, and that is no issue of the callers.
+        let params = if rets.is_some() { info.params as usize } else { above };
+        Some(Callee { function, params, rets })
+    }
+
+    /// The verifier accepts nothing below the results of a function that this one calls last. But that one may not
+    /// become a function, and then this one is fine.
+    fn may_return(&self, function: usize, below: usize, results: usize) -> bool {
+        u16::try_from(below + results).is_ok_and(|n| *self.list[function].rets.get_or_init(|| n) == n)
+    }
+}
+
+/// Guess the functions of `code`, which comes without solc's description of them. A wrong guess is harmless, because
+/// the verifier checks it.
+///
+/// A function may start where a JUMP goes with a label on the EVM stack. The topmost one is taken for the return
+/// address.
+pub(crate) fn identify_functions(code: &Code, options: &Options) -> Vec<FunctionInfo> {
+    let candidate = |&jumpdest: &u32| FunctionCandidate { jumpdest, ..Default::default() };
+    let mut candidates = FunctionCandidates { list: code.jumpdests.iter().map(candidate).collect() };
+    candidates.list.sort_unstable_by_key(|c| c.jumpdest);
+    let slots_left = Cell::new(options.max_tracked_evm_stack_slots);
+    let instructions_left = Cell::new(options.max_lifted_instructions);
+    let new = |f| Analysis::new(code, &candidates, f, options.spec, &slots_left, &instructions_left);
+
+    // By `Analysis::current_function`, so the dispatcher is `None`.
+    let mut analyses: HashMap<Option<usize>, Analysis> = HashMap::from([(None, new(None))]);
+    // For each candidate: the caller, and the copy that ends with the call.
+    let mut waiting: Vec<Vec<(Option<usize>, usize)>> = vec![Vec::new(); candidates.list.len()];
+    // The last one goes on, so a call is followed by what it calls, and then by what comes after it.
+    let mut unfinished = vec![None];
+    while let Some(&current) = unfinished.last() {
+        let a = analyses.get_mut(&current).unwrap();
+        // The dispatcher is no guess, so its issues do not matter here.
+        if let Some(f) = current
+            && !a.issues.is_empty()
+        {
+            candidates.list[f].refused.set(true);
+            // The limits are better spent on its callers, which follow the same blocks.
+            a.work.clear();
+        }
+        if let Some(c) = a.work.pop() {
+            a.visit(c);
+            for (callee, c) in std::mem::take(&mut a.diverges) {
+                waiting[callee].push((current, c));
+                analyses.entry(Some(callee)).or_insert_with(|| {
+                    unfinished.push(Some(callee));
+                    new(Some(callee))
+                });
+            }
+            continue;
+        }
+        unfinished.pop();
+        if let Some(f) = current
+            && (candidates.list[f].refused.get() || candidates.list[f].rets.get().is_some())
+        {
+            for (caller, c) in std::mem::take(&mut waiting[f]) {
+                analyses.get_mut(&caller).unwrap().work.push(c);
+                unfinished.push(caller);
+            }
+        }
+    }
+
+    let mut returns_to = vec![HashSet::new(); candidates.list.len()];
+    for a in analyses.values() {
+        for c in &a.copies {
+            if let Exit::Jump(Edge::Call { callee, cont, .. }) = c.exit {
+                // Edges number callees as `Lifted::fns` does, where the dispatcher is 0.
+                returns_to[callee - 1].insert(a.copies[cont].block);
+            }
+        }
+    }
+    // With a single label, a copy in the caller is faster: code that runs together is then close together.
+    // In recursion, a call can be older than the issue that refused the callee.
+    let is_function = |&f: &usize| returns_to[f].len() >= 2 && !candidates.list[f].refused.get();
+    let info =
+        |f: usize| FunctionInfo { rets: candidates.list[f].rets.get().copied().unwrap(), ..candidates.info(f).clone() };
+    (0..candidates.list.len()).filter(is_function).map(info).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Options;
-    use crate::lift::{lift, tests::lifted};
+    use crate::lift::{DeployValue, lift, tests::lifted};
     use crate::test_utils::asm;
 
     #[test]
@@ -766,5 +879,195 @@ mod tests {
         let src = "@m @g JUMP m: STOP dead: @d @g JUMP d: JUMP g: JUMP";
         let g = CallGraph::new(&lifted(src, &[("dead", 0, 0), ("g", 0, 0)]));
         assert_eq!((g.reachable, g.checks_evm_stack_limit), (vec![true, false, true], vec![false; 3]));
+    }
+
+    /// The name, parameters and results of every function that is identified.
+    fn identify_with(src: &str, deploy_values: &[DeployValue], options: &Options) -> Vec<(String, u16, u16)> {
+        let (code, labels) = asm(src);
+        let name = |entry| labels.iter().find(|(_, at)| **at == entry).unwrap().0.clone();
+        let functions = identify_functions(&Code::decode(&code, deploy_values), options);
+        functions.into_iter().map(|f| (name(f.entry), f.params, f.rets)).collect()
+    }
+
+    fn function_list(functions: &[(&str, u16, u16)]) -> Vec<(String, u16, u16)> {
+        functions.iter().map(|&(name, params, rets)| (name.to_string(), params, rets)).collect()
+    }
+
+    #[track_caller]
+    fn identifies(src: &str, functions: &[(&str, u16, u16)]) {
+        assert_eq!(identify_with(src, &[], &Options::default()), function_list(functions));
+    }
+
+    /// Calls `f` from two places.
+    const TWICE: &str = "@a 0x01 0x02 @f JUMP a: @b 0x03 0x04 @f JUMP b: STOP";
+
+    const TWO_CALLS_OF_G: &str = "@a @g JUMP a: @b @g JUMP b:";
+
+    #[test]
+    fn a_function_is_called_from_two_places() {
+        identifies(&format!("{TWICE} f: ADD SWAP1 JUMP"), &[("f", 2, 1)]);
+        identifies("@a 0x01 0x02 @f JUMP a: STOP f: ADD SWAP1 JUMP", &[]);
+        // Both jumps have the same return address.
+        identifies("@a 0x00 CALLDATALOAD @x JUMPI 0x01 @f JUMP x: 0x02 @f JUMP a: STOP f: POP JUMP", &[]);
+        // Without a return address it is no call, so only g leads to f.
+        let g = "g: 0x00 CALLDATALOAD @out JUMPI @f JUMP out: JUMP";
+        identifies(&format!("{TWO_CALLS_OF_G} @f JUMP {g} f: STOP"), &[("g", 0, 0)]);
+    }
+
+    /// f never returns to its callers itself, so it is copied to them.
+    #[test]
+    fn a_tail_call_is_no_second_label() {
+        identifies(&format!("{TWO_CALLS_OF_G} STOP g: @f JUMP f: JUMP"), &[("g", 0, 0)]);
+        identifies("@a @g JUMP a: @b @h JUMP b: STOP g: @f JUMP h: @f JUMP f: JUMP", &[]);
+        identifies("@a @g JUMP a: @b @f JUMP b: STOP g: @f JUMP f: JUMP", &[]);
+    }
+
+    #[test]
+    fn a_loop_is_no_function() {
+        let exit = "0x00 CALLDATALOAD @out JUMPI";
+        identifies(&format!("@a 0x01 0x02 @f JUMP a: STOP f: {exit} @f JUMP out: POP POP JUMP"), &[]);
+        // From f to `loop` to `body` and back.
+        let f = format!("f: @loop JUMP body: @loop JUMP loop: {exit} @body JUMP out: ADD SWAP1 JUMP");
+        identifies(&format!("{TWICE} {f}"), &[("f", 2, 1)]);
+    }
+
+    /// Nothing shows whether f got a return address.
+    #[test]
+    fn what_never_returns_is_no_function() {
+        let g = "g: 0x00 CALLDATALOAD @fail JUMPI JUMP fail: @c 0x01 0x02 @f JUMP c: STOP";
+        identifies(&format!("{TWO_CALLS_OF_G} @d 0x03 0x04 @f JUMP d: STOP {g} f: REVERT"), &[("g", 0, 0)]);
+    }
+
+    /// `x` jumps to the slot below its return address, so it is a part of the dispatcher. Only that leads to `next`.
+    #[test]
+    fn a_candidate_with_an_issue_is_no_function() {
+        let src = format!("@next @unused @x JUMP x: SWAP1 JUMP next: POP {TWICE}");
+        identifies(&format!("{src} f: ADD SWAP1 JUMP unused: STOP"), &[("f", 2, 1)]);
+    }
+
+    /// g calls f while f is only known to return. Then f turns out to return one result or none.
+    #[test]
+    fn a_candidate_may_be_refused_late() {
+        let f = "f: 0x00 CALLDATALOAD @more JUMPI JUMP more: @r @g JUMP r: 0x01 SWAP1 JUMP";
+        let g = "g: @c @f JUMP c: @d @f JUMP d: JUMP";
+        identifies(&format!("@e @f JUMP e: {TWO_CALLS_OF_G} STOP {f} {g}"), &[("g", 0, 0)]);
+    }
+
+    /// f first reads below its return address. The 20 blocks from `long` on are followed for its caller only.
+    #[test]
+    fn a_refused_candidate_is_given_up_at_once() {
+        let f = format!("f: 0x00 CALLDATALOAD @long JUMPI POP POP STOP long: {} STOP", "x: ".repeat(20));
+        let src = format!("0x00 CALLDATALOAD @y JUMPI @y @f JUMP y: {TWO_CALLS_OF_G} STOP {f} g: JUMP");
+        // Enough to follow them once, but not twice.
+        let options = Options { max_tracked_evm_stack_slots: 60, ..Options::default() };
+        assert_eq!(identify_with(&src, &[], &options), function_list(&[("g", 0, 0)]));
+    }
+
+    /// f returns one result or none.
+    #[test]
+    fn results_must_be_the_same_everywhere() {
+        identifies(&format!("{TWICE} f: @x JUMPI POP JUMP x: SWAP1 JUMP"), &[]);
+    }
+
+    /// f keeps 7 below the return address when it jumps to g.
+    #[test]
+    fn results_may_be_below_those_of_a_tail_call() {
+        let f = "f: POP POP 0x07 SWAP1 @g JUMP g: 0x08 SWAP1 JUMP";
+        identifies(&format!("{TWICE} {f}"), &[("f", 2, 2)]);
+    }
+
+    /// Only behind the call of f in f itself is g called.
+    #[test]
+    fn recursion() {
+        let f = "f: 0x00 CALLDATALOAD @more JUMPI ADD SWAP1 JUMP more: @r 0x05 0x06 @f JUMP";
+        let r = "r: @s @g JUMP s: @t @g JUMP t: ADD ADD SWAP1 JUMP g: JUMP";
+        identifies(&format!("{TWICE} {f} {r}"), &[("f", 2, 1), ("g", 0, 0)]);
+    }
+
+    /// Neither ever returns.
+    #[test]
+    fn recursion_without_an_end() {
+        identifies(&format!("{TWO_CALLS_OF_G} STOP g: @c @h JUMP c: JUMP h: @d @g JUMP d: JUMP"), &[]);
+    }
+
+    /// In one call, one of the two arguments is a label. Only behind that call g is called.
+    #[test]
+    fn a_label_may_be_an_argument() {
+        let e = format!("e: {TWO_CALLS_OF_G} STOP f: POP POP JUMP g: JUMP");
+        let calls = "@c 0x01 0x02 @f JUMP c: @d 0x03 0x04 @f JUMP d: @e @c 0x05 @f JUMP";
+        identifies(&format!("{calls} {e}"), &[("f", 2, 0), ("g", 0, 0)]);
+        // In the first call, it is taken for the return address, so f is refused.
+        let calls = "@c @d 0x05 @f JUMP c: @d 0x01 0x02 @f JUMP d: @e 0x03 0x04 @f JUMP";
+        identifies(&format!("{calls} {e}"), &[("g", 0, 0)]);
+    }
+
+    /// f has two parameters and never returns. The first call lacks a return address, and has x and 9 below the
+    /// arguments. In the other, the return address of g is right below them, which is no issue of g.
+    #[test]
+    fn a_return_address_may_be_missing() {
+        let calls = format!("0x00 CALLDATALOAD @x JUMPI @x 0x09 0x01 0x02 @f JUMP x: {TWO_CALLS_OF_G} STOP");
+        let g = "g: 0x00 CALLDATALOAD @fail JUMPI JUMP fail: 0x03 0x04 @f JUMP";
+        identifies(&format!("{calls} {g} f: REVERT"), &[("g", 0, 0)]);
+    }
+
+    /// Random jumps between four blocks, and one random byte: no panic, and the list is the same each time. Without the
+    /// words at the start, nearly all of this code would halt at once.
+    #[test]
+    fn any_code() {
+        let mut state = 1_u64;
+        let mut random = |n: usize| {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            (state >> 33) as usize % n
+        };
+        let tokens = ["@a", "@b", "@c", "@d", "JUMP", "JUMP", "JUMPI", "CALLDATALOAD", "DUP1", "SWAP1", "POP"];
+        let mut found = 0;
+        for _ in 0..2000 {
+            let mut block = || (0..8).map(|_| tokens[random(tokens.len())]).collect::<Vec<_>>().join(" ");
+            let start = "CALLER ".repeat(8);
+            let src = [&start[..], "a:", "b:", "c:", "d:"].map(|label| format!("{label} {} ", block())).concat();
+            let (mut code, _) = asm(&src);
+            let at = random(code.len());
+            code[at] = random(256) as u8;
+            let find = || format!("{:?}", identify_functions(&Code::decode(&code, &[]), &Options::default()));
+            assert_eq!(find(), find());
+            found += (find() != "[]") as usize;
+        }
+        assert!(found > 10);
+    }
+
+    #[test]
+    fn deploy_time_values_are_unknown() {
+        let f = "0x000000000000000000000000000000000000000000000000000000000000002f";
+        let src = &format!("@b {f} JUMP b: @c @f JUMP c: STOP f: JUMP");
+        assert_eq!(asm(src).1["f"], 0x2f);
+        identifies(src, &[("f", 0, 0)]);
+        let value = DeployValue { id: 0, start: 4, len: 32 };
+        assert_eq!(identify_with(src, &[value], &Options::default()), []);
+    }
+
+    /// f0 calls f1, and so on. Following a call by a recursive function would take many times this native stack.
+    #[test]
+    fn a_long_chain_of_calls() {
+        let last = 10_000;
+        let chain: String = (0..last).map(|i| format!("f{i}: @f{} JUMP ", i + 1)).collect();
+        let src = format!("@a @f0 JUMP a: @b @f0 JUMP b: STOP {chain} f{last}: JUMP");
+        let options = Options { max_lifted_instructions: usize::MAX, ..Options::default() };
+        let thread = std::thread::Builder::new().stack_size(256 << 10);
+        let found = thread.spawn(move || identify_with(&src, &[], &options)).unwrap().join().unwrap();
+        assert_eq!(found, function_list(&[("f0", 0, 0)]));
+    }
+
+    /// Each part calls a function of its own twice, and the limits end the search somewhere.
+    #[test]
+    fn beyond_the_limits_nothing_more_is_found() {
+        let part = |i| format!("@a{i} @f{i} JUMP f{i}: DUP1 POP JUMP a{i}: @b{i} @f{i} JUMP b{i}: ");
+        let src: String = (0..100).map(part).collect();
+        let found = |options: &Options| identify_with(&format!("{src} STOP"), &[], options).len();
+        let default = Options::default();
+        assert_eq!(found(&default), 100);
+        // A part has 12 instructions. Two copies in the dispatcher take one slot each, and the function takes two. The
+        // first block of the dispatcher takes one more, and three are left over.
+        assert_eq!(found(&Options { max_lifted_instructions: 12 * 50, ..default.clone() }), 50);
+        assert_eq!(found(&Options { max_tracked_evm_stack_slots: 4 + 4 * 50, ..default }), 50);
     }
 }
