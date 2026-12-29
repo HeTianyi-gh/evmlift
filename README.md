@@ -44,7 +44,7 @@ interpreter ran the rest. All results match the chain on every transaction: stat
 equally in this selection, so it is not a mainnet average.
 
 Median of 120 runs on one core of an AMD EPYC 9B45 (Zen 5, Google Cloud c4d-standard-8). evmlift compiled the 1,987
-contracts before that, in about 87 s on one core. The table is for the current code, not for release 0.1.
+contracts before that, in about 87 s on one core. The table is for release 0.2.
 
 This repository can measure revm with and without evmlift by itself. Its times are longer, because they include
 creating an EVM and loading the state for each transaction:
@@ -102,8 +102,7 @@ storage 0x0: 0x13ba
 
 ```toml
 [dependencies]
-# The release on crates.io, 0.1, still needs solc's output.
-evmlift = { git = "https://github.com/evmlift/evmlift" }
+evmlift = "0.2"
 ruint = "1"
 ```
 
