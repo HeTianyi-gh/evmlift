@@ -6,6 +6,7 @@
 //! shapes stay bounded; anything else is an issue and the contract must not be compiled.
 
 use crate::Options;
+use crate::analysis::identify_functions;
 use crate::opcode::{self, OpInfo, Spec};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -363,6 +364,55 @@ pub fn lift(
         issue(&mut issues, Issue::InvalidDeployValue, format!("{v:?}"));
     }
     if issues.is_empty() { Ok(lifted) } else { Err(issues) }
+}
+
+/// Lift deployed bytecode, with nothing else known about it. Also returns what counts as deploy-time values.
+pub(crate) fn lift_deployed(code: &[u8], options: &Options) -> Result<(Lifted, Vec<DeployValue>), Issues> {
+    let mut deploy_values = push32_operands(code);
+    loop {
+        match lift_identified(code, &deploy_values, options) {
+            Ok(lifted) => return Ok((lifted, deploy_values)),
+            // An immutable may hold an internal function. Then only its value tells where the code jumps.
+            Err(_) if !deploy_values.is_empty() => deploy_values.clear(),
+            Err(issues) => return Err(issues),
+        }
+    }
+}
+
+fn lift_identified(code: &[u8], deploy_values: &[DeployValue], options: &Options) -> Result<Lifted, Issues> {
+    let functions = identify_functions(&Code::decode(code, deploy_values), options);
+    let lift_with = |min_labels| {
+        let functions = functions.iter().filter(|(_, labels)| *labels >= min_labels);
+        lift(code, &functions.map(|(f, _)| f.clone()).collect::<Vec<_>>(), deploy_values, options)
+    };
+    // The verifier copies the others to their callers. With a single label, that is faster than a call, because code
+    // that runs together is then close together. But it can take too many copies.
+    lift_with(2).or_else(|_| lift_with(1))
+}
+
+/// In solc's metadata, what comes before a hash of the source. This is CBOR: the key as text, then the length of the
+/// byte string. An IPFS hash starts with two bytes that say its kind.
+pub(crate) const SOURCE_HASH_KEYS: [&[u8]; 2] = [b"\x64ipfs\x58\x22\x12\x20", b"\x65bzzr1\x58\x20"];
+
+/// Where data begins, as far as the code alone shows it: at the first source hash.
+pub(crate) fn first_source_hash(code: &[u8]) -> usize {
+    let is_key = |&i: &usize| SOURCE_HASH_KEYS.iter().any(|key| code[i..].starts_with(key));
+    (0..code.len()).find(is_key).unwrap_or(code.len())
+}
+
+/// The operands of PUSH32, each with an id of its own: that two are equal in one deployment says nothing about others.
+/// Not in the metadata, where a source hash would decide what looks like a PUSH32.
+pub(crate) fn push32_operands(code: &[u8]) -> Vec<DeployValue> {
+    let end = first_source_hash(code);
+    let mut operands = Vec::new();
+    let mut pc = 0;
+    while pc + 32 < end {
+        if code[pc] == opcode::PUSH32 {
+            operands.push(DeployValue { id: operands.len() as u32, start: pc as u32 + 1, len: 32 });
+        }
+        pc += 1 + opcode::push_len(code[pc]);
+    }
+    operands
 }
 
 fn check_missing_return_addresses(fns: &mut [LiftedFn], issues: &mut Issues) {

@@ -3,7 +3,10 @@
 use crate::codegen::{self, NativeCode};
 use crate::helpers::{self, Ctx, Status};
 use crate::host::{CallResult, Frame, Host, Outcome};
-use crate::lift::{DeployValue, FunctionInfo, Issues, Lifted, lift};
+use crate::lift::{
+    DeployValue, FunctionInfo, Issues, Lifted, SOURCE_HASH_KEYS, first_source_hash, lift, lift_deployed,
+    push32_operands,
+};
 use crate::memory::EvmMemory;
 use crate::{Options, solc};
 use ruint::aliases::U256;
@@ -106,12 +109,28 @@ impl<H: Host> Artifact<H> {
         options: &Options,
     ) -> Result<Artifact<H>, Error> {
         let lifted = lift(code, functions, deploy_values, options).map_err(Error::NotLiftable)?;
-        let native = Arc::new(codegen::compile(&lifted, options).map_err(Error::Codegen)?);
-        let mut template = code.to_vec();
-        deploy_values.iter().for_each(|v| template[site(v)].fill(0));
-        let source_hashes = source_hashes(&template, &lifted);
-        source_hashes.iter().for_each(|r| template[r.clone()].fill(0));
-        Ok(Artifact { native, template, deploy_values: deploy_values.to_vec(), source_hashes })
+        Artifact::new(code, &lifted, deploy_values.to_vec(), options)
+    }
+
+    /// Compile deployed bytecode, with nothing else known about it. Every PUSH32 operand before the first source hash
+    /// is a deploy-time value, because solc puts immutables there. If the code cannot be lifted that way, none is, and
+    /// `bind` only accepts code with the same operands.
+    pub fn from_deployed(code: &[u8], options: &Options) -> Result<Artifact<H>, Error> {
+        let (lifted, deploy_values) = lift_deployed(code, options).map_err(Error::NotLiftable)?;
+        Artifact::new(code, &lifted, deploy_values, options)
+    }
+
+    fn new(
+        code: &[u8],
+        lifted: &Lifted,
+        deploy_values: Vec<DeployValue>,
+        options: &Options,
+    ) -> Result<Artifact<H>, Error> {
+        let native = Arc::new(codegen::compile(lifted, options).map_err(Error::Codegen)?);
+        // Before the end of the code, a difference could change an instruction or a jump destination. Code that reads
+        // itself gets the deployed bytes, not these.
+        let (template, source_hashes) = template(code, &deploy_values, lifted.code_end());
+        Ok(Artifact { native, template, deploy_values, source_hashes })
     }
 
     /// Check that `deployed` is runtime code of this contract, and read its deploy-time values. All deployments share
@@ -154,16 +173,22 @@ fn site(v: &DeployValue) -> Range<usize> {
     v.start as usize..(v.start + v.len) as usize
 }
 
-/// The hashes of the source in solc's metadata, of this contract and of ones it embeds. Only those after all code that
-/// can run: there, a difference changes neither an instruction nor a jump destination. Code that reads itself gets the
-/// deployed bytes, not these.
-fn source_hashes(code: &[u8], lifted: &Lifted) -> Vec<Range<usize>> {
-    // CBOR: the key as text, then the length of the byte string. An IPFS hash starts with two bytes that say its kind.
-    let keys = [&b"\x64ipfs\x58\x22\x12\x20"[..], b"\x65bzzr1\x58\x20"];
+/// A key to find an artifact that `Artifact::from_deployed` made from another deployment, with the same `Options`. Only
+/// a hint: `bind` decides. If it refuses, the code needs an artifact of its own, so a key can have several. Deployments
+/// that could share get different keys only if something before the metadata looks like the start of a source hash.
+pub fn template_key(code: &[u8]) -> [u8; 32] {
+    helpers::keccak(&template(code, &push32_operands(code), first_source_hash(code)).0)
+}
+
+/// The code with zeros for deploy-time values and source hashes, and the places of the latter: those after `end`, of
+/// this contract and of ones it embeds.
+fn template(code: &[u8], deploy_values: &[DeployValue], end: usize) -> (Vec<u8>, Vec<Range<usize>>) {
+    let mut template = code.to_vec();
+    deploy_values.iter().for_each(|v| template[site(v)].fill(0));
     let mut hashes = Vec::new();
-    let mut i = lifted.code_end();
+    let mut i = end;
     while i < code.len() {
-        match keys.iter().find(|key| code[i..].starts_with(key)) {
+        match SOURCE_HASH_KEYS.iter().find(|key| template[i..].starts_with(key)) {
             Some(key) if i + key.len() + 32 <= code.len() => {
                 let hash = i + key.len()..i + key.len() + 32;
                 i = hash.end;
@@ -172,7 +197,8 @@ fn source_hashes(code: &[u8], lifted: &Lifted) -> Vec<Range<usize>> {
             _ => i += 1,
         }
     }
-    hashes
+    hashes.iter().for_each(|r| template[r.clone()].fill(0));
+    (template, hashes)
 }
 
 /// A deployment of a contract.
@@ -226,6 +252,7 @@ mod tests {
     use crate::Issue;
     use crate::helpers::tests::{ADDRESS, ANSWER, Mock, mock};
     use crate::host::Env;
+    use crate::opcode::{PUSH1, PUSH32};
     use crate::test_utils::{self, asm};
 
     const CALLER: [u8; 20] = [0xca; 20];
@@ -332,6 +359,128 @@ mod tests {
         assert_eq!(artifact.bind(&other).err(), Some(BindError::Byte { offset: 20 }));
         other = [&[0; 9][..], &[1; 32]].concat();
         assert_eq!(compile_code(&other, &site).template_hash(), artifact.template_hash());
+    }
+
+    /// Returns two words of the code, which end up in PUSH32. The metadata has a hash of the source.
+    fn words_in_code(words: [[u8; 32]; 2], source_hash: [u8; 32]) -> Vec<u8> {
+        let [x, y] = words.map(U256::from_be_bytes);
+        let (mut code, _) = asm(&format!("0x{x:064x} PUSH0 MSTORE 0x{y:064x} 0x20 MSTORE 0x40 PUSH0 RETURN INVALID"));
+        code.extend(*b"\xa2\x64ipfs\x58\x22\x12\x20");
+        code.extend(source_hash);
+        code.extend(*b"\x64solc\x43\0\x08\x1e\0\x33");
+        code
+    }
+
+    fn compile_deployed(code: &[u8]) -> Artifact<Mock> {
+        Artifact::from_deployed(code, &test_utils::options()).unwrap()
+    }
+
+    #[test]
+    fn deployments_share_an_artifact_made_from_one_of_them() {
+        // In the first two, both words are equal. Read as code, a source hash of 0x7f swallows what follows.
+        let deployments = [([[1; 32]; 2], [2; 32]), ([[3; 32]; 2], [0x7f; 32]), ([[4; 32], [5; 32]], [0; 32])];
+        let codes = deployments.map(|(words, source_hash)| words_in_code(words, source_hash));
+        for made_from in &codes {
+            let artifact = compile_deployed(made_from);
+            for (code, (words, _)) in codes.iter().zip(deployments) {
+                assert_eq!(template_key(code), template_key(made_from));
+                let program = artifact.bind(code).unwrap();
+                assert_eq!(run(&program, &frame(&Env::default())).output, words.concat());
+            }
+        }
+        let artifact = compile_deployed(&codes[0]);
+        for offset in (0..codes[0].len()).filter(|&i| artifact.template()[i] != 0) {
+            let mut other = codes[0].clone();
+            other[offset] ^= 0x80;
+            assert_eq!(artifact.bind(&other).err(), Some(BindError::Byte { offset }));
+            assert_ne!(template_key(&other), template_key(&codes[0]));
+        }
+    }
+
+    /// The immutable holds the positions of an internal function in the creation code and in the runtime code.
+    #[test]
+    fn a_jump_target_is_not_a_deploy_time_value() {
+        let (code, labels) = asm(&format!(
+            "0x{:064x} 0xffffffff AND JUMP one: 0x1 PUSH0 MSTORE 0x20 PUSH0 RETURN
+            two: 0x2 PUSH0 MSTORE 0x20 PUSH0 RETURN",
+            0
+        ));
+        let artifacts = ["one", "two"].map(|name| {
+            let mut code = code.clone();
+            code[1..33].copy_from_slice(&U256::from(7 << 32 | labels[name] as u64).to_be_bytes::<32>());
+            (compile_deployed(&code), code)
+        });
+        let [(one, code_one), (two, code_two)] = &artifacts;
+        // The key leads to an artifact for other jumps. It refuses, and the code gets one of its own.
+        assert_eq!(template_key(code_one), template_key(code_two));
+        assert!(matches!(one.bind(code_two).err(), Some(BindError::Byte { .. })));
+        assert!(matches!(two.bind(code_one).err(), Some(BindError::Byte { .. })));
+        for ((artifact, code), result) in artifacts.iter().zip([1, 2]) {
+            let output = run(&artifact.bind(code).unwrap(), &frame(&Env::default())).output;
+            assert_eq!(U256::from_be_slice(&output), U256::from(result));
+        }
+    }
+
+    /// f calls itself, but every call returns to `r`. Without f as a function, copying it would never end.
+    #[test]
+    fn a_single_return_label_can_need_a_function() {
+        let (code, _) = asm("@end @r 0x5 @f JUMP end: PUSH0 MSTORE 0x20 PUSH0 RETURN
+            f: DUP1 @more JUMPI SWAP1 JUMP more: @r SWAP1 0x1 SWAP1 SUB @f JUMP
+            r: 0x1 ADD SWAP1 JUMP");
+        let output = run(&compile_deployed(&code).bind(&code).unwrap(), &frame(&Env::default())).output;
+        assert_eq!(U256::from_be_slice(&output), U256::from(5 + 1));
+    }
+
+    #[test]
+    fn deployed_code_can_be_refused() {
+        let word = "0x".to_string() + &"11".repeat(32);
+        for src in ["CALLER JUMP", &format!("{word} POP CALLER JUMP"), "loop: PUSH0 @loop JUMP"] {
+            let result = Artifact::<Mock>::from_deployed(&asm(src).0, &test_utils::options());
+            assert!(matches!(result.err(), Some(Error::NotLiftable(_))), "{src}");
+        }
+    }
+
+    /// In the data, `PUSH32` is just a byte, but whatever could be its operand may differ, up to the metadata.
+    #[test]
+    fn a_push32_right_before_the_metadata() {
+        let code = |data: &[u8], source_hash: u8| {
+            [&[0, PUSH32], data, SOURCE_HASH_KEYS[1], &[source_hash; 32], b"\0\x29"].concat()
+        };
+        let accepts = |code: &[u8], other: &[u8]| {
+            let accepts = compile_deployed(code).bind(other).is_ok();
+            assert_eq!(template_key(code) == template_key(other), accepts);
+            accepts
+        };
+        assert!(accepts(&code(&[1; 32], 3), &code(&[2; 32], 4)));
+        assert!(!accepts(&code(&[1; 31], 3), &code(&[2; 31], 3)));
+        assert!(accepts(&code(&[1; 31], 3), &code(&[1; 31], 4)));
+    }
+
+    /// The key leaves out what follows, although it is code. `bind` must not.
+    #[test]
+    fn a_source_hash_in_the_code() {
+        let code = |result: u8| {
+            let (mut code, _) = asm(&format!("0x{result:02x} PUSH0 MSTORE 0x20 PUSH0 RETURN"));
+            code.resize(32, 0);
+            [&[PUSH1 + 7], SOURCE_HASH_KEYS[1], &code].concat()
+        };
+        let artifact = compile_deployed(&code(1));
+        assert_eq!(template_key(&code(1)), template_key(&code(2)));
+        assert_eq!(artifact.bind(&code(2)).err(), Some(BindError::Byte { offset: 10 }));
+        let output = run(&artifact.bind(&code(1)).unwrap(), &frame(&Env::default())).output;
+        assert_eq!(U256::from_be_slice(&output), U256::ONE);
+    }
+
+    /// Looks like the start of the metadata, although the code goes on.
+    #[test]
+    fn a_source_hash_in_an_immutable() {
+        let mut immutable = [9; 32];
+        immutable[..8].copy_from_slice(SOURCE_HASH_KEYS[1]);
+        for words in [[immutable; 2], [[8; 32], immutable]] {
+            let code = words_in_code(words, [7; 32]);
+            let program = compile_deployed(&code).bind(&code).unwrap();
+            assert_eq!(run(&program, &frame(&Env::default())).output, words.concat());
+        }
     }
 
     #[test]

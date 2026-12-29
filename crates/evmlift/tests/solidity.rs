@@ -6,7 +6,7 @@ mod common;
 
 use common::{HostOverRevm, Nested, Random, env, interpret, interpreter_result, spec_id};
 use evmlift::host::*;
-use evmlift::{Artifact, EvmMemory, Options, Program, compile};
+use evmlift::{Artifact, EvmMemory, Options, Program, compile, template_key};
 use revm::context::{CfgEnv, ContextTr, JournalTr};
 use revm::context_interface::journaled_state::account::JournaledAccountTr;
 use revm::database::InMemoryDB;
@@ -344,6 +344,40 @@ fn contracts_that_call_each_other() {
                 [minted(rate, salt, 8), minted(rate, salt, 5000), minted(U256::MAX, salt, 500)],
                 [U256::ZERO; 3]
             );
+        }
+    });
+}
+
+/// Programs made without anything that solc reported, one artifact for each template.
+#[test]
+fn deployed_code_is_enough() {
+    for_each_compiler(|compiler| {
+        let compiled = compile_contracts(compiler, &["Shares", "Token", "Vault"]);
+        let mut world = World::new(&compiled, 1 << 20);
+        let shares = world.deploy(0, [0; 20], &[]);
+        let token = world.deploy(1, shares, &[]);
+        let vaults = [2, 3].map(|rate| world.deploy(2, shares, &[word(token), E18 * U256::from(rate)]));
+        let mut artifacts: HashMap<[u8; 32], Artifact<TestHost>> = HashMap::new();
+        for (i, address) in [(0, shares), (1, token), (2, vaults[0]), (2, vaults[1])] {
+            let account = world.host.revm.journal_mut().load_account_with_code(address.into()).unwrap().data;
+            let (hash, code) = (account.info.code_hash, account.info.code.clone().unwrap().original_bytes());
+            let make = || Artifact::from_deployed(&code, &Options::default()).unwrap();
+            let program = artifacts.entry(template_key(&code)).or_insert_with(make).bind(&code).unwrap();
+            world.host.nested.programs.insert(hash, (i, Rc::new(program)));
+        }
+        assert_eq!(artifacts.len(), 3);
+
+        let mint = input("mint(address,uint256)", &[word(USER), U256::from(1000)]);
+        let request = world.request(token, &mint, AMPLE_GAS);
+        assert_eq!(Contracts::call(&mut world.host, &request).outcome, Outcome::Success);
+        let mut random = Random(1);
+        for (vault, rate) in vaults.into_iter().zip([2, 3].map(U256::from)) {
+            let rates = world.check_gas(&mut random, 20, vault, &input("rates()", &[]));
+            assert_eq!(rates.output, words(&[E18 * rate, E18 * rate]));
+            let deposit = |amount| input("deposit(uint256)", &[U256::from(amount)]);
+            let shares = world.check_gas(&mut random, 20, vault, &deposit(500));
+            assert_eq!(shares.output, words(&[U256::from(500) * rate]));
+            assert_eq!(world.check_gas(&mut random, 20, vault, &deposit(5000)).outcome, Outcome::Revert);
         }
     });
 }

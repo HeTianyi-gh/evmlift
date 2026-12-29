@@ -43,7 +43,7 @@ pub use cranelift_codegen::settings::OptLevel;
 pub use lift::{DeployValue, FunctionInfo, Issue, Issues};
 pub use memory::EvmMemory;
 pub use opcode::Spec;
-pub use program::{Artifact, BindError, Error, Program, compile};
+pub use program::{Artifact, BindError, Error, Program, compile, template_key};
 pub use validate::validate;
 use std::path::PathBuf;
 

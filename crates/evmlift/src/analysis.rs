@@ -533,8 +533,8 @@ impl Functions for FunctionCandidates {
 /// the verifier checks it.
 ///
 /// A function may start where a JUMP goes with a label on the EVM stack. The topmost one is taken for the return
-/// address.
-pub(crate) fn identify_functions(code: &Code, options: &Options) -> Vec<FunctionInfo> {
+/// address. With each function comes the number of labels that calls to it return to.
+pub(crate) fn identify_functions(code: &Code, options: &Options) -> Vec<(FunctionInfo, usize)> {
     let candidate = |&jumpdest: &u32| FunctionCandidate { jumpdest, ..Default::default() };
     let mut candidates = FunctionCandidates { list: code.jumpdests.iter().map(candidate).collect() };
     candidates.list.sort_unstable_by_key(|c| c.jumpdest);
@@ -589,12 +589,13 @@ pub(crate) fn identify_functions(code: &Code, options: &Options) -> Vec<Function
             }
         }
     }
-    // With a single label, a copy in the caller is faster: code that runs together is then close together.
     // In recursion, a call can be older than the issue that refused the callee.
-    let is_function = |&f: &usize| returns_to[f].len() >= 2 && !candidates.list[f].refused.get();
-    let info =
-        |f: usize| FunctionInfo { rets: candidates.list[f].rets.get().copied().unwrap(), ..candidates.info(f).clone() };
-    (0..candidates.list.len()).filter(is_function).map(info).collect()
+    let is_function = |&f: &usize| !returns_to[f].is_empty() && !candidates.list[f].refused.get();
+    let function = |f: usize| {
+        let rets = candidates.list[f].rets.get().copied().unwrap();
+        (FunctionInfo { rets, ..candidates.info(f).clone() }, returns_to[f].len())
+    };
+    (0..candidates.list.len()).filter(is_function).map(function).collect()
 }
 
 #[cfg(test)]
@@ -898,7 +899,8 @@ mod tests {
         let (code, labels) = asm(src);
         let name = |entry| labels.iter().find(|(_, at)| **at == entry).unwrap().0.clone();
         let functions = identify_functions(&Code::decode(&code, deploy_values), options);
-        functions.into_iter().map(|f| (name(f.entry), f.params, f.rets)).collect()
+        let several_labels = functions.into_iter().filter(|(_, labels)| *labels >= 2);
+        several_labels.map(|(f, _)| (name(f.entry), f.params, f.rets)).collect()
     }
 
     fn function_list(functions: &[(&str, u16, u16)]) -> Vec<(String, u16, u16)> {
