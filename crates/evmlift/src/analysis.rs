@@ -4,6 +4,7 @@
 use crate::lift::{AV, Copy, Edge, Exit, Insn, Lifted, LiftedFn};
 use crate::opcode::{self, Instruction, Spec};
 use ruint::aliases::U256;
+use std::collections::HashSet;
 use std::ops::Range;
 
 pub const EVM_STACK_LIMIT: usize = 1024;
@@ -374,22 +375,27 @@ impl Words {
 
     /// `word` is not zero, or it is.
     fn assume(&mut self, word: usize, is_set: bool) {
-        if !is_set {
-            self.lower(word, U256::ZERO);
-        }
-        match (self.words[word].from, is_set) {
-            (From::Greater(x, y), true) => self.lower(y, self.words[x].max.saturating_sub(U256::ONE)),
-            (From::Greater(x, y), false) => self.lower(x, self.words[y].max),
-            (From::Equal(x, y), true) | (From::Difference(x, y), false) => {
-                self.lower(x, self.words[y].max);
-                self.lower(y, self.words[x].max);
+        let mut facts = vec![(word, is_set)];
+        // Each fact once: in `DUP1 OR DUP1 OR ..`, the number of ways to an operand doubles with every `OR`.
+        let mut seen = HashSet::new();
+        while let Some((word, is_set)) = facts.pop() {
+            if !seen.insert((word, is_set)) {
+                continue;
             }
-            (From::IsZero(x), is_set) => self.assume(x, !is_set),
-            (From::And(x, y), true) | (From::Or(x, y), false) => {
-                self.assume(x, is_set);
-                self.assume(y, is_set);
+            if !is_set {
+                self.lower(word, U256::ZERO);
             }
-            _ => {}
+            match (self.words[word].from, is_set) {
+                (From::Greater(x, y), true) => self.lower(y, self.words[x].max.saturating_sub(U256::ONE)),
+                (From::Greater(x, y), false) => self.lower(x, self.words[y].max),
+                (From::Equal(x, y), true) | (From::Difference(x, y), false) => {
+                    self.lower(x, self.words[y].max);
+                    self.lower(y, self.words[x].max);
+                }
+                (From::IsZero(x), is_set) => facts.push((x, !is_set)),
+                (From::And(x, y), true) | (From::Or(x, y), false) => facts.extend([(y, is_set), (x, is_set)]),
+                _ => {}
+            }
         }
     }
 
@@ -618,6 +624,17 @@ mod tests {
         assert_eq!(largest_first_slot(""), U256::ONE);
         let rotate: String = (1..16).map(|i| format!("SWAP{i} ")).collect();
         assert_eq!(largest_first_slot(&rotate), U256::MAX);
+    }
+
+    #[test]
+    fn conditions_made_of_many_others() {
+        // The first has 2^10000 ways from the condition to the call data. The second overflows the native stack if
+        // every step is a call.
+        for condition in ["DUP1 OR ".repeat(10_000), "ISZERO ".repeat(24_000)] {
+            let l = lifted(&format!("0x0 CALLDATALOAD DUP1 {condition} @set JUMPI STOP set: STOP"), &[]);
+            let maxima = Maxima::new(&l, &[true]);
+            assert!(maxima.at_entry[0].contains(&vec![U256::ZERO]) && maxima.at_entry[0].contains(&vec![U256::MAX]));
+        }
     }
 
     #[test]
