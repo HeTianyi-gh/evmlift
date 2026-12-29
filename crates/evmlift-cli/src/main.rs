@@ -1,31 +1,35 @@
 mod host;
 
 use evmlift::host::{Address, Outcome};
-use evmlift::{Artifact, Options, compile, validate};
+use evmlift::{Artifact, Error, Options, compile, validate, validate_deployed};
 use host::{MemoryHost, keccak256};
 use ruint::aliases::U256;
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-Compiles a Solidity contract to native code.
+Compiles a contract to native code, from its deployed bytecode or from Solidity.
 
-usage: evmlift [OPTION...] run SOURCE CONTRACT CALL...
+usage: evmlift [OPTION...] run CODE CALL...
+       evmlift [OPTION...] run SOURCE CONTRACT CALL...
+       evmlift [OPTION...] validate CODE
        evmlift [OPTION...] validate SOURCE CONTRACT
 
-SOURCE is a Solidity file, or solc's standard JSON input if it ends in .json. CONTRACT is a name, or path:name.
+CODE is a file that ends in .hex, with deployed bytecode as eth_getCode returns it. SOURCE is a Solidity file, or solc's
+standard JSON input if it ends in .json. CONTRACT is a name, or path:name.
 
 run       Calls the contract, one transaction per CALL, in a state that starts empty and has no other contracts. CALL
           is a signature followed by its arguments, one word each, or calldata in hex. The constructor does not run:
-          storage and immutables start as zero. The gas is what the contract used: without the costs of a transaction
-          itself, and before the refund.
+          storage starts as zero, and so do the immutables of a SOURCE. The gas is what the contract used: without the
+          costs of a transaction itself, and before the refund.
 
+              evmlift run token.hex 'totalSupply()'
               evmlift run Counter.sol Counter 'add(uint256) 5' 'total()'
 
 validate  Checks that no generated instruction can trap, or jumps or calls through data. Does not yet check that
           the generated code does the same as the bytecode.
 
 options:
-  --solc PATH        the compiler (default: solc)
+  --solc PATH        the compiler for a SOURCE (default: solc)
   --gas AMOUNT       for each call (default: 30000000)
   --caller ADDRESS   who calls the contract (default: 0xca11)
   --address ADDRESS  of the contract (default: 0xc0de)";
@@ -58,24 +62,49 @@ fn execute(arguments: &[String]) -> Result<(), String> {
         }
         arguments = rest;
     }
-    match *arguments {
-        ["run", source, contract, ref calls @ ..] if !calls.is_empty() => {
-            let calls = calls.iter().map(|call| Ok((*call, calldata(call)?))).collect::<Result<_, String>>()?;
-            let artifact: Artifact<MemoryHost> =
-                compile(&solc_input(source)?, contract, &options).map_err(|e| e.to_string())?;
-            let program = artifact.bind(artifact.template()).map_err(|e| e.to_string())?;
-            run(MemoryHost::new(contract_address, caller, artifact.template(), program), calls, gas)
+    let is_code = |path: &str| path.ends_with(".hex");
+    let (artifact, code, calls): (Artifact<MemoryHost>, _, _) = match *arguments {
+        ["run", path, ref calls @ ..] if is_code(path) && !calls.is_empty() => {
+            let (calls, code) = (all_calldata(calls)?, deployed_code(path)?);
+            (Artifact::from_deployed(&code, &options).map_err(|e| e.to_string())?, code, calls)
         }
-        ["validate", source, contract] => {
-            let input = solc_input(source)?;
-            let forbidden = validate::<MemoryHost>(&input, contract, &options).map_err(|e| e.to_string())?;
-            if !forbidden.is_empty() {
-                return Err(format!("forbidden instructions:\n{}", forbidden.join("\n")));
-            }
-            println!("no forbidden instructions");
-            Ok(())
+        ["run", source, contract, ref calls @ ..] if !is_code(source) && !calls.is_empty() => {
+            let calls = all_calldata(calls)?;
+            let artifact = compile(&solc_input(source)?, contract, &options).map_err(|e| e.to_string())?;
+            let code = artifact.template().to_vec();
+            (artifact, code, calls)
         }
-        _ => Err(USAGE.into()),
+        ["validate", path] if is_code(path) => {
+            return report(validate_deployed::<MemoryHost>(&deployed_code(path)?, &options));
+        }
+        ["validate", source, contract] if !is_code(source) => {
+            return report(validate::<MemoryHost>(&solc_input(source)?, contract, &options));
+        }
+        _ => return Err(USAGE.into()),
+    };
+    let program = artifact.bind(&code).map_err(|e| e.to_string())?;
+    run(MemoryHost::new(contract_address, caller, &code, program), calls, gas)
+}
+
+fn report(forbidden: Result<Vec<String>, Error>) -> Result<(), String> {
+    let forbidden = forbidden.map_err(|e| e.to_string())?;
+    if !forbidden.is_empty() {
+        return Err(format!("forbidden instructions:\n{}", forbidden.join("\n")));
+    }
+    println!("no forbidden instructions");
+    Ok(())
+}
+
+fn deployed_code(path: &str) -> Result<Vec<u8>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let text = text.trim();
+    let digits = text.strip_prefix("0x").or(text.strip_prefix("0X")).unwrap_or(text);
+    match bytes(digits).ok_or(format!("{path}: not bytecode in hex"))? {
+        code if code.is_empty() => Err(format!("{path}: no code, as for an address without a contract")),
+        code if code.len() == 23 && code.starts_with(&[0xef, 0x01, 0x00]) => {
+            Err(format!("{path}: only delegates to 0x{} (EIP-7702): use the code of that address", hex(&code[3..])))
+        }
+        code => Ok(code),
     }
 }
 
@@ -114,14 +143,25 @@ fn run(mut host: MemoryHost, calls: Vec<(&str, Vec<u8>)>, gas: u64) -> Result<()
     Ok(())
 }
 
+/// `None` if the text is not hex.
+fn bytes(hex: &str) -> Option<Vec<u8>> {
+    // `from_str_radix` alone would accept a sign.
+    let byte = |i| u8::from_str_radix(hex.get(i..i + 2).filter(|s| !s.starts_with('+'))?, 16).ok();
+    (0..hex.len()).step_by(2).map(byte).collect()
+}
+
+fn all_calldata<'a>(calls: &[&'a str]) -> Result<Vec<(&'a str, Vec<u8>)>, String> {
+    calls.iter().map(|call| Ok((*call, calldata(call)?))).collect()
+}
+
 fn calldata(call: &str) -> Result<Vec<u8>, String> {
     if let Some(hex) = call.strip_prefix("0x") {
-        // `from_str_radix` alone would accept a sign.
-        let byte = |i| u8::from_str_radix(hex.get(i..i + 2).filter(|s| !s.starts_with('+'))?, 16).ok();
-        return (0..hex.len()).step_by(2).map(byte).collect::<Option<_>>().ok_or(format!("not hex: {call}"));
+        return bytes(hex).ok_or(format!("not hex: {call}"));
     }
     let mut words = call.split_whitespace();
-    let mut data = keccak256(words.next().ok_or("an empty call")?.as_bytes())[..4].to_vec();
+    let signature = words.next().filter(|word| word.contains('('));
+    let signature = signature.ok_or(format!("neither a signature, such as 'total()', nor calldata in hex: {call}"))?;
+    let mut data = keccak256(signature.as_bytes())[..4].to_vec();
     for argument in words {
         data.extend(word(argument)?.to_be_bytes::<32>());
     }

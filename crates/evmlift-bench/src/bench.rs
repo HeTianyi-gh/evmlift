@@ -9,20 +9,21 @@ use serde_json::json;
 use crate::hybrid::{Frames, Programs, run};
 use crate::read::{Prepared, read_batch};
 use crate::verify::verify;
-use crate::{print_native_share, recipes};
+use crate::{print_compiled, print_native_share, recipes};
 
-/// Writes the times of every contract and transaction, in nanoseconds, to `out`.
-pub fn bench(batch: &str, recipes: &Path, runs: usize, out: Option<&Path>) -> Result<(), String> {
+/// Writes the times of every contract, refused ones too, and every transaction to `out`, in nanoseconds.
+pub fn bench(batch: &str, recipes: Option<&Path>, runs: usize, out: Option<&Path>) -> Result<(), String> {
     let (input, read_time) = time(|| Ok::<_, String>((read_batch(Path::new(batch))?, recipes::read(recipes)?)));
     let ((transactions, codes), recipes) = input?;
     let (compiled, compile_time) = time(|| recipes::compile(&recipes, &codes));
-    let (programs, contract_times) = compiled?;
+    let compiled = compiled?;
 
-    println!("{batch}: {} transactions, {} compiled contracts", transactions.len(), contract_times.len());
+    println!("{batch}: {} transactions", transactions.len());
+    print_compiled(&compiled);
     println!("{runs} runs per engine, after a warmup that the summary leaves out");
     println!("read and compile happen once, and all runs reuse the result\n");
     let mut revm = Engine { name: "revm", programs: Rc::default(), frames: Frames::default(), runs: Vec::new() };
-    let mut hybrid = Engine { name: "hybrid", programs: Rc::new(programs), ..revm.clone() };
+    let mut hybrid = Engine { name: "hybrid", programs: compiled.programs, ..revm.clone() };
     let (read, compile) = (milliseconds(read_time), milliseconds(compile_time));
     revm.run("warmup", &read, "none", &transactions)?;
     hybrid.run("warmup", "reused", &compile, &transactions)?;
@@ -45,7 +46,9 @@ pub fn bench(batch: &str, recipes: &Path, runs: usize, out: Option<&Path>) -> Re
     print_native_share(hybrid.frames);
 
     if let Some(out) = out {
-        let compile = contract_times.iter().map(|(name, time)| json!({"recipe": name, "ns": time.as_nanos() as u64}));
+        let compile = compiled.contracts.iter();
+        let compile =
+            compile.map(|c| json!({"contract": c.name, "ns": c.time.as_nanos() as u64, "refused": c.refused}));
         let run = transactions.iter().enumerate().map(|(i, transaction)| {
             let [revm, hybrid] = [&revm, &hybrid].map(|engine| {
                 median(&mut engine.runs.iter().map(|times| times[i]).collect::<Vec<_>>()).as_nanos() as u64

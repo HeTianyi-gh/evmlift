@@ -44,7 +44,7 @@ pub use lift::{DeployValue, FunctionInfo, Issue, Issues};
 pub use memory::EvmMemory;
 pub use opcode::Spec;
 pub use program::{Artifact, BindError, Error, Program, compile, template_key};
-pub use validate::validate;
+pub use validate::{validate, validate_deployed};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug)]

@@ -1,20 +1,29 @@
 //! Checks of generated code that would only slow `compile` down: they fail if evmlift has a bug.
 
+use crate::Options;
 use crate::codegen::compile_and_inspect;
 use crate::host::Host;
+use crate::lift::{Lifted, lift, lift_deployed};
 use crate::program::{Error, run_solc};
-use crate::{Options, lift::lift};
 use cranelift_codegen::ir::{self, Opcode};
 
 /// Compile a contract like `compile`, and list the instructions of the generated code that may trap, or that jump or
 /// call through data. There should be none. Does not compare the generated code with the bytecode.
 pub fn validate<H: Host>(solc_input: &str, contract: &str, options: &Options) -> Result<Vec<String>, Error> {
     let (code, functions, deploy_values) = run_solc(solc_input, contract, options)?;
-    let lifted = lift(&code, &functions, &deploy_values, options).map_err(Error::NotLiftable)?;
+    inspect::<H>(&lift(&code, &functions, &deploy_values, options).map_err(Error::NotLiftable)?, options)
+}
+
+/// The same for a contract that is compiled like `Artifact::from_deployed`.
+pub fn validate_deployed<H: Host>(code: &[u8], options: &Options) -> Result<Vec<String>, Error> {
+    inspect::<H>(&lift_deployed(code, options).map_err(Error::NotLiftable)?.0, options)
+}
+
+fn inspect<H: Host>(lifted: &Lifted, options: &Options) -> Result<Vec<String>, Error> {
     let options = &Options { verify_clif: true, ..options.clone() };
     let mut forbidden = Vec::new();
     let inspect = |f: &ir::Function| forbidden.extend(forbidden_instructions(f));
-    compile_and_inspect::<H>(&lifted, options, inspect).map_err(Error::Codegen)?;
+    compile_and_inspect::<H>(lifted, options, inspect).map_err(Error::Codegen)?;
     Ok(forbidden)
 }
 

@@ -67,8 +67,8 @@ The source hash in a metadata trailer is exempt because a comment changes it. Th
 compiler version, must match. Only hashes after all code that can run are exempt, and code that reads itself sees the
 deployment's real bytes.
 
-`artifact.template_hash()` hashes the code with deploy-time values and source hashes zeroed. It identifies the program;
-a cache of native code must also key on fork, target and evmlift version.
+`template_key(code)` hashes deployed bytecode with PUSH32 operands and source hashes zeroed. It finds artifacts that may
+fit another deployment; `bind` decides. A cache of native code must also key on `Options`, target and evmlift version.
 
 Compiling a deployment's values in as constants (`artifact.specialize`) is future work. By default, deployments share
 code to spare the instruction cache.

@@ -161,12 +161,6 @@ impl<H: Host> Artifact<H> {
     pub fn template(&self) -> &[u8] {
         &self.template
     }
-
-    /// Keccak-256 of the code with zeros for deploy-time values and source hashes: the same for every deployment. A
-    /// cache of artifacts must also distinguish `Options`.
-    pub fn template_hash(&self) -> [u8; 32] {
-        helpers::keccak(&self.template)
-    }
 }
 
 fn site(v: &DeployValue) -> Range<usize> {
@@ -304,7 +298,7 @@ mod tests {
             assert_eq!(run(&program, &Frame { input: b"", ..frame(env) }).output, values);
             assert_eq!(run(&program, &frame(env)).output, deployed);
             let recompiled = compile_code(&deployed, &SITES);
-            assert_eq!(recompiled.template_hash(), artifact.template_hash());
+            assert_eq!(recompiled.template(), artifact.template());
             assert!(recompiled.bind(&deployment([[0; 32]; 2], [0; 20], [0; 32])).is_ok());
         }
     }
@@ -330,7 +324,7 @@ mod tests {
             } else {
                 assert_eq!(error, Some(BindError::Byte { offset }));
                 if let Ok(other) = Artifact::<Mock>::from_bytecode(&other, &[], &SITES, &test_utils::options()) {
-                    assert_ne!(other.template_hash(), artifact.template_hash());
+                    assert_ne!(other.template(), artifact.template());
                 }
             }
         }
@@ -358,7 +352,7 @@ mod tests {
         other[20] = 2;
         assert_eq!(artifact.bind(&other).err(), Some(BindError::Byte { offset: 20 }));
         other = [&[0; 9][..], &[1; 32]].concat();
-        assert_eq!(compile_code(&other, &site).template_hash(), artifact.template_hash());
+        assert_eq!(compile_code(&other, &site).template(), artifact.template());
     }
 
     /// Returns two words of the code, which end up in PUSH32. The metadata has a hash of the source.

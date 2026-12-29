@@ -5,26 +5,28 @@ mod recipes;
 mod transaction;
 mod verify;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
-use std::rc::Rc;
 use std::time::Instant;
 
 use hybrid::Frames;
+use recipes::Compiled;
 
 const USAGE: &str = "\
 Usage: evmlift-bench replay [--recipes DIR] BATCH...
-       evmlift-bench bench --recipes DIR [--runs N] [--out FILE] BATCH
+       evmlift-bench bench [--recipes DIR] [--runs N] [--out FILE] BATCH
 
 BATCH  a directory of transactions, such as corpus/transactions/2026-12
 DIR    a directory of recipes, such as corpus/recipes
 
-Contracts described by a recipe run natively, all others on revm.
+Every code in the prestates is compiled from its bytecode, or with a recipe if one describes it. What evmlift refuses
+runs on revm, and so does code that only a transaction creates.
 
 replay compares the results of all transactions with the chain. Each stage is done for the whole batch before the next
 begins:
   read     load transactions and recipes, and prepare them for execution
-  compile  compile the recipes' contracts with evmlift
+  compile  compile the contracts with evmlift
   run      execute the transactions, and keep the results in memory
   verify   compare the results with the chain
 
@@ -45,7 +47,7 @@ fn main() -> ExitCode {
         (Some("replay"), Some(Args { recipes, runs: None, out: None, batches })) if !batches.is_empty() => {
             batches.iter().fold(true, |all, batch| succeeds(batch, replay(batch, recipes)) && all)
         }
-        (Some("bench"), Some(Args { recipes: Some(recipes), runs, out, batches })) if batches.len() == 1 => {
+        (Some("bench"), Some(Args { recipes, runs, out, batches })) if batches.len() == 1 => {
             succeeds(batches[0], bench::bench(batches[0], recipes, runs.unwrap_or(20), out).map(|()| true))
         }
         _ => {
@@ -84,14 +86,11 @@ impl Args<'_> {
 
 fn replay(batch: &str, recipes: Option<&Path>) -> Result<bool, String> {
     println!("{batch}:");
-    let ((transactions, codes), recipes) = timed("read", || {
-        let recipes = recipes.map(recipes::read).transpose()?.unwrap_or_default();
-        Ok::<_, String>((read::read_batch(Path::new(batch))?, recipes))
-    })?;
-    let (programs, _) = timed("compile", || recipes::compile(&recipes, &codes))?;
-    let programs = Rc::new(programs);
+    let ((transactions, codes), recipes) =
+        timed("read", || Ok::<_, String>((read::read_batch(Path::new(batch))?, recipes::read(recipes)?)))?;
+    let compiled = timed("compile", || recipes::compile(&recipes, &codes))?;
     let executions: Vec<_> =
-        timed("run", || transactions.iter().map(|transaction| hybrid::run(transaction, &programs)).collect());
+        timed("run", || transactions.iter().map(|transaction| hybrid::run(transaction, &compiled.programs)).collect());
     let verified: Vec<_> = timed("verify", || {
         transactions.iter().zip(&executions).map(|(t, execution)| verify::verify(t, execution)).collect()
     });
@@ -101,12 +100,24 @@ fn replay(batch: &str, recipes: Option<&Path>) -> Result<bool, String> {
             println!("{}: {e}", transaction.name);
         }
     }
+    print_compiled(&compiled);
     let matching = verified.iter().filter(|result| result.is_ok()).count();
     let mut frames = Frames::default();
     executions.iter().flatten().for_each(|execution| frames += execution.frames);
     println!("{matching} of {} transactions match the chain", transactions.len());
     print_native_share(frames);
     Ok(matching == transactions.len() && matching > 0)
+}
+
+fn print_compiled(Compiled { programs, contracts }: &Compiled) {
+    let mut refused = BTreeMap::new();
+    contracts.iter().filter_map(|c| c.refused.as_ref()).for_each(|issues| *refused.entry(issues).or_default() += 1);
+    let codes: usize = refused.values().sum();
+    println!("{} contracts compiled for {} codes", contracts.len() - codes, programs.len());
+    if codes > 0 {
+        let reasons: Vec<_> = refused.iter().map(|(issues, codes)| format!("{codes} {issues}")).collect();
+        println!("{codes} codes refused, so they run on revm: {}", reasons.join(", "));
+    }
 }
 
 fn print_native_share(Frames { all, native }: Frames) {

@@ -115,10 +115,37 @@ fn an_aborted_call_is_an_error() {
 fn validation() {
     let expected = (0, "no forbidden instructions\n".into(), String::new());
     assert_eq!(evmlift(&["validate", CONTRACTS, "Vault"]), expected);
+    assert_eq!(evmlift(&["validate", "crates/evmlift/tests/sol/Factory.hex"]), expected);
+}
+
+/// The path of a new file.
+fn file(name: &str, content: &str) -> String {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::write(&path, content).unwrap();
+    path.to_str().unwrap().into()
+}
+
+#[test]
+fn deployed_bytecode_keeps_its_immutables() {
+    // Returns an immutable. With and without 0x, as tools print it.
+    let code = format!("7f{:064x}5f5260205ff3", 42);
+    for (name, code) in [("Prefix.hex", format!("0x{code}\n")), ("Plain.hex", code)] {
+        let found = evmlift(&["run", &file(name, &code), "0x"]);
+        assert_eq!(found, (0, format!("0x\n  Success, 16 gas, 0 refund\n  output 0x{:064x}\n", 42), String::new()));
+    }
+}
+
+#[test]
+fn only_a_whole_delegation_delegates() {
+    let found = evmlift(&["--gas", "9", "run", &file("Short.hex", "0xef0100"), "a()"]);
+    assert_eq!(found, (0, "a()\n  Halt, 9 gas, 0 refund\n".into(), String::new()));
 }
 
 #[test]
 fn mistakes_are_explained() {
+    let (stop, empty, odd) = (file("Stop.hex", "0x00"), file("Empty.hex", "0x\n"), file("Odd.hex", "0x600"));
+    let (refused, delegation) = (file("Refused.hex", "0X3356"), format!("0xef0100{}", "12".repeat(20)));
+    let delegation = file("Delegation.hex", &delegation);
     for (arguments, message) in [
         (&["run", CONTRACTS, "Token"][..], "usage:"),
         (&["run", CONTRACTS, "Token", "0x123"], "not hex: 0x123"),
@@ -132,6 +159,14 @@ fn mistakes_are_explained() {
         (&["run", CONTRACTS, "Token", "0x+1+2"], "not hex: 0x+1+2"),
         (&["validate", CONTRACTS, "Nothing"], "0 contracts have this name"),
         (&["validate", "Nothing.sol", "Nothing"], "Nothing.sol: "),
+        (&["run", &stop], "usage:"),
+        (&["validate", &stop, "Token"], "usage:"),
+        (&["run", &stop, "Token", "a()"], "neither a signature, such as 'total()', nor calldata in hex: Token"),
+        (&["run", &empty, "a()"], "Empty.hex: no code"),
+        (&["validate", &odd], "Odd.hex: not bytecode in hex"),
+        (&["run", &refused, "a()"], "not liftable; UnresolvedJump"),
+        (&["run", &delegation, "a()"], "only delegates to 0x1212121212121212121212121212121212121212"),
+        (&["run", "Nothing.hex", "a()"], "Nothing.hex: "),
     ] {
         let (code, output, errors) = evmlift(arguments);
         assert_eq!((code, &output[..]), (1, ""), "{arguments:?}");
