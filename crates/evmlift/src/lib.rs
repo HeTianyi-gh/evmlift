@@ -58,6 +58,10 @@ pub struct Options {
     /// Instructions per contract, counted once for each copy of their block. A contract that has more is refused. The
     /// slots do not bound them, because a long block can be copied for many shapes that take few slots.
     pub max_lifted_instructions: usize,
+    /// Values other than constants in the optimized CLIF of a contract, counted once for each block where they are
+    /// alive. The time and memory of Cranelift's register allocator grow with this number, and hostile code can drive
+    /// them to minutes and tens of gigabytes. A contract that has more fails with `Error::Codegen`.
+    pub max_live_ranges: u64,
     pub opt_level: OptLevel,
     /// Whether Cranelift checks the CLIF it gets from us, and again after its own passes. That can only find bugs of
     /// evmlift or Cranelift, but without it they may end in a panic or in wrong code instead of `Error::Codegen`. It
@@ -79,6 +83,7 @@ impl Default for Options {
             spec: Spec::Osaka,
             max_tracked_evm_stack_slots: 65536,
             max_lifted_instructions: 65536,
+            max_live_ranges: 2_000_000,
             opt_level: OptLevel::Speed,
             verify_clif: false,
             host_native_stack: 256 << 10,

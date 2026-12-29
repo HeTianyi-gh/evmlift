@@ -12,8 +12,9 @@ use crate::lift::{AV, Copy, Edge, Exit, Insn, Lifted, LiftedFn, Limbs, small};
 use crate::native_stack::native_stack_left;
 use crate::opcode::{self, Instruction, OpInfo};
 use crate::unwind::{self, UnwindTable};
-use cranelift_codegen::CompiledCode;
 use cranelift_codegen::binemit::Reloc;
+use cranelift_codegen::entity::SecondaryMap;
+use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     self, AbiParam, Block, Inst, InstBuilder, InstructionData, MemFlagsData, Opcode, Signature, StackSlot, Value,
@@ -21,6 +22,7 @@ use cranelift_codegen::ir::{
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
+use cranelift_codegen::{CodegenError, CompiledCode};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, ModuleError, ModuleReloc, default_libcall_names};
@@ -102,7 +104,8 @@ pub fn compile_and_inspect<H: Host>(
         jit.symbol(format!("{:?}", h.purpose), h.address);
     }
     let mut module = OwnedModule(ManuallyDrop::new(JITModule::new(jit)));
-    let defined = define_functions(lifted, helpers, &mut module.0, &code_size, inspect).map_err(|e| format!("{e:?}"))?;
+    let defined = define_functions(lifted, helpers, options.max_live_ranges, &mut module.0, &code_size, inspect);
+    let defined = defined.map_err(|e| format!("{e:?}"))?;
     // SAFETY: `NativeCode` drops the tables before the module.
     let unwind_tables = defined.unwinding.into_iter().map(|d| unsafe { UnwindTable::register(&module.0, d) });
     let unwind_tables = unwind_tables.collect::<Result<_, _>>().map_err(|e| format!("{e:?}"))?;
@@ -127,6 +130,7 @@ struct Defined {
 fn define_functions(
     lifted: &Lifted,
     helpers: Vec<Helper>,
+    max_live_ranges: u64,
     module: &mut JITModule,
     code_size: &OnceLock<usize>,
     mut inspect: impl FnMut(&ir::Function),
@@ -158,18 +162,30 @@ fn define_functions(
     let mut code = Vec::new();
     let mut unwinding = Vec::new();
     let mut native_frames = vec![0; lifted.fns.len()];
+    let mut live_ranges_left = max_live_ranges;
+    let mut allocator = Default::default();
     for f in (0..lifted.fns.len()).filter(|&f| graph.reachable[f]) {
         let id = callees.functions[f].0;
         context.func.signature = module.declarations().get_function_decl(id).signature.clone();
         let b = FunctionBuilder::new(&mut context.func, &mut builder);
         Generator::generate(lifted, &graph, &callees, &maxima.at_entry[f], &evm_memory[f], &fails[f], f, module, b);
-        context.compile(module.isa(), &mut Default::default())?;
+        // The two halves of `Context::compile`. The optimizer can make live ranges much longer.
+        context.optimize(module.isa(), &mut Default::default())?;
         inspect(&context.func);
-        let compiled = context.compiled_code().unwrap();
+        let Some(left) = live_ranges_left.checked_sub(live_ranges(&context.func, live_ranges_left)) else {
+            let message = "the contract needs more than Options::max_live_ranges";
+            return Err(CodegenError::Unsupported(message.into()).into());
+        };
+        live_ranges_left = left;
+        let (dominators, loops) = (&context.domtree, &context.loop_analysis);
+        let compiled = module
+            .isa()
+            .compile_function(&context.func, dominators, loops, &mut allocator, false, &mut Default::default())?
+            .apply_params(&context.func.params);
         let relocations = compiled.buffer.relocs().iter().map(|r| ModuleReloc::from_mach_reloc(r, &context.func, id));
         code.push((id, compiled.buffer.min_alignment as u64, compiled.code_buffer().to_vec(), relocations.collect()));
-        native_frames[f] = native_frame(compiled, &context.func);
-        unwinding.push(unwind::Definition::new(module, id, compiled)?);
+        native_frames[f] = native_frame(&compiled, &context.func);
+        unwinding.push(unwind::Definition::new(module, id, &compiled)?);
         module.clear_context(&mut context);
     }
     // Only now, so that a `CodePool` knows the size, and is writable for a short time only.
@@ -185,6 +201,50 @@ fn define_functions(
     module.finalize_definitions()?;
     let native_stack = graph.native_stack_before_check(&native_frames);
     Ok(Defined { dispatcher: callees.functions[lifted.dispatcher].0, unwinding, native_stack })
+}
+
+/// See `Options::max_live_ranges`. Stops early above `limit`.
+fn live_ranges(f: &ir::Function, limit: u64) -> u64 {
+    let graph = ControlFlowGraph::with_function(f);
+    let mut defined_in: SecondaryMap<Value, Option<Block>> = SecondaryMap::new();
+    let mut used_in = Vec::new();
+    for block in f.layout.blocks() {
+        for &value in f.dfg.block_params(block) {
+            defined_in[value] = Some(block);
+        }
+        for inst in f.layout.block_insts(block) {
+            // Cranelift makes a constant again wherever it is used.
+            if f.dfg.insts[inst].opcode() != Opcode::Iconst {
+                for &value in f.dfg.inst_results(inst) {
+                    defined_in[value] = Some(block);
+                }
+            }
+            used_in.extend(f.dfg.inst_values(inst).map(|value| (f.dfg.resolve_aliases(value), block)));
+        }
+    }
+    used_in.sort_unstable();
+    used_in.dedup();
+    let mut sum = 0;
+    let mut last_visit: SecondaryMap<Block, Option<Value>> = SecondaryMap::new();
+    let mut work = Vec::new();
+    for uses in used_in.chunk_by(|a, b| a.0 == b.0) {
+        let value = uses[0].0;
+        let Some(definition) = defined_in[value] else { continue };
+        work.extend(uses.iter().map(|&(_, block)| block));
+        while let Some(block) = work.pop() {
+            if last_visit[block].replace(value) == Some(value) {
+                continue;
+            }
+            sum += 1;
+            if block != definition {
+                work.extend(graph.pred_iter(block).map(|predecessor| predecessor.block));
+            }
+        }
+        if sum > limit {
+            break;
+        }
+    }
+    sum
 }
 
 /// Bytes, rounded up. A function that makes a tail call has room for the callee's arguments from the start. This counts
@@ -2595,5 +2655,72 @@ mod tests {
             ctx.deploy_values = [U256::ZERO][..].into();
             contract.run(ctx, GAS);
         });
+    }
+
+    #[test]
+    fn live_ranges_of_a_loop() {
+        let mut f = ir::Function::new();
+        f.signature.params = vec![AbiParam::new(I64); 2];
+        let mut context = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut f, &mut context);
+        let [first, body, last] = std::array::from_fn(|_| b.create_block());
+        b.append_block_params_for_function_params(first);
+        let counter = b.append_block_param(body, I64);
+        b.switch_to_block(first);
+        let [start, result] = b.block_params(first).try_into().unwrap();
+        b.ins().jump(body, &[start.into()]);
+        b.switch_to_block(body);
+        let next = b.ins().iadd_imm_s(counter, -1);
+        b.ins().brif(next, body, &[next.into()], last, &[]);
+        b.switch_to_block(last);
+        b.ins().return_(&[result]);
+        b.seal_all_blocks();
+        let isa = cranelift_native::builder().unwrap().finish(settings::Flags::new(settings::builder())).unwrap();
+        b.finalize(isa.frontend_config());
+        // `result` is alive in all three blocks; `start`, `counter` and `next` in one each.
+        let sum = 3 + 1 + 1 + 1;
+        assert_eq!(live_ranges(&f, u64::MAX), sum);
+        assert!((1..sum).contains(&live_ranges(&f, 0)), "does not stop early");
+    }
+
+    #[test]
+    fn refuses_what_cranelift_can_hardly_compile() {
+        let words = |n| "CALLVALUE CALLDATALOAD ".repeat(n);
+        let compiles = |source: String, opt_level| {
+            let options = Options { opt_level, ..Options::default() };
+            let lifted = lift(&asm(&(source + "STOP")).0, &[], &[], &options).unwrap();
+            let error = compile::<Mock>(&lifted, &options).err();
+            assert!(error.iter().all(|e| e.contains("max_live_ranges")), "{error:?}");
+            error.is_none()
+        };
+        let many_live_words = words(1000) + &"MLOAD ".repeat(3000) + &"SSTORE ".repeat(500);
+        assert!(!compiles(many_live_words, crate::OptLevel::None));
+        // Few words are alive here, until the optimizer moves instructions.
+        let moved = words(8) + &"MLOAD SWAP2 AND CALLVALUE ".repeat(1600) + &"SSTORE ".repeat(4);
+        assert!(compiles(moved.clone(), crate::OptLevel::None));
+        assert!(!compiles(moved, crate::OptLevel::Speed));
+    }
+
+    #[test]
+    fn live_ranges_add_up_over_functions() {
+        let body = |name: &&str| format!("{name}: JUMPDEST {} SWAP1 JUMP ", "DUP1 MLOAD ADD ".repeat(50));
+        let call =
+            |name: &&str| format!("CALLVALUE @after_{name} SWAP1 @{name} JUMP after_{name}: JUMPDEST 0x0 SSTORE ");
+        let needed = |names: &[&str]| {
+            let (calls, bodies): (String, String) = names.iter().map(|name| (call(name), body(name))).unzip();
+            let source = calls + "STOP " + &bodies;
+            let (code, labels) = asm(&source);
+            let functions: Vec<_> = names.iter().map(|name| function(&labels, name, 1, 1)).collect();
+            let lifted = lift(&code, &functions, &[], &Options::default()).unwrap();
+            let compiles =
+                |max_live_ranges| compile::<Mock>(&lifted, &Options { max_live_ranges, ..Options::default() }).is_ok();
+            let (mut too_low, mut enough) = (0, Options::default().max_live_ranges);
+            while enough - too_low > 1 {
+                let middle = (too_low + enough) / 2;
+                *if compiles(middle) { &mut enough } else { &mut too_low } = middle;
+            }
+            enough
+        };
+        assert!(needed(&["f", "g"]) > needed(&["f"]) * 3 / 2);
     }
 }
