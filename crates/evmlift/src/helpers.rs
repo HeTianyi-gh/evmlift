@@ -213,13 +213,25 @@ fn charge(gas: &mut u64, cost: u128) -> Result<(), Status> {
 /// Charge for access to a slot or account, which costs `cold` if it is cold. `ask` gets `skip_cold`, and returns the
 /// host's answer and whether it was cold.
 fn access<T>(gas: &mut u64, cold: u128, ask: impl FnOnce(bool) -> Option<(T, bool)>) -> Result<T, Status> {
+    let skip_cold = charge_warm(gas, cold)?;
+    let (answer, is_cold) = ask(skip_cold).ok_or(Status::InternalError)?;
+    charge_if_cold(gas, cold, is_cold)?;
+    Ok(answer)
+}
+
+/// The part of `access` before the host is asked. Returns `skip_cold`. Neither part is inlined into `SLOAD` unless
+/// forced, and that slows it down.
+#[inline(always)]
+fn charge_warm(gas: &mut u64, cold: u128) -> Result<bool, Status> {
     // Charged first, since the EVM reads nothing if the gas does not suffice, and what is warm may not have been read.
     charge(gas, WARM)?;
-    let (answer, is_cold) = ask(u128::from(*gas) < cold - WARM).ok_or(Status::InternalError)?;
-    if is_cold {
-        charge(gas, cold - WARM)?;
-    }
-    Ok(answer)
+    Ok(u128::from(*gas) < cold - WARM)
+}
+
+/// The part of `access` after the host has answered.
+#[inline(always)]
+fn charge_if_cold(gas: &mut u64, cold: u128, is_cold: bool) -> Result<(), Status> {
+    if is_cold { charge(gas, cold - WARM) } else { Ok(()) }
 }
 
 fn memory_cost(words: u64) -> u128 {
@@ -431,15 +443,11 @@ fn settle<H>(ctx: &mut Ctx<H>, gas: &mut u64, result: &CallResult) -> Result<boo
     Ok(result.outcome == Outcome::Success)
 }
 
-fn look_up_target<H: Host>(
-    ctx: &mut Ctx<H>,
-    gas: &mut u64,
-    account: &Address,
-) -> Result<(CallTarget, H::Callee), Status> {
-    access(gas, COLD_ACCOUNT, |skip_cold| {
-        let (target, callee) = ctx.host.call_target(account, skip_cold)?;
-        Some(((target, callee), target.is_cold))
-    })
+/// Charge for the account that a call has looked up. Fails if the host did.
+fn charge_target<C>(gas: &mut u64, found: &Option<(CallTarget, C)>) -> Result<CallTarget, Status> {
+    let (target, _) = found.as_ref().ok_or(Status::InternalError)?;
+    charge_if_cold(gas, COLD_ACCOUNT, target.is_cold)?;
+    Ok(*target)
 }
 
 /// `a`: gas and whose code first, offset and length of the input and of the output last. Returns whether the call
@@ -465,9 +473,15 @@ fn call_with<H: Host>(
     // Like the EVM, before it knows whether the target is cold.
     charge(gas, growth + if sends { VALUE_TRANSFER } else { 0 })?;
     let code_address = to_address(code_address);
-    let (target, mut callee) = look_up_target(ctx, gas, &code_address)?;
+    let skip_cold = charge_warm(gas, COLD_ACCOUNT)?;
+    // Not through `access`, so that the answer stays where the host writes it. It is large, and CPUs are slow to read
+    // what was just written if they read it in other pieces, as a move does.
+    let mut found = ctx.host.call_target(&code_address, skip_cold);
+    let target = charge_target(gas, &found)?;
     if let Some(delegate) = target.delegate {
-        (_, callee) = look_up_target(ctx, gas, &delegate)?;
+        let skip_cold = charge_warm(gas, COLD_ACCOUNT)?;
+        found = ctx.host.call_target(&delegate, skip_cold);
+        charge_target(gas, &found)?;
     }
     if kind == CallKind::Call && sends && target.is_empty {
         charge(gas, NEW_ACCOUNT)?;
@@ -492,6 +506,8 @@ fn call_with<H: Host>(
         input: &bytes(&mut ctx.memory)[input],
         is_static: ctx.is_static || kind == CallKind::StaticCall,
     };
+    // `charge_target` returned if there was no answer.
+    let (_, callee) = found.unwrap();
     let result = ctx.host.call(&request, callee);
     let succeeded = settle(ctx, gas, &result)?;
     let len = output.len().min(result.output.len());
