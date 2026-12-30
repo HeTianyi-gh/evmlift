@@ -12,7 +12,6 @@ use crate::{Options, solc};
 use ruint::aliases::U256;
 use std::fmt;
 use std::ops::Range;
-use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -73,7 +72,7 @@ impl std::error::Error for BindError {}
 
 /// A contract compiled for hosts of type `H`.
 pub struct Artifact<H> {
-    native: Arc<NativeCode<H>>,
+    native: NativeCode<H>,
     template: Vec<u8>,
     deploy_values: Vec<DeployValue>,
     source_hashes: Vec<Range<usize>>,
@@ -126,7 +125,7 @@ impl<H: Host> Artifact<H> {
         deploy_values: Vec<DeployValue>,
         options: &Options,
     ) -> Result<Artifact<H>, Error> {
-        let native = Arc::new(codegen::compile(lifted, options).map_err(Error::Codegen)?);
+        let native = codegen::compile(lifted, options).map_err(Error::Codegen)?;
         // Before the end of the code, a difference could change an instruction or a jump destination. Code that reads
         // itself gets the deployed bytes, not these.
         let (template, source_hashes) = template(code, &deploy_values, lifted.code_end());
@@ -197,7 +196,7 @@ fn template(code: &[u8], deploy_values: &[DeployValue], end: usize) -> (Vec<u8>,
 
 /// A deployment of a contract.
 pub struct Program<H> {
-    native: Arc<NativeCode<H>>,
+    native: NativeCode<H>,
     code: Vec<u8>,
     deploy_values: Vec<U256>,
 }

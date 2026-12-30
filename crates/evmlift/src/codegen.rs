@@ -31,13 +31,25 @@ use std::collections::HashMap;
 use std::mem::{ManuallyDrop, MaybeUninit, offset_of};
 use std::sync::{Arc, OnceLock};
 
+/// A contract's entry point, and what a call needs to know with it. Each deployment has a copy, because finding the
+/// entry through a shared pointer would be another cache miss in most calls.
 pub struct NativeCode<H> {
     entry: extern "C-unwind" fn(&mut Ctx<H>, u64) -> u64,
     required_native_stack: usize,
     deploy_values: usize,
+    _code: Arc<LoadedCode>,
+}
+
+struct LoadedCode {
     // Dropped in this order: the tables describe the module's code.
     _unwind_tables: Vec<UnwindTable>,
     _module: OwnedModule,
+}
+
+impl<H> Clone for NativeCode<H> {
+    fn clone(&self) -> NativeCode<H> {
+        NativeCode { _code: self._code.clone(), ..*self }
+    }
 }
 
 impl<H> NativeCode<H> {
@@ -68,7 +80,7 @@ unsafe impl Sync for OwnedModule {}
 
 impl Drop for OwnedModule {
     fn drop(&mut self) {
-        // SAFETY: `module` is not used again, and its code only runs while the `NativeCode` that owns it is borrowed.
+        // SAFETY: `module` is not used again, and its code only runs while a `NativeCode` that shares it is borrowed.
         unsafe { ManuallyDrop::take(&mut self.0).free_memory() }
     }
 }
@@ -106,7 +118,7 @@ pub fn compile_and_inspect<H: Host>(
     let mut module = OwnedModule(ManuallyDrop::new(JITModule::new(jit)));
     let defined = define_functions(lifted, helpers, options.max_live_ranges, &mut module.0, &code_size, inspect);
     let defined = defined.map_err(|e| format!("{e:?}"))?;
-    // SAFETY: `NativeCode` drops the tables before the module.
+    // SAFETY: `LoadedCode` drops the tables before the module.
     let unwind_tables = defined.unwinding.into_iter().map(|d| unsafe { UnwindTable::register(&module.0, d) });
     let unwind_tables = unwind_tables.collect::<Result<_, _>>().map_err(|e| format!("{e:?}"))?;
     let entry = module.0.get_finalized_function(defined.dispatcher);
@@ -115,8 +127,7 @@ pub fn compile_and_inspect<H: Host>(
         entry: unsafe { std::mem::transmute::<*const u8, _>(entry) },
         required_native_stack: options.host_native_stack.saturating_add(defined.native_stack),
         deploy_values: lifted.code.insns.iter().filter_map(|i| i.deploy_value).max().map_or(0, |id| id as usize + 1),
-        _unwind_tables: unwind_tables,
-        _module: module,
+        _code: Arc::new(LoadedCode { _unwind_tables: unwind_tables, _module: module }),
     })
 }
 
