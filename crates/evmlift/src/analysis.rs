@@ -11,7 +11,7 @@ use std::ops::Range;
 
 pub const EVM_STACK_LIMIT: usize = 1024;
 
-/// Instructions whose fixed gas is charged together on entry. Only the last one may observe gas.
+/// Instructions whose fixed gas is charged together. Only the last one may observe gas.
 pub struct GasSegment {
     pub insns: Range<usize>,
     pub gas: u64,

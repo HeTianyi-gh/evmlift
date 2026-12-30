@@ -124,10 +124,13 @@ is no hand-written assembly.
 
 **Gas.** Code is cut into gas segments, each ending after an instruction that observes gas (`GAS`, `CALL*`,
 `CREATE*`, `SSTORE`) or at the end of a block. Two blocks count as one if the first always jumps to the second, and
-nothing else leads there. A segment's fixed cost is charged on entry; operand-dependent costs are charged at the
-instruction, except that EVM memory may grow, and be paid for, at an earlier access in the segment. This is exact:
-observed values are the same, and a frame halts exceptionally in the same executions. It may halt earlier within the
-segment, but a halted frame is rolled back and its gas consumed either way.
+nothing else leads there. A segment's fixed cost is charged in one go, before anything in it has an effect outside the
+frame, observes gas, grows EVM memory or returns. If it only computes and ends with a branch, its cost may be left to
+the segments on both sides, but never to one that something else leads to as well, so every loop pays. Operand-dependent
+costs are charged at the instruction, except that EVM memory may grow, and be paid for, at an earlier access in the
+segment. This is exact: observed values are the same, and a frame halts exceptionally in the same executions. It may
+halt earlier or later than the EVM, but nothing shows in between, and a halted frame is rolled back and its gas consumed
+either way.
 
 **Gas counter.** An ordinary SSA value, passed to and returned from internal functions. No register is reserved for it.
 

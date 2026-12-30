@@ -1,7 +1,7 @@
 //! EVM opcode table: EVM stack effect, static gas, and the flags the lifter and gas segmentation need.
 //!
 //! "Static gas" is the part of an instruction's cost that does not depend on operands or state; it is
-//! charged up front per gas segment. Operand/state-dependent parts (memory expansion, copy words, warm/cold
+//! charged per gas segment. Operand/state-dependent parts (memory expansion, copy words, warm/cold
 //! access, SSTORE pricing, call costs) are charged at the instruction itself.
 
 /// Execution fork. Gas exactness is defined for these forks (EIP-8037 is out of scope).

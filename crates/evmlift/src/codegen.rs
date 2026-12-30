@@ -376,6 +376,12 @@ struct Generator<'a, 'b> {
     current_copy: usize,
     /// The constant that the last charge took, while its gas segment may still go on in the next copy, and its value.
     open_charge: Option<(Inst, u64)>,
+    /// What this gas segment costs, and those before it that only computed, if no charge has taken it yet. Zero while
+    /// there is an `open_charge`.
+    gas_due: u64,
+    /// What is due where each copy starts. `None` if what leads there always pays before: several copies do, which may
+    /// owe different amounts, or one that is generated later.
+    gas_due_at_entry: Vec<Option<u64>>,
     /// Indexed like `LiftedFn::copies`.
     blocks: Vec<Block>,
     evm_stack: Vec<SlotValue>,
@@ -466,6 +472,8 @@ impl<'a, 'b> Generator<'a, 'b> {
             maxima_at_entry,
             current_copy: 0,
             open_charge: None,
+            gas_due: 0,
+            gas_due_at_entry: vec![None; copies.len()],
             blocks,
             evm_stack: Vec::new(),
             halts: Vec::new(),
@@ -489,13 +497,19 @@ impl<'a, 'b> Generator<'a, 'b> {
             None => g.end_contract(Status::Success), // no code
         }
         let order = order_of_copies(copies);
-        // The last place in `order` that leads to each copy, plus one.
-        let mut last_predecessor = vec![0; copies.len()];
-        for (i, &(c, _)) in order.iter().enumerate() {
+        // The places in `order` that lead to each copy.
+        let mut predecessors = vec![Vec::new(); copies.len()];
+        for (place, &(c, _)) in order.iter().enumerate() {
             match copies[c].exit {
-                Exit::Jump(Edge::Copy(next) | Edge::Call { cont: next, .. }) => last_predecessor[next] = i + 1,
-                Exit::Branch { taken, fall } => [taken, fall].iter().for_each(|&next| last_predecessor[next] = i + 1),
+                Exit::Jump(Edge::Copy(next) | Edge::Call { cont: next, .. }) => predecessors[next].push(place),
+                Exit::Branch { taken, fall } => [taken, fall].iter().for_each(|&next| predecessors[next].push(place)),
                 Exit::Halt | Exit::Jump(_) => {}
+            }
+        }
+        for (place, &(c, _)) in order.iter().enumerate() {
+            // Never the first copy, to which the function itself leads too: it is also the first in `order`.
+            if matches!(predecessors[c][..], [only] if only < place) {
+                g.gas_due_at_entry[c] = Some(0);
             }
         }
         for (place, &(i, goes_on)) in order.iter().enumerate() {
@@ -505,7 +519,7 @@ impl<'a, 'b> Generator<'a, 'b> {
                 g.b.switch_to_block(g.blocks[i]);
                 // Seal as early as possible: a sealed block with a single predecessor keeps that one's SSA values, so
                 // `products` still knows them.
-                if last_predecessor[i] <= place {
+                if predecessors[i].iter().all(|&predecessor| predecessor < place) {
                     g.b.seal_block(g.blocks[i]);
                 }
                 g.enter_block(i);
@@ -543,6 +557,7 @@ impl<'a, 'b> Generator<'a, 'b> {
         self.words_at_entry.clear();
         self.checks.clear();
         self.open_charge = None;
+        self.gas_due = self.gas_due_at_entry[copy].unwrap_or(0);
         self.evm_stack.clear();
         let entry = &self.lifted.fns[self.current_function].copies[copy].entry;
         self.evm_stack.extend(entry.iter().enumerate().map(|(i, v)| match *v {
@@ -577,7 +592,10 @@ impl<'a, 'b> Generator<'a, 'b> {
         }
         match copy.exit {
             Exit::Halt => {} // the last instruction ended the contract
-            Exit::Jump(edge) => self.follow(edge),
+            Exit::Jump(edge) => {
+                self.charge_gas_due();
+                self.follow(edge);
+            }
             Exit::Branch { taken, fall } => {
                 let (condition, if_set, if_not) = match self.pop() {
                     SlotValue::Flag(flag) => (flag, taken, fall),
@@ -587,6 +605,12 @@ impl<'a, 'b> Generator<'a, 'b> {
                         (self.any_bit(word), taken, fall)
                     }
                 };
+                // If what comes next pays, a block that only computes needs no charge of its own.
+                if [taken, fall].iter().all(|&next| self.gas_due_at_entry[next].is_some()) {
+                    [taken, fall].iter().for_each(|&next| self.gas_due_at_entry[next] = Some(self.gas_due));
+                } else {
+                    self.charge_gas_due();
+                }
                 self.define_slots_at_entry(&[taken, fall]);
                 self.b.ins().brif(condition, self.blocks[if_set], &[], self.blocks[if_not], &[]);
             }
@@ -725,11 +749,22 @@ impl<'a, 'b> Generator<'a, 'b> {
         self.b.ins().return_(&values);
     }
 
+    /// The cost waits for `charge_gas_due` unless it can join an earlier charge, so that one charge covers much code.
     fn charge(&mut self, cost: u64) {
         if let Some((charge, charged)) = &mut self.open_charge {
             *charged += cost;
             let imm = (*charged as i64).into();
             self.b.func.dfg.insts[*charge] = InstructionData::UnaryImm { opcode: Opcode::Iconst, imm };
+            return;
+        }
+        self.gas_due += cost;
+    }
+
+    /// Has to come before anything that shows: an effect, reading the gas left, or an end of the contract that is no
+    /// halt. Also before EVM memory grows, since out of gas goes before out of memory.
+    fn charge_gas_due(&mut self) {
+        let cost = std::mem::take(&mut self.gas_due);
+        if cost == 0 {
             return;
         }
         let gas = self.b.use_var(self.gas);
@@ -807,7 +842,10 @@ impl<'a, 'b> Generator<'a, 'b> {
             return;
         }
         let result = match info.instruction {
-            Instruction::STOP => return self.end_contract(Status::Success),
+            Instruction::STOP => {
+                self.charge_gas_due();
+                return self.end_contract(Status::Success);
+            }
             Instruction::RETURN | Instruction::SELFDESTRUCT => {
                 self.pop_and_call_helper(info);
                 return self.end_contract(Status::Success);
@@ -935,6 +973,7 @@ impl<'a, 'b> Generator<'a, 'b> {
             Instruction::BLOBBASEFEE => self.word_in_env(offset_of!(Env, blob_base_fee)),
             Instruction::PC => SlotValue::Constant([ins.pc as u64, 0, 0, 0]),
             Instruction::GAS => {
+                self.charge_gas_due();
                 let gas = self.b.use_var(self.gas);
                 SlotValue::Word(clif::emit_u256_from_u64(&mut self.b, gas))
             }
@@ -1068,6 +1107,9 @@ impl<'a, 'b> Generator<'a, 'b> {
     fn pop_and_call_helper(&mut self, info: &OpInfo) {
         let Helper { numbers, words, takes_ctx, .. } = self.callees.helpers[&info.instruction.into()].1;
         assert_eq!(words, (info.inputs as usize - numbers).max(info.outputs as usize));
+        if takes_ctx {
+            self.charge_gas_due();
+        }
         let mut arguments = Vec::new();
         for _ in 0..numbers {
             let operand = self.pop_word();
@@ -1163,6 +1205,7 @@ impl<'a, 'b> Generator<'a, 'b> {
     /// Grows EVM memory if it does not hold `len` bytes from `start` on. Returns the instruction with the constant
     /// `len`.
     fn check_evm_memory(&mut self, instruction: Instruction, start: Option<Word>, len: u64, holds_start: bool) -> Inst {
+        self.charge_gas_due();
         let (next, grow_with_helper) = (self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(grow_with_helper);
         let len = self.b.ins().iconst(I64, len as i64);
@@ -2431,6 +2474,90 @@ mod tests {
         check_cost("@back @f JUMP back: STOP f: @g JUMP g: JUMP", &[("f", 0, 0), ("g", 0, 0)], 14 + 1 + 12 + 9);
         // The function never returns.
         check_cost("0x7 @f JUMP f: POP STOP", &[("f", 1, 0)], 14 + 3);
+    }
+
+    /// Two programs that reach `end` after two blocks that only compute and branch, so that what these cost is still
+    /// due there. `end` is on another side of the second branch in each. Also returns that cost.
+    fn after_two_branches(end: &str) -> [(String, u64); 2] {
+        // The mock's call data is not zero at 0, and ends before 0x100.
+        let branch = |offset: &str, label: &str| format!("{offset} CALLDATALOAD {label} JUMPI");
+        let first = branch("0x100", "@other");
+        let other = "other: PUSH0 PUSH0 REVERT";
+        [
+            (format!("{first} {} {end} a: 0x7 POP INVALID {other}", branch("0x100", "@a")), 2 * 19),
+            (format!("{first} {} 0x7 POP INVALID a: {end} {other}", branch("PUSH0", "@a")), 19 + 18 + 1),
+        ]
+    }
+
+    #[test]
+    fn costs_after_branches() {
+        let f: &[Function] = &[("f", 0, 0)];
+        for (end, functions, cost) in [
+            ("STOP", &[][..], 0),
+            ("PUSH0 PUSH0 RETURN", &[], 4),
+            ("0x7 PUSH0 MSTORE STOP", &[], 3 + 2 + 3 + 3),
+            ("PUSH0 PUSH0 SLOAD POP POP STOP", &[], 4 + 100 + 4),
+            ("0x3 PUSH0 EXP POP STOP", &[], 3 + 2 + 10 + 50 + 2),
+            // To a block that others lead to as well.
+            ("0x3 loop: 0x1 SWAP1 SUB DUP1 @loop JUMPI STOP", &[], 3 + 3 * 26),
+            ("0x100 CALLDATALOAD @join JUMPI 0x5 POP join: STOP", &[], 3 + 3 + 3 + 10 + 3 + 2 + 1),
+            // To a function, back from it, and to one that never returns.
+            ("@back @f JUMP back: STOP f: PUSH0 CALLDATALOAD @c JUMPI STOP c: JUMP", f, 14 + 1 + 1 + 18 + 1 + 8),
+            ("@f JUMP f: STOP", f, 11 + 1),
+        ] {
+            for (src, before) in after_two_branches(end) {
+                check_cost(&src, functions, before + cost);
+            }
+        }
+        // Two branches lead to `join`, and what they owe differs.
+        for (offset, cost) in [("PUSH0", 18 + 1 + 2 + 2 + 18 + 1), ("0x100", 19 + 18 + 1)] {
+            let branch = "PUSH0 CALLDATALOAD @join JUMPI STOP";
+            check_cost(&format!("{offset} CALLDATALOAD @a JUMPI {branch} a: PUSH0 POP {branch} join: STOP"), &[], cost);
+        }
+        // `x` comes before the only block that leads to it. It is found from a copy of `y` for the label `f`, which is
+        // dropped when `j` turns out to be entered with another mask too.
+        let branch = |label: &str| format!("PUSH0 CALLDATALOAD {label} JUMPI");
+        let src = format!(
+            "{} 0xff @j JUMP b: 0xfe @j JUMP j: @f AND {} STOP y: POP {} STOP x: STOP f: STOP",
+            branch("@b"),
+            branch("@y"),
+            branch("@x")
+        );
+        check_cost(&src, &[], 18 + 1 + 3 + 3 + 8 + 1 + 3 + 3 + 18 + 1 + 2 + 18 + 1);
+        for (src, before) in after_two_branches("PUSH0 PUSH0 REVERT") {
+            let contract = compile_asm(&src, &[]);
+            with_ctx(|ctx| {
+                assert_eq!((contract.run(ctx, before + 4 + 7), ctx.status), (7, Status::Revert), "{src}");
+            });
+        }
+    }
+
+    /// Whatever others can see comes after the charge for the blocks before it.
+    #[test]
+    fn nothing_shows_before_it_is_paid() {
+        for (src, before) in after_two_branches("GAS PUSH0 SSTORE STOP") {
+            assert_eq!(stored(&src, &[]), [(0, word(GAS - before - 2))], "{src}");
+        }
+        // The last instruction costs as much as here. Without the blocks before, all would be paid.
+        for (effect, cost) in [
+            ("PUSH0 SLOAD", 2 + 100),
+            ("PUSH0 PUSH0 TSTORE", 4 + 100),
+            ("PUSH0 PUSH0 LOG0", 4 + 375),
+            ("PUSH0 PUSH0 MSTORE", 4 + 3 + 3),
+            ("PUSH0 MLOAD", 2 + 3 + 3),
+            ("0x20 PUSH0 KECCAK256", 3 + 2 + 30 + 6 + 3),
+        ] {
+            for (src, before) in after_two_branches(&format!("{effect} STOP")) {
+                let contract = compile_asm(&src, &[]);
+                for (missing, status) in [(1, Status::OutOfGas), (0, Status::Success)] {
+                    with_ctx(|ctx| {
+                        contract.run(ctx, before + cost - missing);
+                        let shows = !ctx.host.asked.is_empty() || ctx.memory.size() > 0;
+                        assert_eq!((ctx.status, shows), (status, missing == 0), "{src}");
+                    });
+                }
+            }
+        }
     }
 
     /// Only the first block leads to the second, and so on, so they are generated as one.
