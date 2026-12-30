@@ -102,7 +102,7 @@ storage 0x0: 0x13ba
 
 ```toml
 [dependencies]
-evmlift = "0.2"
+evmlift = "0.3"
 ruint = "1"
 ```
 
