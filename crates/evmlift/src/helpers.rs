@@ -419,7 +419,7 @@ fn log<H: Host>(ctx: &mut Ctx<H>, gas: &mut u64, offset: u64, len: u64, topics: 
 fn settle<H>(ctx: &mut Ctx<H>, gas: &mut u64, result: &CallResult) -> Result<bool, Status> {
     let refund = match result.outcome {
         Outcome::Success => result.refund,
-        Outcome::Revert | Outcome::Halt => 0,
+        Outcome::Revert | Outcome::OutOfGas | Outcome::Halt => 0,
         Outcome::OutOfMemory => return Err(Status::OutOfMemory),
         Outcome::InternalError => return Err(Status::InternalError),
     };
@@ -1700,7 +1700,7 @@ pub(crate) mod tests {
     }
 
     /// The host's result, what the instruction pushes, and the refund, which was 7.
-    fn endings() -> [(CallResult, bool, i64); 4] {
+    fn endings() -> [(CallResult, bool, i64); 5] {
         let result = |outcome, gas_left, output: &[u8]| {
             let output = output.to_vec();
             CallResult { outcome, gas_left, refund: -3, output }
@@ -1709,6 +1709,7 @@ pub(crate) mod tests {
             (result(Outcome::Success, 5, &[8; 40]), true, 4),
             (result(Outcome::Revert, 5, &[8; 40]), false, 7),
             (result(Outcome::Revert, 5, b""), false, 7),
+            (result(Outcome::OutOfGas, 0, b""), false, 7),
             (result(Outcome::Halt, 0, b""), false, 7),
         ]
     }

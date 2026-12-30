@@ -144,7 +144,7 @@ impl Hybrid {
         let journal = self.evm.ctx.journal_mut();
         match result.outcome {
             Outcome::Success => journal.checkpoint_commit(),
-            Outcome::Revert | Outcome::Halt => journal.checkpoint_revert(checkpoint),
+            Outcome::Revert | Outcome::OutOfGas | Outcome::Halt => journal.checkpoint_revert(checkpoint),
             Outcome::InternalError | Outcome::OutOfMemory => {
                 let contract = Address::from(frame.address);
                 return Err(ContextError::Custom(format!("{:?} in native code of {contract}", result.outcome)));

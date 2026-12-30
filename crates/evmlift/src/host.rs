@@ -105,7 +105,11 @@ pub enum Outcome {
     /// STOP, RETURN or SELFDESTRUCT.
     Success,
     Revert,
-    /// Exceptional halt.
+    /// Exceptional halt because the gas ran out. Rarely, the EVM halts for another reason: evmlift charges for several
+    /// instructions at once, so it can run out of gas where the EVM halts earlier, at one of them. The reverse is
+    /// possible too. Either way, both halt.
+    OutOfGas,
+    /// Any other exceptional halt. In a result from the host, evmlift treats this and `OutOfGas` alike.
     Halt,
     /// The region for EVM memory is full. The whole execution is aborted, and its state changes must be discarded. A
     /// larger region may help.

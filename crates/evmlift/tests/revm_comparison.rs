@@ -496,7 +496,7 @@ fn write_program(random: &mut Random, spec: Spec, is_static: bool, unused: usize
 enum End {
     Success { gas_left: u64, output: Vec<u8>, refund: i64, state: State },
     Revert { gas_left: u64, output: Vec<u8> },
-    Halt,
+    Halt { out_of_gas: bool },
 }
 
 #[derive(Debug, PartialEq)]
@@ -609,7 +609,7 @@ fn run_in_revm(revm: Revm, spec: Spec, code: &[u8], input: &[u8], gas: u64, is_s
     let end = match outcome {
         Outcome::Success => End::Success { gas_left, output, refund, state: state_of(&mut host.revm) },
         Outcome::Revert => End::Revert { gas_left, output },
-        _ => End::Halt,
+        outcome => End::Halt { out_of_gas: outcome == Outcome::OutOfGas },
     };
     (end, host.nested.0, reads)
 }
@@ -639,7 +639,7 @@ fn run_natively(
         Status::Success => End::Success { gas_left, output, refund, state: state_of(&mut host.revm) },
         Status::Revert => End::Revert { gas_left, output },
         Status::Running | Status::OutOfMemory | Status::InternalError => panic!("{status:?}"),
-        _ => End::Halt,
+        status => End::Halt { out_of_gas: status == Status::OutOfGas },
     };
     (end, host.nested.0, reads)
 }
@@ -659,7 +659,7 @@ fn compare_random_programs(seed: u64, programs: u64) {
     let mut region = vec![0; 1 << 20];
     const MOST_GAS: u64 = 400_000;
     let mut ends = [0; 3];
-    let mut nested = 0;
+    let (mut nested, mut other_reasons) = (0, 0);
     for program in 0..programs {
         let spec = random.pick(&[Spec::Cancun, Spec::Prague, Spec::Osaka]);
         let opt_level = random.pick(OptLevel::all());
@@ -707,15 +707,20 @@ fn compare_random_programs(seed: u64, programs: u64) {
             let mut found = run_natively(&native, revm.clone(), &mut region, &code, &values, input, gas, is_static);
             let expected = run_in_revm(revm, spec, &code, input, gas, is_static);
             nested += found.1.len();
-            if found.0 == End::Halt && found.2.iter().all(|read| expected.2.contains(read)) {
-                // Native code may halt earlier, and so read less. But it must not read what the EVM does not.
-                found.2.clone_from(&expected.2);
+            if let (End::Halt { out_of_gas: ours }, End::Halt { out_of_gas: theirs }) = (&mut found.0, &expected.0) {
+                // Native code may halt earlier, and so for another reason.
+                other_reasons += (ours != theirs) as u64;
+                *ours = *theirs;
+                // It may also read less. But it must not read what the EVM does not.
+                if found.2.iter().all(|read| expected.2.contains(read)) {
+                    found.2.clone_from(&expected.2);
+                }
             }
             assert_eq!(found, expected, "SEED={seed}, program {program}, {options:?}, {gas} gas\n{}", written.0);
             let (kind, gas_left) = match found.0 {
                 End::Success { gas_left, .. } => (0, gas_left),
                 End::Revert { gas_left, .. } => (1, gas_left),
-                End::Halt => (2, 0),
+                End::Halt { .. } => (2, 0),
             };
             ends[kind] += 1;
             gas - gas_left
@@ -730,6 +735,9 @@ fn compare_random_programs(seed: u64, programs: u64) {
     println!("{programs} programs. Runs that succeeded, reverted and halted: {ends:?}. Calls and creations: {nested}");
     // A few programs may well all end the same way.
     assert!(programs < 100 || ends.iter().all(|&runs| runs > programs / 10), "too one-sided to mean much: {ends:?}");
+    // `Outcome::OutOfGas` says that this is rare. In 18,000 programs, it was 30 of 61,545.
+    let is_rare = other_reasons * 100 <= ends[2];
+    assert!(programs < 100 || is_rare, "{other_reasons} of {} halts have another reason", ends[2]);
 }
 
 /// At the exact amounts of gas where the EVM starts to read more, and with enough for everything.

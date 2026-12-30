@@ -220,8 +220,8 @@ impl<H: Host> Program<H> {
         let outcome = match ctx.status {
             Status::Success => Outcome::Success,
             Status::Revert => Outcome::Revert,
-            Status::OutOfGas
-            | Status::EvmStackOverflow
+            Status::OutOfGas => Outcome::OutOfGas,
+            Status::EvmStackOverflow
             | Status::InvalidOpcode
             | Status::StaticViolation
             | Status::ReturnDataOutOfBounds
@@ -496,7 +496,8 @@ mod tests {
             assert_eq!(end(&format!("{store_word} 0x2 0x1e {instruction}"), &frame(env), &mut mock()), expected);
         }
         assert_eq!(end("STOP", &frame(env), &mut mock()), CallResult { gas_left: 100_000, ..empty(Outcome::Success) });
-        for src in ["INVALID", "0xffffff MLOAD STOP", "PUSH0 0x1 PUSH0 RETURNDATACOPY STOP"] {
+        assert_eq!(end("0xffffff MLOAD STOP", &frame(env), &mut mock()), empty(Outcome::OutOfGas));
+        for src in ["INVALID", "PUSH0 0x1 PUSH0 RETURNDATACOPY STOP"] {
             assert_eq!(end(src, &frame(env), &mut mock()), empty(Outcome::Halt), "{src}");
         }
         let static_call = Frame { is_static: true, ..frame(env) };
@@ -565,9 +566,9 @@ mod tests {
             (fill_and("0x60 PUSH0 REVERT"), 100_000, Outcome::Revert),
             (fill_and("INVALID"), 100_000, Outcome::Halt),
             // In the growth itself, without a helper and in one. The three words cost 3 * (2 + 3 + 3 + 3) + 9.
-            (fill_and("0x80 MLOAD STOP"), 43 + 9, Outcome::Halt),
-            (fill_and("0xffffffff MLOAD STOP"), 100_000, Outcome::Halt),
-            (fill_and("0x20 0x80 LOG0 STOP"), 43 + 400, Outcome::Halt),
+            (fill_and("0x80 MLOAD STOP"), 43 + 9, Outcome::OutOfGas),
+            (fill_and("0xffffffff MLOAD STOP"), 100_000, Outcome::OutOfGas),
+            (fill_and("0x20 0x80 LOG0 STOP"), 43 + 400, Outcome::OutOfGas),
             (fill_and("0x1000 MLOAD STOP"), 100_000, Outcome::OutOfMemory),
             (fill_and("PUSH0 SLOAD STOP"), 100_000, Outcome::InternalError),
             (refused, 100_000, Outcome::InternalError),

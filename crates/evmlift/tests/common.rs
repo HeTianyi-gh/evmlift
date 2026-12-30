@@ -241,7 +241,12 @@ pub fn interpret<N: Nested>(host: &mut HostOverRevm<N>, spec: Spec, code: &[u8],
     match result.result {
         InstructionResult::Revert => CallResult { outcome: Outcome::Revert, gas_left, refund: 0, output },
         r if r.is_ok() => CallResult { outcome: Outcome::Success, gas_left, refund: result.gas.refunded(), output },
-        _ => CallResult { outcome: Outcome::Halt, gas_left: 0, refund: 0, output: Vec::new() },
+        r => {
+            use InstructionResult::*;
+            let is_out_of_gas = matches!(r, OutOfGas | MemoryOOG | InvalidOperandOOG | ReentrancySentryOOG);
+            let outcome = if is_out_of_gas { Outcome::OutOfGas } else { Outcome::Halt };
+            CallResult { outcome, gas_left: 0, refund: 0, output: Vec::new() }
+        }
     }
 }
 
@@ -299,7 +304,7 @@ pub fn interpreter_result(gas: u64, result: CallResult) -> Result<InterpreterRes
     let status = match result.outcome {
         Outcome::Success => InstructionResult::Return,
         Outcome::Revert => InstructionResult::Revert,
-        Outcome::Halt => InstructionResult::OutOfGas,
+        Outcome::OutOfGas | Outcome::Halt => InstructionResult::OutOfGas,
         Outcome::OutOfMemory | Outcome::InternalError => return Err(result),
     };
     let mut left = Gas::new(gas);
