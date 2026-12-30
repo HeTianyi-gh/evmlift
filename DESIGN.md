@@ -86,9 +86,10 @@ Without solc's report, an analysis follows the code from its start. Where a jump
 stack, a function may start, and the topmost label is taken for its return address. Following the code from there shows
 how many values it takes and returns, or that it is no function. The analysis has the same limits as the verifier.
 
-The verifier then gets the functions whose calls return to at least two places. The others become part of their
-callers, which keeps code that runs together close together. If that takes too many copies, the verifier gets all
-functions.
+The verifier then gets the functions whose calls return to at least two places, unless they call nothing that returns.
+The others become part of their callers. This keeps code that runs together close together, and saves calls of small
+functions. If that takes too many copies, the verifier also gets the functions that call nothing, and if that is not
+enough, all functions.
 
 ## Lifting
 
