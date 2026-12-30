@@ -4,6 +4,7 @@
 use crate::Options;
 use crate::analysis::{
     CallGraph, EVM_STACK_LIMIT, GasSegment, Maxima, always_fails, evm_memory_at_entry, fold, gas_segments, limbs,
+    order_of_copies,
 };
 use crate::clif::{self, Carry, Word};
 use crate::helpers::{self, Ctx, Helper, Operands, Purpose, Status};
@@ -371,7 +372,10 @@ struct Generator<'a, 'b> {
     slots_at_entry: Vec<[Variable; 4]>,
     /// Indexed by copy and slot. Only limbs that may differ from zero have their variables defined.
     maxima_at_entry: &'a [Vec<U256>],
+    /// The copy that `slots_at_entry` belong to. Those that go on after it have no Cranelift block of their own.
     current_copy: usize,
+    /// The constant that the last charge took, while its gas segment may still go on in the next copy, and its value.
+    open_charge: Option<(Inst, u64)>,
     /// Indexed like `LiftedFn::copies`.
     blocks: Vec<Block>,
     evm_stack: Vec<SlotValue>,
@@ -461,6 +465,7 @@ impl<'a, 'b> Generator<'a, 'b> {
             slots_at_entry,
             maxima_at_entry,
             current_copy: 0,
+            open_charge: None,
             blocks,
             evm_stack: Vec::new(),
             halts: Vec::new(),
@@ -483,29 +488,34 @@ impl<'a, 'b> Generator<'a, 'b> {
             Some(&first) => _ = g.b.ins().jump(first, &[]),
             None => g.end_contract(Status::Success), // no code
         }
-        // The last copy that jumps to each copy, plus one.
+        let order = order_of_copies(copies);
+        // The last place in `order` that leads to each copy, plus one.
         let mut last_predecessor = vec![0; copies.len()];
-        for (i, copy) in copies.iter().enumerate() {
-            match copy.exit {
+        for (i, &(c, _)) in order.iter().enumerate() {
+            match copies[c].exit {
                 Exit::Jump(Edge::Copy(next) | Edge::Call { cont: next, .. }) => last_predecessor[next] = i + 1,
                 Exit::Branch { taken, fall } => [taken, fall].iter().for_each(|&next| last_predecessor[next] = i + 1),
                 Exit::Halt | Exit::Jump(_) => {}
             }
         }
-        for (i, copy) in copies.iter().enumerate() {
-            g.b.switch_to_block(g.blocks[i]);
-            // Seal as early as possible: a sealed block with a single predecessor keeps that one's SSA values, so
-            // `products` still knows them.
-            if last_predecessor[i] <= i {
-                g.b.seal_block(g.blocks[i]);
-            }
+        for (place, &(i, goes_on)) in order.iter().enumerate() {
             assert_ne!(evm_memory_at_entry[i], u64::MAX, "the lifter only keeps copies that another one leads to");
-            g.evm_memory_end = evm_memory_at_entry[i];
-            g.current_copy = i;
+            if !goes_on {
+                g.evm_memory_end = evm_memory_at_entry[i];
+                g.b.switch_to_block(g.blocks[i]);
+                // Seal as early as possible: a sealed block with a single predecessor keeps that one's SSA values, so
+                // `products` still knows them.
+                if last_predecessor[i] <= place {
+                    g.b.seal_block(g.blocks[i]);
+                }
+                g.enter_block(i);
+            }
             let next_block = g.b.func.dfg.num_blocks();
-            g.block_copy(copy);
+            g.block_copy(&copies[i], order.get(place + 1).is_some_and(|&(_, goes_on)| goes_on));
             if always_fails[i] {
-                g.b.set_cold_block(g.blocks[i]);
+                if !goes_on {
+                    g.b.set_cold_block(g.blocks[i]);
+                }
                 for block in next_block..g.b.func.dfg.num_blocks() {
                     g.b.set_cold_block(Block::from_u32(block as u32));
                 }
@@ -527,17 +537,24 @@ impl<'a, 'b> Generator<'a, 'b> {
         g.b.finalize(config);
     }
 
-    fn block_copy(&mut self, copy: &Copy) {
+    fn enter_block(&mut self, copy: usize) {
+        self.current_copy = copy;
         self.sums.clear();
         self.words_at_entry.clear();
         self.checks.clear();
+        self.open_charge = None;
         self.evm_stack.clear();
-        self.evm_stack.extend(copy.entry.iter().enumerate().map(|(i, v)| match *v {
+        let entry = &self.lifted.fns[self.current_function].copies[copy].entry;
+        self.evm_stack.extend(entry.iter().enumerate().map(|(i, v)| match *v {
             AV::Label(pc) => SlotValue::Constant([pc as u64, 0, 0, 0]),
             AV::Const(c) => SlotValue::Constant(c),
             AV::Ret => SlotValue::ReturnAddress,
             _ => SlotValue::AtEntry(i),
         }));
+    }
+
+    /// If another copy `goes_on` after this one, leaves everything as it is for that one.
+    fn block_copy(&mut self, copy: &Copy, goes_on: bool) {
         for GasSegment { insns, gas, max_evm_stack_height } in gas_segments(self.lifted, copy) {
             self.charge(gas);
             if self.graph.checks_evm_stack_limit[self.current_function] {
@@ -549,8 +566,14 @@ impl<'a, 'b> Generator<'a, 'b> {
             }
             for ins in &self.lifted.code.insns[insns] {
                 self.instruction(ins);
+                if opcode::info(ins.op, self.lifted.spec).is_some_and(|info| info.observes_gas) {
+                    self.close_evm_memory_checks();
+                    self.open_charge = None;
+                }
             }
-            self.close_evm_memory_checks();
+        }
+        if goes_on {
+            return;
         }
         match copy.exit {
             Exit::Halt => {} // the last instruction ended the contract
@@ -703,9 +726,16 @@ impl<'a, 'b> Generator<'a, 'b> {
     }
 
     fn charge(&mut self, cost: u64) {
+        if let Some((charge, charged)) = &mut self.open_charge {
+            *charged += cost;
+            let imm = (*charged as i64).into();
+            self.b.func.dfg.insts[*charge] = InstructionData::UnaryImm { opcode: Opcode::Iconst, imm };
+            return;
+        }
         let gas = self.b.use_var(self.gas);
-        let cost = self.b.ins().iconst(I64, cost as i64);
-        let (left, is_short) = self.b.ins().usub_overflow(gas, cost);
+        let constant = self.b.ins().iconst(I64, cost as i64);
+        self.open_charge = Some((self.b.func.dfg.value_def(constant).unwrap_inst(), cost));
+        let (left, is_short) = self.b.ins().usub_overflow(gas, constant);
         self.halt_if(is_short, Status::OutOfGas);
         self.b.def_var(self.gas, left);
     }
@@ -2401,6 +2431,57 @@ mod tests {
         check_cost("@back @f JUMP back: STOP f: @g JUMP g: JUMP", &[("f", 0, 0), ("g", 0, 0)], 14 + 1 + 12 + 9);
         // The function never returns.
         check_cost("0x7 @f JUMP f: POP STOP", &[("f", 1, 0)], 14 + 3);
+    }
+
+    /// Only the first block leads to the second, and so on, so they are generated as one.
+    #[test]
+    fn blocks_that_go_on() {
+        // Also with any amount of gas that is enough for the first block but not for all.
+        check_cost("PUSH0 POP a: PUSH0 POP b: STOP", &[], 2 + 2 + 1 + 2 + 2 + 1);
+        // EVM memory grows to 9 words, and then to 3 words from a pointer that both blocks use.
+        check_cost("0x7 PUSH0 MSTORE a: 0x7 0x100 MSTORE STOP", &[], 3 + 2 + 3 + 1 + 3 + 3 + 3 + 3 * 9);
+        let pointer = at_run_time(&word(0));
+        check_cost(&format!("{pointer} DUP1 MLOAD POP a: 0x40 ADD MLOAD POP STOP"), &[], 12 + 8 + 1 + 11 + 3 * 3);
+        // f(x, 1) returns 1 - x and 1. In the second block, the small word is where x was at the start of f. The return
+        // address stays on the EVM stack from block to block.
+        let x = wide(10);
+        let src = format!(
+            "@back {} 0x100 CALLDATALOAD ISZERO @f JUMP back: 0x0 SSTORE 0x1 SSTORE STOP
+             f: SWAP1 DUP2 a: SUB b: SWAP2 JUMP",
+            at_run_time(&x)
+        );
+        assert_eq!(stored(&src, &[("f", 2, 2)]), [(0, word(1)), (1, word(1).wrapping_sub(x))]);
+    }
+
+    /// What the next block costs must not show, not even that it grows EVM memory.
+    #[test]
+    fn gas_at_the_end_of_a_block_that_goes_on() {
+        let left = |before: u64| U256::from(GAS - before);
+        let src = "PUSH0 PUSH0 MSTORE GAS a: GAS b: PUSH0 0x100 MSTORE 0x1 SSTORE PUSH0 SSTORE STOP";
+        let first = 2 + 2 + 3 + 3 + 2;
+        assert_eq!(stored(src, &[]), [(1, left(first + 1 + 2)), (0, left(first))]);
+        // SSTORE needs more than 2300 gas, and here it takes 100. The call takes 100, and 63/64 of what is left.
+        let call = "PUSH0 PUSH0 PUSH0 PUSH0 0x7 PUSH0 NOT STATICCALL";
+        for (last, before, after) in [("PUSH0 PUSH0 SSTORE", 4 + 2301, 2301 - 100), (call, 16 + 100 + 6400, 100)] {
+            let contract = compile_asm(&format!("PUSH0 MLOAD POP {last} a: 0x100 MLOAD POP STOP"), &[]);
+            let end = run(&contract, 2 + 3 + 2 + 3 + before);
+            // EVM memory grows from 1 word to 9.
+            let next = 1 + 3 + 3 + 2 + 3 * 8;
+            assert_eq!((end.status, end.gas_left), (Status::Success, after - next), "{last}");
+        }
+    }
+
+    /// The blocks after `a` go on after it, and so come before the loop, which leads back to its start later.
+    #[test]
+    fn a_loop_after_blocks_that_go_on() {
+        // The mock's call data is not zero at 0, and ends before 0x100.
+        for (offset, expected) in [(0x100, (7, 0)), (0, (8, 49))] {
+            let src = format!(
+                "0x3 0x{offset:x} CALLDATALOAD @a JUMPI loop: DUP1 @more JUMPI 0x7 SSTORE STOP
+                 more: 0x1 SWAP1 next: SUB @loop JUMP a: 0x4 b: ADD c: DUP1 d: MUL e: 0x8 SSTORE STOP"
+            );
+            assert_eq!(stored(&src, &[]), [(expected.0, word(expected.1))]);
+        }
     }
 
     #[test]

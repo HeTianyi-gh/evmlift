@@ -127,6 +127,31 @@ impl CallGraph {
     }
 }
 
+/// All copies, in the order in which to generate them. True for a copy that goes on where the one before it ends:
+/// nothing else leads to it, and that one leads nowhere else. Together they are like one block.
+pub fn order_of_copies(copies: &[Copy]) -> Vec<(usize, bool)> {
+    let mut ways = vec![0; copies.len()];
+    for copy in copies {
+        match copy.exit {
+            Exit::Jump(Edge::Copy(next) | Edge::Call { cont: next, .. }) => ways[next] += 1,
+            Exit::Branch { taken, fall } => [taken, fall].iter().for_each(|&next| ways[next] += 1),
+            Exit::Halt | Exit::Jump(_) => {}
+        }
+    }
+    // The function itself leads to its first copy.
+    if let Some(first) = ways.first_mut() {
+        *first += 1;
+    }
+    let continuation = |&c: &usize| match copies[c].exit {
+        Exit::Jump(Edge::Copy(next)) if ways[next] == 1 => Some(next),
+        _ => None,
+    };
+    let mut goes_on = vec![false; copies.len()];
+    (0..copies.len()).filter_map(|c| continuation(&c)).for_each(|next| goes_on[next] = true);
+    let first = (0..copies.len()).filter(|&c| !goes_on[c]);
+    first.flat_map(|c| std::iter::successors(Some(c), continuation)).map(|c| (c, goes_on[c])).collect()
+}
+
 /// How many bytes EVM memory has at least where each copy of a block starts, indexed by function and copy. EVM memory
 /// never shrinks, so it holds everything that was accessed on all paths there.
 pub fn evm_memory_at_entry(l: &Lifted) -> Vec<Vec<u64>> {
@@ -759,6 +784,22 @@ mod tests {
             let maxima = Maxima::new(&l, &[true]);
             assert!(maxima.at_entry[0].contains(&vec![U256::ZERO]) && maxima.at_entry[0].contains(&vec![U256::MAX]));
         }
+    }
+
+    #[test]
+    fn copies_that_go_on() {
+        // Blocks a, b and d each have one way there, but only d goes on: a call and a branch lead to the others.
+        let src = "@a @f JUMP a: 0x00 CALLDATALOAD @b JUMPI @c JUMP b: @c JUMP d: STOP c: @d JUMP f: JUMP";
+        let (l, labels) = (lifted(src, &[("f", 0, 0)]), asm(src).1);
+        let copies = &l.fns[0].copies;
+        let order = order_of_copies(copies);
+        let block = |place: usize| copies[order[place].0].block;
+        let goes_on: Vec<usize> = (0..order.len()).filter(|&place| order[place].1).collect();
+        assert_eq!((order.len(), goes_on.len()), (copies.len(), 1));
+        assert_eq!((block(goes_on[0]), block(goes_on[0] - 1)), (labels["d"], labels["c"]));
+        // The start of a function is a second way there.
+        assert_eq!(order_of_copies(&lifted("a: @b JUMP b: @a JUMP", &[]).fns[0].copies), [(0, false), (1, true)]);
+        assert_eq!(order_of_copies(&[]), []);
     }
 
     #[test]
