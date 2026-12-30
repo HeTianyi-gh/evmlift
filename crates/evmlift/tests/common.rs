@@ -120,6 +120,8 @@ fn unless_skipped<T>(answer: Result<T, LoadError>, skipped: T) -> Option<T> {
 }
 
 impl<N: Nested> Host for HostOverRevm<N> {
+    type Callee = ();
+
     fn sload(&mut self, address: &Address, key: U256, skip_cold: bool) -> Option<(U256, bool)> {
         let slot = self.revm.sload_skip_cold_load(address.into(), key, skip_cold);
         unless_skipped(slot.map(|s| (s.data, s.is_cold)), (U256::ZERO, true))
@@ -170,15 +172,16 @@ impl<N: Nested> Host for HostOverRevm<N> {
     fn blob_hash(&mut self, index: U256) -> U256 {
         RevmHost::blob_hash(&self.revm, index.saturating_to()).unwrap_or_default()
     }
-    fn call_target(&mut self, code_address: &Address, skip_cold: bool) -> Option<CallTarget> {
+    fn call_target(&mut self, code_address: &Address, skip_cold: bool) -> Option<(CallTarget, ())> {
         let account = self.revm.load_account_info_skip_cold_load(code_address.into(), true, skip_cold);
         let target = |a: AccountInfoLoad| {
             let delegate = a.code.as_ref().and_then(Bytecode::eip7702_address).map(Into::into);
             CallTarget { is_cold: a.is_cold, is_empty: a.is_empty, delegate }
         };
-        unless_skipped(account.map(target), CallTarget { is_cold: true, is_empty: false, delegate: None })
+        let skipped = CallTarget { is_cold: true, is_empty: false, delegate: None };
+        Some((unless_skipped(account.map(target), skipped)?, ()))
     }
-    fn call(&mut self, request: &CallRequest) -> CallResult {
+    fn call(&mut self, request: &CallRequest, _: ()) -> CallResult {
         N::call(self, request)
     }
     fn create(&mut self, request: &CreateRequest) -> (CallResult, Option<Address>) {

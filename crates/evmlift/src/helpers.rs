@@ -429,10 +429,14 @@ fn settle<H>(ctx: &mut Ctx<H>, gas: &mut u64, result: &CallResult) -> Result<boo
     Ok(result.outcome == Outcome::Success)
 }
 
-fn look_up_target<H: Host>(ctx: &mut Ctx<H>, gas: &mut u64, account: &Address) -> Result<CallTarget, Status> {
+fn look_up_target<H: Host>(
+    ctx: &mut Ctx<H>,
+    gas: &mut u64,
+    account: &Address,
+) -> Result<(CallTarget, H::Callee), Status> {
     access(gas, COLD_ACCOUNT, |skip_cold| {
-        let target = ctx.host.call_target(account, skip_cold)?;
-        Some((target, target.is_cold))
+        let (target, callee) = ctx.host.call_target(account, skip_cold)?;
+        Some(((target, callee), target.is_cold))
     })
 }
 
@@ -459,9 +463,9 @@ fn call_with<H: Host>(
     // Like the EVM, before it knows whether the target is cold.
     charge(gas, growth + if sends { VALUE_TRANSFER } else { 0 })?;
     let code_address = to_address(code_address);
-    let target = look_up_target(ctx, gas, &code_address)?;
+    let (target, mut callee) = look_up_target(ctx, gas, &code_address)?;
     if let Some(delegate) = target.delegate {
-        look_up_target(ctx, gas, &delegate)?;
+        (_, callee) = look_up_target(ctx, gas, &delegate)?;
     }
     if kind == CallKind::Call && sends && target.is_empty {
         charge(gas, NEW_ACCOUNT)?;
@@ -476,7 +480,7 @@ fn call_with<H: Host>(
         CallKind::CallCode => (ctx.address, ctx.address, value),
         CallKind::DelegateCall => (ctx.address, ctx.caller, ctx.value),
     };
-    let result = ctx.host.call(&CallRequest {
+    let request = CallRequest {
         kind,
         gas: passed + if sends { STIPEND } else { 0 },
         code_address,
@@ -485,7 +489,8 @@ fn call_with<H: Host>(
         value,
         input: &bytes(&mut ctx.memory)[input],
         is_static: ctx.is_static || kind == CallKind::StaticCall,
-    });
+    };
+    let result = ctx.host.call(&request, callee);
     let succeeded = settle(ctx, gas, &result)?;
     let len = output.len().min(result.output.len());
     bytes(&mut ctx.memory)[output.start..][..len].copy_from_slice(&result.output[..len]);
@@ -940,6 +945,8 @@ pub(crate) mod tests {
     }
 
     impl Host for Mock {
+        type Callee = Address;
+
         fn sload(&mut self, address: &Address, key: U256, _: bool) -> Option<(U256, bool)> {
             self.answer(Asked::Sload(*address, key), (ANSWER, self.is_cold))
         }
@@ -977,16 +984,17 @@ pub(crate) mod tests {
             self.ask(Asked::BlobHash(index));
             ANSWER
         }
-        fn call_target(&mut self, account: &Address, _: bool) -> Option<CallTarget> {
+        fn call_target(&mut self, account: &Address, _: bool) -> Option<(CallTarget, Address)> {
             let (is_empty, delegate_is_cold) = self.target;
             let target = if *account == DELEGATE {
                 CallTarget { is_cold: delegate_is_cold.unwrap(), is_empty: false, delegate: None }
             } else {
                 CallTarget { is_cold: self.is_cold, is_empty, delegate: delegate_is_cold.map(|_| DELEGATE) }
             };
-            self.answer(Asked::CallTarget(*account), target)
+            self.answer(Asked::CallTarget(*account), (target, *account))
         }
-        fn call(&mut self, r: &CallRequest) -> CallResult {
+        fn call(&mut self, r: &CallRequest, callee: Address) -> CallResult {
+            assert_eq!(self.asked.last(), Some(&Asked::CallTarget(callee)));
             let accounts = [r.code_address, r.address, r.caller];
             self.ask(Asked::Call(r.kind, r.gas, accounts, r.value, r.input.to_vec(), r.is_static));
             self.result.clone()

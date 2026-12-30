@@ -84,8 +84,6 @@ pub struct Hybrid {
     evm: MainnetEvm<Ctx>,
     programs: Rc<Programs>,
     env: Rc<Env>,
-    /// Found by `call_target`, for the `call` that follows.
-    target_code: (B256, Bytecode),
     /// Of the innermost native call, which has no frame to keep them.
     depth: usize,
     memory: SharedMemory,
@@ -111,7 +109,6 @@ impl Hybrid {
             evm,
             programs,
             env: Rc::new(env),
-            target_code: Default::default(),
             depth: 0,
             memory: SharedMemory::invalid(),
             frames: Frames::default(),
@@ -297,6 +294,9 @@ fn unless_skipped<T>(answer: Result<T, LoadError>, skipped: T) -> Option<T> {
 
 /// If a read fails, revm keeps the reason in the context, where `call_native` finds it.
 impl host::Host for Hybrid {
+    /// Code hash and code.
+    type Callee = (B256, Bytecode);
+
     fn sload(&mut self, address: &host::Address, key: U256, skip_cold: bool) -> Option<(U256, bool)> {
         let slot = self.evm.ctx.sload_skip_cold_load(address.into(), key, skip_cold);
         unless_skipped(slot.map(|slot| (slot.data, slot.is_cold)), (U256::ZERO, true))
@@ -361,19 +361,21 @@ impl host::Host for Hybrid {
         self.evm.ctx.blob_hash(index.saturating_to()).unwrap_or_default()
     }
 
-    fn call_target(&mut self, code_address: &host::Address, skip_cold: bool) -> Option<CallTarget> {
+    fn call_target(&mut self, code_address: &host::Address, skip_cold: bool) -> Option<(CallTarget, Self::Callee)> {
         let account = self.evm.ctx.load_account_info_skip_cold_load(code_address.into(), true, skip_cold);
         let target = account.map(|account| {
-            self.target_code = (account.code_hash(), account.code.clone().unwrap_or_default());
-            let delegate = self.target_code.1.eip7702_address().map(Into::into);
-            CallTarget { is_cold: account.is_cold, is_empty: account.is_empty, delegate }
+            let code = account.code.clone().unwrap_or_default();
+            let delegate = code.eip7702_address().map(Into::into);
+            let target = CallTarget { is_cold: account.is_cold, is_empty: account.is_empty, delegate };
+            (target, (account.code_hash(), code))
         });
-        unless_skipped(target, CallTarget { is_cold: true, is_empty: false, delegate: None })
+        let skipped = CallTarget { is_cold: true, is_empty: false, delegate: None };
+        unless_skipped(target, (skipped, Default::default()))
     }
 
-    fn call(&mut self, request: &CallRequest) -> CallResult {
+    fn call(&mut self, request: &CallRequest, callee: Self::Callee) -> CallResult {
         let programs = self.programs.clone();
-        if let Some(program) = programs.get(&self.target_code.0) {
+        if let Some(program) = programs.get(&callee.0) {
             let env = self.env.clone();
             let &CallRequest { gas, address, caller, value, input, is_static, .. } = request;
             let frame = host::Frame { gas, address, caller, value, input, is_static, env: &env };
@@ -399,7 +401,7 @@ impl host::Host for Hybrid {
             target_address: request.address.into(),
             caller: request.caller.into(),
             bytecode_address: request.code_address.into(),
-            known_bytecode: std::mem::take(&mut self.target_code),
+            known_bytecode: callee,
             value,
             scheme,
             is_static: request.is_static,

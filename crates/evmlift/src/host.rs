@@ -77,7 +77,7 @@ pub struct CallRequest<'a> {
     pub kind: CallKind,
     /// Includes the stipend.
     pub gas: u64,
-    /// Whose code runs. If that delegates (EIP-7702), the delegate's.
+    /// The account that is called. Its code runs, or if it has a delegate, the delegate's (EIP-7702).
     pub code_address: Address,
     /// ADDRESS in the called code: whose storage and balance it uses.
     pub address: Address,
@@ -148,6 +148,9 @@ pub struct CallResult {
 ///
 /// Whoever starts a call or creation must undo its effects if it does not succeed, warming and logs included.
 pub trait Host {
+    /// What `call_target` found out and `call` can use, such as the code hash or a shared [`Program`](crate::Program).
+    type Callee;
+
     /// Value, and whether the slot was cold.
     fn sload(&mut self, address: &Address, key: U256, skip_cold: bool) -> Option<(U256, bool)>;
     fn sstore(&mut self, address: &Address, key: U256, value: U256) -> Option<Stored>;
@@ -172,14 +175,16 @@ pub trait Host {
     fn blob_hash(&mut self, index: U256) -> U256;
 
     /// Look up the account whose code a call is about to run. If it has a delegate, evmlift calls this again with the
-    /// delegate's address, and ignores a delegate of the delegate. Unless the gas does not suffice, `call` follows and
-    /// runs the code of the last account looked up.
-    fn call_target(&mut self, code_address: &Address, skip_cold: bool) -> Option<CallTarget>;
+    /// delegate's address, and ignores a delegate of the delegate. Unless the calling code ends first, `call` follows
+    /// and gets the `Callee` of the last account looked up.
+    fn call_target(&mut self, code_address: &Address, skip_cold: bool) -> Option<(CallTarget, Self::Callee)>;
     /// Run a call. If it cannot start, because calls are nested too deep or `caller` lacks the balance for a value that
     /// moves, the result is a `Revert` that returns all its gas and has no output.
     ///
-    /// The host moves the value, and may run the code by any means: natively, or in an interpreter.
-    fn call(&mut self, request: &CallRequest) -> CallResult;
+    /// The host moves the value, and may run the code by any means: natively, or in an interpreter. A precompiled
+    /// contract runs only if the request's `code_address` is its address. If it is only the delegate, the call runs
+    /// empty code (EIP-7702).
+    fn call(&mut self, request: &CallRequest, callee: Self::Callee) -> CallResult;
     /// Create a contract, and return its address exactly if that succeeded. A creation that cannot start ends like such
     /// a call, also if the caller's nonce is at its maximum (EIP-2681). But if the address is taken, it halts
     /// (EIP-684).

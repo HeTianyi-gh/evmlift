@@ -61,7 +61,7 @@ impl MemoryHost {
             warm_accounts: [self.caller, self.address, self.env.coinbase].into(),
             ..State::default()
         };
-        let result = self.call(&CallRequest {
+        let request = CallRequest {
             kind: CallKind::Call,
             gas,
             code_address: self.address,
@@ -70,7 +70,8 @@ impl MemoryHost {
             value: U256::ZERO,
             input,
             is_static: false,
-        });
+        };
+        let result = self.call(&request, ());
         (result, std::mem::take(&mut self.state.logs))
     }
 
@@ -99,6 +100,8 @@ fn ended(outcome: Outcome, gas_left: u64) -> CallResult {
 
 /// Only one contract exists, so whatever runs has its address.
 impl Host for MemoryHost {
+    type Callee = ();
+
     fn sload(&mut self, _: &Address, key: U256, _: bool) -> Option<(U256, bool)> {
         let value = self.state.storage.get(&key).copied().unwrap_or_default();
         Some((value, self.state.warm_slots.insert(key)))
@@ -154,12 +157,12 @@ impl Host for MemoryHost {
         U256::ZERO
     }
 
-    fn call_target(&mut self, code_address: &Address, _: bool) -> Option<CallTarget> {
+    fn call_target(&mut self, code_address: &Address, _: bool) -> Option<(CallTarget, ())> {
         let is_cold = self.warm_up(code_address);
-        Some(CallTarget { is_cold, is_empty: *code_address != self.address, delegate: None })
+        Some((CallTarget { is_cold, is_empty: *code_address != self.address, delegate: None }, ()))
     }
 
-    fn call(&mut self, request: &CallRequest) -> CallResult {
+    fn call(&mut self, request: &CallRequest, _: ()) -> CallResult {
         let CallRequest { kind, gas, code_address, address, caller, value, input, is_static } = *request;
         let sends_value = kind != CallKind::DelegateCall && !value.is_zero();
         if sends_value || self.running_calls > MOST_NESTED_CALLS {
