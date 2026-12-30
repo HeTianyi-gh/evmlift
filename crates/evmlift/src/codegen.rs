@@ -5,7 +5,7 @@ use crate::Options;
 use crate::analysis::{
     CallGraph, EVM_STACK_LIMIT, GasSegment, Maxima, always_fails, evm_memory_at_entry, fold, gas_segments, limbs,
 };
-use crate::clif::{self, Word};
+use crate::clif::{self, Carry, Word};
 use crate::helpers::{self, Ctx, Helper, Operands, Purpose, Status};
 use crate::host::{Env, Host};
 use crate::lift::{AV, Copy, Edge, Exit, Insn, Lifted, LiftedFn, Limbs, small};
@@ -390,6 +390,10 @@ struct Generator<'a, 'b> {
     checks: Vec<EvmMemoryCheck>,
     /// The factors of each product that `MUL` gave.
     products: HashMap<Word, [Word; 2]>,
+    /// The operands of each difference that `SUB` gave.
+    differences: HashMap<Word, [Word; 2]>,
+    /// Whether the first word is less than the second, where a carry or borrow tells: solc detects overflow this way.
+    less_by_carry: HashMap<[Word; 2], Carry>,
 }
 
 /// EVM memory holds `len` bytes from `start` on, which is `first + offset` without wrapping around. `None` is zero.
@@ -467,6 +471,8 @@ impl<'a, 'b> Generator<'a, 'b> {
             words_at_entry: HashMap::new(),
             checks: Vec::new(),
             products: HashMap::new(),
+            differences: HashMap::new(),
+            less_by_carry: HashMap::new(),
         };
         // These include every function that can recurse. For the others, the check in `NativeCode::run` is enough.
         if graph.checks_evm_stack_limit[current_function] {
@@ -555,7 +561,7 @@ impl<'a, 'b> Generator<'a, 'b> {
                     SlotValue::NotFlag(flag) => (flag, fall, taken),
                     v => {
                         let word = self.word(v);
-                        (clif::emit_any_bit(&mut self.b, &word), taken, fall)
+                        (self.any_bit(word), taken, fall)
                     }
                 };
                 self.define_slots_at_entry(&[taken, fall]);
@@ -791,7 +797,10 @@ impl<'a, 'b> Generator<'a, 'b> {
                 None => SlotValue::Constant(ins.imm),
                 Some(id) => {
                     let values = self.load_from_ctx(offset_of!(Ctx<()>, deploy_values.start));
-                    self.word_in(values, 32 * id as usize)
+                    // Nothing writes to the table, so Cranelift may load each limb only where it is needed.
+                    let flags = MemFlagsData::trusted().with_readonly(true).with_can_move(true);
+                    let offset = |limb| 32 * id as i32 + 8 * limb;
+                    SlotValue::Word([0, 1, 2, 3].map(|limb| self.b.ins().load(I64, flags, values, offset(limb))))
                 }
             },
             Instruction::DUP => self.evm_stack[self.evm_stack.len() - info.inputs as usize],
@@ -809,7 +818,13 @@ impl<'a, 'b> Generator<'a, 'b> {
                 SlotValue::Word(product)
             }
             Instruction::DIV | Instruction::SDIV => self.division(info.instruction),
-            Instruction::SUB => self.binary(clif::emit_u256_sub),
+            Instruction::SUB => {
+                let (x, y) = (self.pop_word(), self.pop_word());
+                let (difference, borrow) = clif::emit_u256_sub(&mut self.b, x, y);
+                self.differences.insert(difference, [x, y]);
+                self.less_by_carry.insert([x, difference], borrow);
+                SlotValue::Word(difference)
+            }
             Instruction::AND => self.binary(clif::emit_u256_and),
             Instruction::OR => self.binary(clif::emit_u256_or),
             Instruction::XOR => self.binary(clif::emit_u256_xor),
@@ -825,8 +840,8 @@ impl<'a, 'b> Generator<'a, 'b> {
                 let x = self.pop_word();
                 SlotValue::Word(clif::emit_u256_clz(&mut self.b, x))
             }
-            Instruction::LT => self.comparison(clif::emit_u256_lt),
-            Instruction::GT => self.comparison(|b, x, y| clif::emit_u256_lt(b, y, x)),
+            Instruction::LT => self.less(|x, y| [x, y]),
+            Instruction::GT => self.less(|x, y| [y, x]),
             Instruction::SLT => self.comparison(clif::emit_u256_slt),
             Instruction::SGT => self.comparison(|b, x, y| clif::emit_u256_slt(b, y, x)),
             Instruction::EQ => self.comparison(clif::emit_u256_eq),
@@ -835,7 +850,8 @@ impl<'a, 'b> Generator<'a, 'b> {
                 SlotValue::NotFlag(flag) => SlotValue::Flag(flag),
                 v => {
                     let x = self.word(v);
-                    SlotValue::Flag(clif::emit_u256_iszero(&mut self.b, x))
+                    let any = self.any_bit(x);
+                    SlotValue::Flag(self.b.ins().icmp_imm_s(IntCC::Equal, any, 0))
                 }
             },
             Instruction::SIGNEXTEND if let Some(&SlotValue::Constant(index)) = self.evm_stack.last() => {
@@ -926,11 +942,12 @@ impl<'a, 'b> Generator<'a, 'b> {
             | Instruction::DELEGATECALL
             | Instruction::CREATE2
             | Instruction::STATICCALL => {
-                let result = self.pop_and_call_helper(info);
+                self.pop_and_call_helper(info);
                 if info.outputs == 0 {
                     return;
                 }
-                self.word_in(result.unwrap(), 0)
+                let result = self.operands(1);
+                self.word_in(result, 0)
             }
         };
         self.evm_stack.push(result);
@@ -989,7 +1006,27 @@ impl<'a, 'b> Generator<'a, 'b> {
         let address = self.operands(2);
         self.store_words(address, &[x, y]);
         self.call_helper(instruction, &[address]);
-        self.load_word(address, 0)
+        let result = self.operands(1);
+        self.load_word(result, 0)
+    }
+
+    fn less(&mut self, order: impl FnOnce(Word, Word) -> [Word; 2]) -> SlotValue {
+        let [x, y] = order(self.pop_word(), self.pop_word());
+        SlotValue::Flag(match self.less_by_carry.get(&[x, y]) {
+            Some(Some(carry)) => *carry,
+            Some(None) => self.b.ins().iconst(I8, 0),
+            None => clif::emit_u256_lt(&mut self.b, x, y),
+        })
+    }
+
+    /// Not zero if any bit of `x` is set.
+    fn any_bit(&mut self, x: Word) -> Value {
+        // Whether two words differ takes no borrow from limb to limb.
+        let x = match self.differences.get(&x) {
+            Some(&[x, y]) => clif::emit_u256_xor(&mut self.b, x, y),
+            None => x,
+        };
+        clif::emit_any_bit(&mut self.b, &x)
     }
 
     fn comparison(&mut self, emit: impl FnOnce(&mut FunctionBuilder<'b>, Word, Word) -> Value) -> SlotValue {
@@ -997,8 +1034,8 @@ impl<'a, 'b> Generator<'a, 'b> {
         SlotValue::Flag(emit(&mut self.b, x, y))
     }
 
-    /// Returns a pointer to the result, if there is one.
-    fn pop_and_call_helper(&mut self, info: &OpInfo) -> Option<Value> {
+    /// The result, if there is one, is then at `operands(1)`.
+    fn pop_and_call_helper(&mut self, info: &OpInfo) {
         let Helper { numbers, words, takes_ctx, .. } = self.callees.helpers[&info.instruction.into()].1;
         assert_eq!(words, (info.inputs as usize - numbers).max(info.outputs as usize));
         let mut arguments = Vec::new();
@@ -1015,7 +1052,6 @@ impl<'a, 'b> Generator<'a, 'b> {
         }
         arguments.extend(pointer);
         self.call_helper(info.instruction, &arguments);
-        pointer
     }
 
     /// `last_arguments` follow `Ctx` and the gas left.
@@ -1040,7 +1076,8 @@ impl<'a, 'b> Generator<'a, 'b> {
 
     fn add(&mut self) -> SlotValue {
         let (x, y) = (self.pop_word(), self.pop_word());
-        let sum = clif::emit_u256_add(&mut self.b, x, y);
+        let (sum, carry) = clif::emit_u256_add(&mut self.b, x, y);
+        self.less_by_carry.extend([([sum, x], carry), ([sum, y], carry)]);
         for (x, y) in [(x, y), (y, x)] {
             if let Some(y) = clif::u256_constant(&self.b, y).and_then(small) {
                 let (x, before) = self.sums.get(&x).copied().unwrap_or((x, 0));
@@ -1272,6 +1309,7 @@ impl<'a, 'b> Generator<'a, 'b> {
     }
 
     /// Where to put this many operands for a helper, which returns its result there too. Any call may overwrite it.
+    /// Asking again after the call spares a register that keeps its value across the call.
     fn operands(&mut self, words: usize) -> Value {
         assert!(32 * words <= size_of::<Operands>());
         self.load_from_ctx(offset_of!(Ctx<()>, operands))
@@ -2102,6 +2140,55 @@ mod tests {
             let src = format!("{comparison} @one JUMPI 0x2 0x0 SSTORE STOP one: 0x1 0x0 SSTORE STOP");
             assert_eq!(stored(&src, &[]), [(0, word(expected))], "{comparison}");
         }
+        // On a difference.
+        let x = wide(10);
+        let others = [0, 64, 128, 192].map(|bit| x ^ (U256::ONE << bit));
+        for y in [x].into_iter().chain(others) {
+            for (condition, if_equal, otherwise) in [("SUB", 2, 1), ("SUB ISZERO", 1, 2)] {
+                let condition = format!("{} {} {condition}", at_run_time(&y), at_run_time(&x));
+                let src = format!("{condition} @one JUMPI 0x2 0x0 SSTORE STOP one: 0x1 0x0 SSTORE STOP");
+                assert_eq!(stored(&src, &[]), [(0, word(if x == y { if_equal } else { otherwise }))], "{condition}");
+            }
+        }
+    }
+
+    #[test]
+    fn comparisons_of_a_result_with_an_operand() {
+        type Operation<'a> = &'a dyn Fn(U256, U256) -> U256;
+        let operations: [(&str, Operation); 3] = [
+            ("ADD", &|x, y| x.wrapping_add(y)),
+            ("SUB", &|x, y| x.wrapping_sub(y)),
+            ("MUL", &|x, y| x.wrapping_mul(y)),
+        ];
+        let numbers = [U256::ZERO, word(1), wide(10), U256::ONE << 255, !wide(9), !wide(10), U256::MAX];
+        for (x, y) in numbers.iter().flat_map(|&x| numbers.map(|y| (x, y))) {
+            for (name, operation) in operations {
+                // `x` stays on the EVM stack, below the result.
+                for (operands, result) in [("DUP2", operation(x, y)), ("DUP2 SWAP1", operation(y, x))] {
+                    let src = format!(
+                        "{} {} {operands} {name} DUP2 DUP2 LT 0x0 SSTORE DUP2 DUP2 GT 0x1 SSTORE
+                         SWAP1 DUP2 DUP2 LT 0x2 SSTORE GT 0x3 SSTORE STOP",
+                        at_run_time(&x),
+                        at_run_time(&y)
+                    );
+                    let expected = [result < x, result > x, x < result, x > result];
+                    let expected = [0, 1, 2, 3].map(|i| (i, word(expected[i as usize].into())));
+                    assert_eq!(stored(&src, &[]), expected, "{src}");
+                }
+            }
+        }
+        // The comparison is in a block that both ways lead to, or in one that only the addition leads to.
+        for (x, expected) in [(U256::MAX, 1), (word(1), 0)] {
+            let sum = format!("{} DUP1 0x2 ADD", at_run_time(&x));
+            let both = format!("{sum} {} @j JUMPI j: LT 0x0 SSTORE STOP", at_run_time(&word(1)));
+            let one = format!("{sum} {} @j JUMPI STOP j: LT 0x0 SSTORE STOP", at_run_time(&word(1)));
+            for src in [both, one] {
+                assert_eq!(stored(&src, &[]), [(0, word(expected))], "{src}");
+            }
+        }
+        // An address has space for the carry.
+        let src = "ADDRESS DUP1 0x1 ADD DUP2 DUP2 LT 0x0 SSTORE GT 0x1 SSTORE STOP";
+        assert_eq!(stored(src, &[]), [(0, word(0)), (1, word(1))]);
     }
 
     #[test]

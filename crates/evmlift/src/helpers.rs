@@ -71,6 +71,16 @@ pub struct Ctx<'a, H> {
     pub gas_left: u64,
     pub host: &'a mut H,
     pub memory: CallMemory<'a>,
+    // Generated code often uses `operands`, `input`, `deploy_values` and `returndata_len`. They come early, because
+    // offsets below 128 take one byte.
+    /// Where generated code puts operands for helpers. `NativeCode::run` sets it. Outside `Ctx`, because helpers
+    /// take references to both.
+    pub operands: *mut Operands,
+    pub input: FixedLayoutSlice<'a, u8>,
+    /// Indexed by `DeployValue::id`.
+    pub deploy_values: FixedLayoutSlice<'a, U256>,
+    /// For generated code, since Rust does not say how it lays out a `Vec`.
+    pub returndata_len: usize,
     /// Whose storage and balance the contract uses.
     pub address: Address,
     pub caller: Address,
@@ -79,21 +89,13 @@ pub struct Ctx<'a, H> {
     /// Gas refund so far, which may be negative.
     pub refund: i64,
     pub env: &'a Env,
-    pub input: FixedLayoutSlice<'a, u8>,
     pub code: FixedLayoutSlice<'a, u8>,
-    /// Indexed by `DeployValue::id`.
-    pub deploy_values: FixedLayoutSlice<'a, U256>,
     /// Of the last nested call or creation. Changes only with `returndata_len`.
     pub returndata: Vec<u8>,
-    /// For generated code, since Rust does not say how it lays out a `Vec`.
-    pub returndata_len: usize,
     /// Where `RETURN` or `REVERT` found the output in EVM memory.
     pub output: Range<usize>,
     /// How much native stack must be free when a function checks it. `NativeCode::run` sets it.
     pub required_native_stack: usize,
-    /// Where generated code puts operands for helpers. `NativeCode::run` sets it. Outside `Ctx`, because helpers
-    /// take references to both.
-    pub operands: *mut Operands,
 }
 
 /// 7 words for the operands of `CALL`, which has the most. Generated code stores them by 16 bytes.
