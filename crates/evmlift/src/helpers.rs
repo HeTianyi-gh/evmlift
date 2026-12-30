@@ -551,7 +551,7 @@ helpers! {
     fn keccak256(ctx, gas, [offset, len], a: 1) {
         charge(gas, 6 * words(len))?;
         let data = operand(&mut ctx.memory, gas, offset, len)?;
-        a[0] = U256::from_be_bytes(cached_keccak(&bytes(&mut ctx.memory)[data]));
+        a[0] = cached_keccak(&bytes(&mut ctx.memory)[data]);
         Ok(())
     }
 

@@ -2,6 +2,7 @@
 //! elements of mappings.
 
 use crate::helpers::keccak;
+use ruint::aliases::U256;
 use std::cell::RefCell;
 use std::hash::{BuildHasher, RandomState};
 
@@ -21,7 +22,7 @@ struct Entry {
     /// Stands for the input, which would make entries several times as large. Zero in an entry that is not in use: that
     /// an input has this tag is as unlikely as that two have the same.
     tag: u128,
-    hash: [u8; 32],
+    hash: U256,
 }
 
 thread_local! {
@@ -30,19 +31,20 @@ thread_local! {
     static CACHE: RefCell<Option<Cache>> = const { RefCell::new(None) };
 }
 
-pub fn cached_keccak(bytes: &[u8]) -> [u8; 32] {
+#[inline(always)] // Has a single caller, whose time is mostly spent here.
+pub fn cached_keccak(bytes: &[u8]) -> U256 {
     // One, two and five EVM words are 94% of the hashes in the transaction corpus.
     match bytes.len() {
         32 => cached::<4>(bytes),
         64 => cached::<8>(bytes),
         160 => cached::<MOST_LANES>(bytes),
-        _ => keccak(bytes),
+        _ => U256::from_be_bytes(keccak(bytes)),
     }
 }
 
 /// For `8 * N` bytes.
 #[inline(always)]
-fn cached<const N: usize>(bytes: &[u8]) -> [u8; 32] {
+fn cached<const N: usize>(bytes: &[u8]) -> U256 {
     // One by one, as generated code has just written them: a CPU cannot forward several stores to one wider load.
     let lanes = bytes.as_chunks().0;
     let input: [u64; N] = std::array::from_fn(|i| u64::from_le_bytes(lanes[i]));
@@ -52,19 +54,20 @@ fn cached<const N: usize>(bytes: &[u8]) -> [u8; 32] {
         let tag = tag(&input, &cache.key);
         let entry = &mut cache.entries[index(&input)];
         if entry.tag != tag {
-            *entry = Entry { tag, hash: keccak(bytes) };
+            *entry = Entry { tag, hash: U256::from_be_bytes(keccak(bytes)) };
         }
         entry.hash
     };
     // There is no cache any more if the thread runs a contract while it exits.
-    CACHE.try_with(find).unwrap_or_else(|_| keccak(bytes))
+    CACHE.try_with(find).unwrap_or_else(|_| U256::from_be_bytes(keccak(bytes)))
 }
 
 #[cold]
 fn new_cache() -> Cache {
     // The standard library's source of randomness. What it hashes with the random state does not matter.
     let state = RandomState::new();
-    Cache { key: std::array::from_fn(|i| state.hash_one(i)), entries: vec![Entry { tag: 0, hash: [0; 32] }; ENTRIES] }
+    let unused = Entry { tag: 0, hash: U256::ZERO };
+    Cache { key: std::array::from_fn(|i| state.hash_one(i)), entries: vec![unused; ENTRIES] }
 }
 
 /// NH, the hash that UMAC is built on (RFC 4418), with words of 64 bits. Contracts choose the inputs, so a hash without
@@ -80,6 +83,7 @@ fn tag(input: &[u64], key: &[u64; MOST_LANES]) -> u128 {
 
 /// Always the same for the same input, and says nothing about the key. A contract can choose inputs that share an
 /// entry, but gains nothing: they are hashed as if there were no cache.
+#[inline(always)] // Each caller knows the length at compile time.
 fn index(input: &[u64]) -> usize {
     /// Any odd numbers with about as many ones as zeros.
     const K: [u64; 4] = [0xa076_1d64_78bd_642f, 0xe703_7ed1_a0b4_28db, 0x8ebc_6af0_9c88_c6e3, 0x5899_65cc_7537_4cc3];
@@ -93,6 +97,10 @@ fn index(input: &[u64]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn keccak(bytes: &[u8]) -> U256 {
+        U256::from_be_bytes(super::keccak(bytes))
+    }
 
     #[test]
     fn hashes_like_keccak() {
