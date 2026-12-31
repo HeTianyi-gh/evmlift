@@ -61,7 +61,7 @@ You need Rust 1.100 or later. In a clone of this repository, run a deployed cont
 its bytecode; any other tool that calls `eth_getCode` will do. The demo starts with empty storage.
 
 ```console
-$ cast code 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2 > weth.hex
+$ cast code 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2 --rpc-url https://ethereum-rpc.publicnode.com > weth.hex
 $ cargo run --release -p evmlift-cli -- run weth.hex 'approve(address,uint256) 5 100' 'allowance(address,address) 0xca11 5'
 approve(address,uint256) 5 100
   Success, 24420 gas, 0 refund
