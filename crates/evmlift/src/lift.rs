@@ -381,13 +381,16 @@ pub(crate) fn lift_deployed(code: &[u8], options: &Options) -> Result<(Lifted, V
 
 fn lift_identified(code: &[u8], deploy_values: &[DeployValue], options: &Options) -> Result<Lifted, Issues> {
     let functions = identify_functions(&Code::decode(code, deploy_values), options);
-    let lift_with = |min_labels| {
-        let functions = functions.iter().filter(|(_, labels)| *labels >= min_labels);
-        lift(code, &functions.map(|(f, _)| f.clone()).collect::<Vec<_>>(), deploy_values, options)
+    let lift_with = |is_function: fn(usize, bool) -> bool| {
+        let functions = functions.iter().filter(|(_, labels, calls)| is_function(*labels, *calls));
+        lift(code, &functions.map(|(f, ..)| f.clone()).collect::<Vec<_>>(), deploy_values, options)
     };
     // The verifier copies the others to their callers. With a single label, that is faster than a call, because code
-    // that runs together is then close together. But it can take too many copies.
-    lift_with(2).or_else(|_| lift_with(1))
+    // that runs together is then close together. A function that calls nothing that returns is often so small that the
+    // call is a large part of its cost. But it can take too many copies.
+    lift_with(|labels, calls| labels >= 2 && calls)
+        .or_else(|_| lift_with(|labels, _| labels >= 2))
+        .or_else(|_| lift_with(|_, _| true))
 }
 
 /// In solc's metadata, what comes before a hash of the source. This is CBOR: the key as text, then the length of the
@@ -1238,6 +1241,26 @@ pub(crate) mod tests {
             let l = lift(code, &[], &[], &Options { spec, ..Options::default() }).unwrap_or_else(|e| panic!("{e:?}"));
             assert_eq!((l.fns[0].copies[0].insns.clone(), l.fns[0].copies[0].exit), (0..runs, Exit::Halt));
         }
+    }
+
+    /// f calls nothing. g calls it, h jumps to it, and both are called from two places. The function `once` is not.
+    #[test]
+    fn functions_that_call_nothing_are_copied() {
+        let functions = |calls_of_f: usize| {
+            let calls: String = (0..calls_of_f).map(|i| format!("@r{i} @f JUMP r{i}: ")).collect();
+            let once = "@c @once JUMP c:";
+            let twice = "@a @g JUMP a: @b @g JUMP b: @d @h JUMP d: @e @h JUMP e:";
+            let code_of_functions = "once: @t @f JUMP t: JUMP g: @s @f JUMP s: JUMP h: @f JUMP f: JUMP";
+            let (code, labels) = asm(&format!("{twice} {once} {calls} STOP {code_of_functions}"));
+            let (lifted, _) = lift_deployed(&code, &Options::default()).unwrap();
+            let names = lifted.fns.iter().filter_map(|f| f.info.as_ref()).map(|info| {
+                labels.iter().find(|(_, pc)| **pc == info.entry).unwrap().0.clone()
+            });
+            names.collect::<Vec<_>>()
+        };
+        // There is one more copy of f in that of once.
+        assert_eq!(functions(MAX_SHAPES_PER_BLOCK - 1), ["g", "h"]);
+        assert_eq!(functions(MAX_SHAPES_PER_BLOCK), ["g", "h", "f"]);
     }
 
     #[test]
