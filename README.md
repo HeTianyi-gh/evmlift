@@ -45,7 +45,7 @@ interpreter ran the rest. All results match the chain on every transaction: stat
 equally in this selection, so it is not a mainnet average.
 
 Median of 120 runs on one core of an AMD EPYC 9B45 (Zen 5, Google Cloud c4d-standard-8). evmlift compiled the 1,987
-contracts before that, in about 89 s on one core. The table is for commit [f2a2ea2][measured], after release 0.3.
+contracts before that, in about 89 s on one core. The table is for release 0.4.
 
 This repository can measure revm with and without evmlift by itself. Its times are longer, because they include
 creating an EVM and loading the state for each transaction:
@@ -103,7 +103,7 @@ storage 0x0: 0x13ba
 
 ```toml
 [dependencies]
-evmlift = "0.3"
+evmlift = "0.4"
 ruint = "1"
 ```
 
@@ -170,7 +170,6 @@ A proof that the generated code does the same as the bytecode is planned, but do
 [revm]: https://github.com/bluealloy/revm
 [evm2]: https://github.com/alloy-rs/evm2
 [guillotine]: https://github.com/evmts/guillotine
-[measured]: https://github.com/evmlift/evmlift/tree/f2a2ea2dbe534d05bf3157d6727f4677bf6147b6
 [report]: https://evmlift.github.io/evmlift-perf/2026-12-31.html
 [perf]: https://github.com/evmlift/evmlift-perf
 [cast]: https://getfoundry.sh
