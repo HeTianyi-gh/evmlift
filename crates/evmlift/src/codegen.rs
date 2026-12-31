@@ -1008,6 +1008,12 @@ impl<'a, 'b> Generator<'a, 'b> {
         let (quotient, is_right) = match (other_factor, clif::u256_constant(&self.b, y)) {
             (Some(other), _) if is_signed => clif::emit_u256_sdiv_product(&mut self.b, y, other),
             (Some(other), _) => clif::emit_u256_div_product(&mut self.b, y, other),
+            // How contracts shift that are older than `SHR`.
+            (None, Some(d)) if !is_signed && U256::from_limbs(d).is_power_of_two() => {
+                let n = U256::from_limbs(d).trailing_zeros() as u64;
+                let n = clif::emit_u256_constant(&mut self.b, [n, 0, 0, 0]);
+                return SlotValue::Word(clif::emit_u256_shr(&mut self.b, n, x));
+            }
             (None, Some([low, high, 0, 0])) if low | high != 0 => {
                 let d = u128::from(high) << 64 | u128::from(low);
                 match is_signed {

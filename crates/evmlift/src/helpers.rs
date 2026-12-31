@@ -316,10 +316,10 @@ fn abs_i256(x: U256) -> U256 {
 }
 
 /// Zero if `y` is. In most divisions, both values fit in 128 bits, which is faster.
-fn quotient(x: U256, y: U256) -> U256 {
+fn quotient(x: &U256, y: &U256) -> U256 {
     match (u128::try_from(x), u128::try_from(y)) {
         (Ok(x), Ok(y)) => U256::from(x.checked_div(y).unwrap_or(0)),
-        _ => x.checked_div(y).unwrap_or(U256::ZERO),
+        _ => x.checked_div(*y).unwrap_or(U256::ZERO),
     }
 }
 
@@ -727,7 +727,7 @@ helpers! {
     }
 
     fn div(a: 2) {
-        a[0] = quotient(a[0], a[1]);
+        a[0] = quotient(&a[0], &a[1]);
     }
 
     /// `MOD`, which is a keyword in Rust.
@@ -736,7 +736,7 @@ helpers! {
     }
 
     fn sdiv(a: 2) {
-        let magnitude = quotient(abs_i256(a[0]), abs_i256(a[1]));
+        let magnitude = quotient(&abs_i256(a[0]), &abs_i256(a[1]));
         a[0] = if is_negative_i256(a[0]) != is_negative_i256(a[1]) { magnitude.wrapping_neg() } else { magnitude };
     }
 
