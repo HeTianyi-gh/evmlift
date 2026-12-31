@@ -32,19 +32,20 @@ place of a JIT:
 
 | EVM | interpreter only | with its own JIT | with evmlift |
 |---|---|---|---|
-| [revm][revm] | 553 ms | | **187 ms** (2.96x) |
-| [evm2][evm2] | 431 ms | 264 ms | **194 ms** (2.22x) |
-| [Guillotine][guillotine] | 351 ms | 305 ms | **182 ms** (1.93x) |
+| [revm][revm] | 532 ms | | **144 ms** (3.70x) |
+| [evm2][evm2] | 405 ms | 236 ms | **151 ms** (2.68x) |
+| [Guillotine][guillotine] | 323 ms | 273 ms | **154 ms** (2.10x) |
 
-In brackets is the speed against the same EVM's interpreter. **[The full report][report]** has charts, the versions of
-everything and the machine, and [evmlift-perf][perf] measures it again.
+In brackets is the speed against the same EVM's interpreter. With evmlift, the EVMs also use its `ecrecover`. **[The
+full report][report]** has charts, the versions of everything and the machine, and [evmlift-perf][perf] measures it
+again.
 
 evmlift compiled the contracts from their deployed bytecode alone. 99.2% of all calls ran in its native code, and the
 interpreter ran the rest. All results match the chain on every transaction: status, gas, logs and state. Contracts count
 equally in this selection, so it is not a mainnet average.
 
 Median of 120 runs on one core of an AMD EPYC 9B45 (Zen 5, Google Cloud c4d-standard-8). evmlift compiled the 1,987
-contracts before that, in about 87 s on one core. The table is for release 0.2.
+contracts before that, in about 89 s on one core. The table is for commit [f2a2ea2][measured], after release 0.3.
 
 This repository can measure revm with and without evmlift by itself. Its times are longer, because they include
 creating an EVM and loading the state for each transaction:
@@ -169,7 +170,8 @@ A proof that the generated code does the same as the bytecode is planned, but do
 [revm]: https://github.com/bluealloy/revm
 [evm2]: https://github.com/alloy-rs/evm2
 [guillotine]: https://github.com/evmts/guillotine
-[report]: https://evmlift.github.io/evmlift-perf/2026-12-29.html
+[measured]: https://github.com/evmlift/evmlift/tree/f2a2ea2dbe534d05bf3157d6727f4677bf6147b6
+[report]: https://evmlift.github.io/evmlift-perf/2026-12-31.html
 [perf]: https://github.com/evmlift/evmlift-perf
 [cast]: https://getfoundry.sh
 [host]: https://github.com/evmlift/evmlift/blob/main/crates/evmlift/src/host.rs
