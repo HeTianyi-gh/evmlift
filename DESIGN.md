@@ -210,8 +210,8 @@ codegen being correct.
 ## Transaction benchmark
 
 The transaction corpus holds real Ethereum mainnet transactions, replayed from their prestate. They check the whole
-system end to end and measure what compiled code gains. Most run in **hybrid mode**: compiled contracts run natively,
-everything else on revm.
+system end to end and measure what evmlift gains. Most run in **hybrid mode**: compiled contracts run natively,
+the precompile `ecrecover` is `evmlift::ecrecover`, and everything else runs on revm.
 
 The tool is a separate crate, `evmlift-bench`, so the library does not depend on revm. It has three commands.
 

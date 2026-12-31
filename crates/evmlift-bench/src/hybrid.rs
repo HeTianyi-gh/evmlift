@@ -1,14 +1,16 @@
-//! The third stage, execution in hybrid mode: revm, except that calls of compiled contracts run natively.
+//! The third stage, execution in hybrid mode: revm, except that calls of compiled contracts run natively, and
+//! `ecrecover` is evmlift's.
 //!
 //! Code that has a [`Program`] runs without a frame of revm, and so without what revm prepares for its interpreter. A
 //! call from native code to other code starts a nested loop over revm's frames.
 
 use std::rc::Rc;
+use std::sync::LazyLock;
 
 use evmlift::host::{
     self, CallKind, CallRequest, CallResult, CallTarget, CreateRequest, Destroyed, Env, Outcome, Stored,
 };
-use evmlift::{EvmMemory, Program};
+use evmlift::{EvmMemory, Program, ecrecover};
 use revm::bytecode::Bytecode;
 use revm::context::result::{EVMError, ExecutionResult};
 use revm::context::{Context, ContextTr, FrameStack, JournalTr};
@@ -29,7 +31,12 @@ use revm::interpreter::{
     CallInput, CallInputs, CallOutcome, CallScheme, CallValue, CreateInputs, FrameInput, Gas, InstructionResult,
     InterpreterResult, SharedMemory,
 };
+use revm::precompile::{
+    EthPrecompileOutput, EthPrecompileResult, Precompile, PrecompileHalt, PrecompileId, Precompiles, eth_precompile_fn,
+    u64_to_address,
+};
 use revm::primitives::constants::CALL_STACK_LIMIT;
+use revm::primitives::hardfork::SpecId;
 use revm::primitives::{Address, B256, B256Map, BLOCK_HASH_HISTORY, Bytes, Log, U256};
 use revm::state::EvmState;
 use revm::{MainBuilder, MainContext};
@@ -48,6 +55,30 @@ const EVM_MEMORY: usize = 128 << 20;
 
 thread_local! {
     static MEMORY: EvmMemory<'static> = EvmMemory::new(vec![0; EVM_MEMORY].leak());
+}
+
+static PRECOMPILES: LazyLock<Precompiles> = LazyLock::new(|| {
+    let mut precompiles = Precompiles::osaka().clone();
+    precompiles.extend([Precompile::new(PrecompileId::EcRec, u64_to_address(1), ecrecover_precompile)]);
+    precompiles
+});
+
+eth_precompile_fn!(ecrecover_precompile, run_ecrecover);
+
+/// Does what revm does around the recovery.
+fn run_ecrecover(input: &[u8], gas_limit: u64) -> EthPrecompileResult {
+    const GAS: u64 = 3000;
+    if gas_limit < GAS {
+        return Err(PrecompileHalt::OutOfGas);
+    }
+    let mut padded = [0; 128];
+    let len = input.len().min(128);
+    padded[..len].copy_from_slice(&input[..len]);
+    let (hash, signature) = (padded.first_chunk().unwrap(), padded.last_chunk().unwrap());
+    let is_valid = padded[32..63] == [0; 31] && matches!(padded[63], 27 | 28);
+    let signer = is_valid.then(|| ecrecover::recover(hash, signature, padded[63] == 28)).flatten();
+    let output = signer.map_or(Bytes::new(), |signer| Address::from(signer).into_word().into());
+    Ok(EthPrecompileOutput::new(GAS, output))
 }
 
 /// Calls and creations that ran code. Precompiled contracts have none.
@@ -91,7 +122,12 @@ pub struct Hybrid {
 }
 
 impl Hybrid {
-    fn new(evm: MainnetEvm<Ctx>, programs: Rc<Programs>) -> Hybrid {
+    fn new(mut evm: MainnetEvm<Ctx>, programs: Rc<Programs>) -> Hybrid {
+        // Without programs, this is plain revm, for comparison.
+        if !programs.is_empty() {
+            assert_eq!(evm.precompiles.spec, SpecId::OSAKA);
+            evm.precompiles.precompiles = &PRECOMPILES;
+        }
         let ctx = &evm.ctx;
         let env = Env {
             origin: ctx.caller().into(),
@@ -479,6 +515,35 @@ mod tests {
 
     fn slot(execution: &Execution, address: Address, slot: u64) -> U256 {
         execution.state[&address].storage[&U256::from(slot)].present_value
+    }
+
+    #[test]
+    fn ecrecover_like_revm() {
+        // The example of EIP-155.
+        let valid = [
+            &hex!("daf5a779ae972f972197303d7b574746c7ef83eadac0f2791ad23db92e4c8e53")[..],
+            &U256::from(27).to_be_bytes::<32>(),
+            &hex!("28ef61340bd939bc2195fe537567866003e1a15d3c71ff63e1590620aa636276"),
+            &hex!("67cbe9d8997f761aecb703304b3800ccf555c9f3dc64214b297fb1966a3b6d83"),
+        ]
+        .concat();
+        let with = |at: usize, byte: u8| {
+            let mut input = valid.clone();
+            input[at] = byte;
+            input
+        };
+        let longer = [&valid[..], &[1]].concat();
+        let inputs = [valid.clone(), longer, with(63, 28), with(63, 26), with(63, 29), with(32, 1), with(0, 0)];
+        let shorter = [0, 31, 64, 127].map(|len| valid[..len].to_vec());
+        for input in inputs.into_iter().chain(shorter) {
+            for gas in [2999, 3000, 10_000] {
+                let [ours, revms] = [&*PRECOMPILES, Precompiles::osaka()]
+                    .map(|precompiles| precompiles.get(&u64_to_address(1)).unwrap().execute(&input, gas, 0));
+                assert_eq!(ours, revms, "{} with {gas} gas", hex::encode(&input));
+            }
+        }
+        let signer = address!("0x9d8a62f656a8d1615c1294fd71e9cfb3e4855a4f");
+        assert_eq!(run_ecrecover(&valid, 3000).unwrap().bytes[..], signer.into_word()[..]);
     }
 
     #[test]
