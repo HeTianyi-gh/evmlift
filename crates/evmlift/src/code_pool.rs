@@ -4,7 +4,7 @@
 use cranelift_jit::{BranchProtection, JITMemoryKind, JITMemoryProvider, SystemMemoryProvider};
 use cranelift_module::{ModuleError, ModuleResult};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Error, Result};
+use std::io::{Error, ErrorKind, Result};
 use std::sync::{Arc, Mutex, OnceLock};
 use wasmtime_internal_jit_icache_coherence::{clear_cache, pipeline_flush_mt};
 
@@ -14,9 +14,8 @@ const LINE: usize = 64;
 
 /// Memory for the code of many contracts, in huge pages of 2 MiB. See `Options::code_pool`.
 ///
-/// A clone is the same pool. A contract lies within one page, or if none has space for it, in normal pages outside the
-/// pool. When a contract is dropped, others can use its space. The system gets the memory back with the last clone and
-/// the last contract.
+/// A clone is the same pool. A contract lies within one page. When it is dropped, others can use its space. The system
+/// gets the memory back with the last clone and the last contract.
 ///
 /// While a contract is added to a page, that page is writable and executable, since others may run there.
 #[derive(Clone, Debug)]
@@ -98,15 +97,18 @@ impl CodePool {
 
     /// `size` has to be set before the first allocation, to at least the bytes that the contract allocates.
     pub(crate) fn memory(&self, size: Arc<OnceLock<usize>>) -> PoolMemory {
-        PoolMemory { pool: self.0.clone(), size, code: None, is_final: false, other: SystemMemoryProvider::new() }
+        PoolMemory { pool: self.0.clone(), size, code: None, is_final: false, data: SystemMemoryProvider::new() }
     }
 }
 
 impl Pool {
-    /// Space for a contract, writable until `finish`. `None` if there is not enough in any page.
-    fn add(&self, len: usize) -> Result<Option<usize>> {
+    /// Space for a contract, writable until `finish`.
+    fn add(&self, len: usize) -> Result<usize> {
+        if len > PAGE {
+            return Err(Error::other(format!("{len} bytes of code do not fit in a page of the code pool")));
+        }
         let mut state = self.state.lock().unwrap();
-        let Some(start) = state.take(len) else { return Ok(None) };
+        let start = state.take(len).ok_or_else(|| Error::new(ErrorKind::OutOfMemory, "the code pool is full"))?;
         let page = start / PAGE;
         if state.adding[page] == 0
             && let Err(e) = system::set_writable(self.start + page * PAGE, true)
@@ -115,7 +117,7 @@ impl Pool {
             return Err(e);
         }
         state.adding[page] += 1;
-        Ok(Some(start))
+        Ok(start)
     }
 
     fn finish(&self, start: usize) -> Result<()> {
@@ -137,10 +139,9 @@ impl Drop for Pool {
 pub(crate) struct PoolMemory {
     pool: Arc<Pool>,
     size: Arc<OnceLock<usize>>,
-    /// Set by the first allocation of code. `Some(None)` if all code goes into `other`, because the pool has no space.
-    code: Option<Option<Code>>,
+    code: Option<Code>,
     is_final: bool,
-    other: SystemMemoryProvider,
+    data: SystemMemoryProvider,
 }
 
 struct Code {
@@ -152,13 +153,13 @@ struct Code {
 impl JITMemoryProvider for PoolMemory {
     fn allocate(&mut self, size: usize, align: u64, kind: JITMemoryKind) -> Result<*mut u8> {
         if !matches!(kind, JITMemoryKind::Executable) {
-            return self.other.allocate(size, align, kind);
+            return self.data.allocate(size, align, kind);
         }
         if self.code.is_none() {
             let len = self.size.get().unwrap().next_multiple_of(LINE);
-            self.code = Some(self.pool.add(len)?.map(|start| Code { start, len, used: 0 }));
+            self.code = Some(Code { start: self.pool.add(len)?, len, used: 0 });
         }
-        let Some(code) = self.code.as_mut().unwrap() else { return self.other.allocate(size, align, kind) };
+        let code = self.code.as_mut().unwrap();
         let at = code.used.next_multiple_of(align as usize);
         assert!(align as usize <= LINE && at + size <= code.len);
         code.used = at + size;
@@ -167,7 +168,7 @@ impl JITMemoryProvider for PoolMemory {
 
     fn finalize(&mut self, branch_protection: BranchProtection) -> ModuleResult<()> {
         let failed = |err| ModuleError::Allocation { err };
-        if let Some(Some(code)) = self.code.as_ref().filter(|_| !self.is_final) {
+        if let Some(code) = self.code.as_ref().filter(|_| !self.is_final) {
             // SAFETY: the range is mapped. Other code may have run there before.
             unsafe { clear_cache((self.pool.start + code.start) as *const _, code.len) }
                 .map_err(|e| failed(Error::other(e)))?;
@@ -175,11 +176,11 @@ impl JITMemoryProvider for PoolMemory {
             self.pool.finish(code.start).map_err(failed)?;
             pipeline_flush_mt().map_err(|e| failed(Error::other(e)))?;
         }
-        self.other.finalize(branch_protection)
+        self.data.finalize(branch_protection)
     }
 
     unsafe fn free_memory(&mut self) {
-        if let Some(Some(code)) = self.code.take() {
+        if let Some(code) = self.code.take() {
             if !self.is_final {
                 // Compiling failed. If this fails too, the page stays writable.
                 _ = self.pool.finish(code.start);
@@ -187,7 +188,7 @@ impl JITMemoryProvider for PoolMemory {
             self.pool.state.lock().unwrap().give_back(code.start, code.len);
         }
         // SAFETY: the caller promises that nothing uses it.
-        unsafe { self.other.free_memory() }
+        unsafe { self.data.free_memory() }
     }
 }
 
@@ -233,7 +234,7 @@ mod system {
     pub const HUGE_PAGES: i32 = 0;
 
     pub fn map(_: usize, _: i32) -> Result<usize> {
-        Err(Error::new(std::io::ErrorKind::Unsupported, "only supported on Linux"))
+        Err(Error::new(ErrorKind::Unsupported, "only supported on Linux"))
     }
 
     pub unsafe fn unmap(_: usize, _: usize) {}
@@ -288,38 +289,24 @@ mod tests {
         assert_eq!(state.adding, vec![0; pages]);
     }
 
-    fn is_in(pool: &CodePool, n: usize, padding: usize) -> (Program<Mock>, bool) {
-        let unused = || pool.0.state.lock().unwrap().unused.values().sum::<usize>();
-        let before = unused();
-        let program = compile(pool, n, padding).unwrap();
-        (program, unused() < before)
-    }
-
     #[test]
     fn dropped_contracts_make_space() {
         let pool = pool(1);
         let mut programs = Vec::new();
-        let outside = loop {
-            match is_in(&pool, programs.len(), 200) {
-                (program, true) => programs.push(Some(program)),
-                (program, false) => break program,
+        let error = loop {
+            match compile(&pool, programs.len(), 200) {
+                Ok(program) => programs.push(Some(program)),
+                Err(error) => break error,
             }
         };
-        returns(&outside, programs.len());
+        assert!(matches!(&error, crate::Error::Codegen(e) if e.contains("the code pool is full")), "{error}");
         assert!(programs.len() > 20, "{}", programs.len());
         // One gap is large enough for the same code, and two neighbouring gaps for more.
-        let mut replace = |n: usize, padding| {
-            programs[n] = None;
-            let (program, is_in_pool) = is_in(&pool, n, padding);
-            programs[n] = Some(program);
-            is_in_pool
-        };
-        assert!(replace(3, 200));
-        assert!(!replace(5, 300));
-        programs[4] = None;
-        let (program, is_in_pool) = is_in(&pool, 4, 300);
-        assert!(is_in_pool);
-        programs[4] = Some(program);
+        programs[3] = None;
+        programs[3] = Some(compile(&pool, 3, 200).unwrap());
+        assert!(compile(&pool, 0, 200).is_err());
+        (programs[7], programs[8]) = (None, None);
+        programs[7] = Some(compile(&pool, 7, 300).unwrap());
         for (n, program) in programs.iter().enumerate().filter_map(|(n, p)| Some((n, p.as_ref()?))) {
             returns(program, n);
         }
@@ -361,7 +348,7 @@ mod tests {
         };
         let _program = compile(&pool, 1, 0).unwrap();
         assert_eq!((access(0), access(1)), ("r-xp".into(), "r-xp".into()));
-        let [first, second] = [(); 2].map(|_| pool.0.add(LINE).unwrap().unwrap());
+        let (first, second) = (pool.0.add(LINE).unwrap(), pool.0.add(LINE).unwrap());
         assert_eq!((access(0), access(1)), ("rwxp".into(), "r-xp".into()));
         pool.0.finish(first).unwrap();
         assert_eq!(access(0), "rwxp");
@@ -370,9 +357,10 @@ mod tests {
     }
 
     #[test]
-    fn no_page_has_space_for_a_contract_larger_than_a_page() {
+    fn a_contract_larger_than_a_page_is_refused() {
         let pool = pool(2);
-        assert_eq!(pool.0.add(PAGE + LINE).unwrap(), None);
+        let error = pool.0.add(PAGE + LINE).unwrap_err().to_string();
+        assert!(error.contains("do not fit in a page"), "{error}");
         check_empty(&pool, 2);
     }
 

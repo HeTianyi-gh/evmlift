@@ -72,8 +72,8 @@ pub struct Options {
     /// helpers need up to 40 KiB in a debug build, and 3 KiB when optimized. An execution without that much ends with
     /// `InternalError`.
     pub host_native_stack: usize,
-    /// Where to put the code. Without a pool, each contract gets memory of its own, in normal pages. So does a contract
-    /// that does not fit in the pool.
+    /// Where to put the code. Without a pool, each contract gets memory of its own, in normal pages. If the pool is
+    /// full, or the contract larger than a huge page, compiling fails with `Error::Codegen`.
     pub code_pool: Option<CodePool>,
 }
 
