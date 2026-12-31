@@ -129,6 +129,10 @@ let result = program.call(&mut host, &memory, &frame);
 - [a small one in memory][host-memory], for a single contract;
 - [one on revm][host-revm], where native and interpreted contracts call each other.
 
+Precompiles are your engine's part. For `ecrecover`, there is a fast one in [`evmlift::ecrecover`][ecrecover] that you
+can plug in, for example with `revm::precompile::install_crypto`. It is not audited, so use it for simulation, not for
+consensus. The method is from [Guillotine][guillotine], with thanks to its authors.
+
 If evmlift refuses a contract that was compiled with `viaIR`, and you have its source, solc can report the functions:
 see `compile` and `Artifact::from_bytecode`.
 
@@ -171,6 +175,7 @@ A proof that the generated code does the same as the bytecode is planned, but do
 [host]: https://github.com/evmlift/evmlift/blob/main/crates/evmlift/src/host.rs
 [host-memory]: https://github.com/evmlift/evmlift/blob/main/crates/evmlift-cli/src/host.rs
 [host-revm]: https://github.com/evmlift/evmlift/blob/main/crates/evmlift-bench/src/hybrid.rs
+[ecrecover]: https://github.com/evmlift/evmlift/blob/main/crates/evmlift/src/ecrecover.rs
 [design]: https://github.com/evmlift/evmlift/blob/main/DESIGN.md
 [lib]: https://github.com/evmlift/evmlift/tree/main/crates/evmlift
 [cli]: https://github.com/evmlift/evmlift/tree/main/crates/evmlift-cli

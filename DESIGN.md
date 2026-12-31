@@ -163,6 +163,8 @@ native code or an interpreter runs it, and neither side knows what the other is.
 the checkpoint, moves the value and undoes a failed call. `OutOfMemory` and `InternalError` are not results that a
 calling contract may see: they end the whole execution, through interpreted callers too.
 
+**ecrecover.** `evmlift::ecrecover` is an optional, faster signature recovery for hosts. Compiled code never calls it.
+
 ## Correctness
 
 **Claim: the CLIF we emit is equivalent to the runtime bytecode.** Solidity to bytecode is solc's concern, and CLIF to
